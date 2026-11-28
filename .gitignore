@@ -1,0 +1,9 @@
+/build/
+/driver_package/fragments/bin/
+/third_party/
+*.user
+.vs/
+/recordings/
+/bin/
+/quest/debug.keystore
+__pycache__/

@@ -1,0 +1,78 @@
+#pragma once
+
+#include "net_client.h"
+
+#include <android/hardware_buffer.h>
+#include <media/NdkImageReader.h>
+#include <media/NdkMediaCodec.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+namespace fvr {
+
+// Hardware HEVC decoding (Android MediaCodec) straight into GPU-readable buffers:
+// the decoder renders into an AImageReader, and the renderer samples those buffers
+// as textures. Pixels never touch the CPU.
+class VideoDecoder
+{
+public:
+    struct Image
+    {
+        AHardwareBuffer* buffer = nullptr;
+        uint32_t frameIndex = 0;
+        uint64_t trackingTimeUs = 0;
+    };
+
+    // `requestKeyframe` is called when the decoder needs a fresh start.
+    bool Start(uint32_t width, uint32_t height, std::function<void()> requestKeyframe);
+    void Stop();
+    bool IsStarted() const { return m_reader != nullptr; }
+    uint32_t Width() const { return m_width; }
+    uint32_t Height() const { return m_height; }
+
+    // Network thread.
+    void Submit(ReceivedFrame&& frame);
+
+    // Render thread: newest decoded picture, if a new one arrived since the last call.
+    // The returned buffer stays valid until the next successful call.
+    bool AcquireLatest(Image* out);
+
+private:
+    void ThreadMain();
+    bool ConfigureFromKeyframe(const ReceivedFrame& keyframe);
+    void ReleaseCodec();
+
+    uint32_t m_width = 0;
+    uint32_t m_height = 0;
+    std::function<void()> m_requestKeyframe;
+
+    AImageReader* m_reader = nullptr;
+    ANativeWindow* m_window = nullptr;
+    AMediaCodec* m_codec = nullptr;
+    AImage* m_heldImage = nullptr;
+
+    std::thread m_thread;
+    std::atomic<bool> m_running{ false };
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<ReceivedFrame> m_queue;
+
+    // frameIndex -> tracking timestamp, for pictures in flight through the decoder.
+    static constexpr int kMetaRing = 64;
+    std::mutex m_metaMutex;
+    uint32_t m_metaIndex[kMetaRing] = {};
+    uint64_t m_metaTracking[kMetaRing] = {};
+
+    // Stats.
+    uint64_t m_statsStartUs = 0;
+    uint32_t m_decoded = 0;
+    uint64_t m_decodeLatencyUsTotal = 0;
+    uint64_t m_submitTimeUs[kMetaRing] = {};
+};
+
+} // namespace fvr

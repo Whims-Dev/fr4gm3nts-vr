@@ -1,0 +1,280 @@
+// FragmentsVR wire protocol, shared verbatim by the PC driver and the Quest app.
+// See docs/protocol.md for the flow. All integers and floats are little-endian
+// (both ends are x86-64 / ARM64, which already are), structs are tightly packed.
+#pragma once
+
+#include <cstdint>
+
+namespace fvr::proto {
+
+inline constexpr uint16_t kVersion = 3; // 2: foveated-encoding parameters, 3: controllers + haptics
+
+inline constexpr uint16_t kDiscoveryPort = 9943; // UDP: headset broadcasts a probe, PC answers
+inline constexpr uint16_t kControlPort = 9944;   // TCP: session setup and control messages
+inline constexpr uint16_t kStreamPort = 9945;    // UDP: video PC->headset, tracking headset->PC
+
+inline constexpr uint32_t kMaxVideoPayload = 1400; // keeps each datagram under a 1500-byte MTU
+
+#pragma pack(push, 1)
+
+// ---------------------------------------------------------------- discovery (UDP 9943)
+
+inline constexpr char kProbeMagic[4] = { 'F', 'V', 'R', 'Q' };
+inline constexpr char kAnnounceMagic[4] = { 'F', 'V', 'R', 'A' };
+
+struct DiscoveryProbe // headset -> broadcast
+{
+    char magic[4]; // kProbeMagic
+    uint16_t version;
+};
+
+struct DiscoveryAnnounce // PC -> headset (unicast reply)
+{
+    char magic[4]; // kAnnounceMagic
+    uint16_t version;
+    uint16_t controlPort;
+    uint16_t streamPort;
+    char hostName[64]; // PC name, null-terminated
+};
+
+// ---------------------------------------------------------------- control (TCP 9944)
+// Every message: ControlHeader, then `size` bytes of payload.
+
+enum class ControlType : uint16_t
+{
+    Hello = 1,           // headset -> PC, first message
+    StreamConfig = 2,    // PC -> headset, reply to Hello
+    RequestKeyframe = 3, // headset -> PC, no payload
+    Ping = 4,            // either way
+    Pong = 5,            // reply to Ping
+    Haptic = 6,          // PC -> headset, HapticPayload
+};
+
+struct ControlHeader
+{
+    uint16_t type; // ControlType
+    uint16_t reserved;
+    uint32_t size; // payload bytes following this header
+};
+
+// Field of view per eye as OpenXR reports it (XrFovf): angles in radians,
+// left/down negative, right/up positive.
+struct EyeFov
+{
+    float angleLeft;
+    float angleRight;
+    float angleUp;
+    float angleDown;
+};
+
+struct Hello
+{
+    uint16_t version;
+    uint16_t reserved;
+    uint32_t eyeWidth;  // recommended per-eye render size from the headset
+    uint32_t eyeHeight;
+    float refreshRate;  // Hz the headset display will run at
+    EyeFov fov[2];      // [0] left, [1] right
+    float ipdMeters;
+    char deviceName[64];
+};
+
+enum class Codec : uint32_t
+{
+    Hevc = 1,
+};
+
+// Foveated encoding for one eye, applied separately on each axis. Coordinates are
+// 0..1 across the eye: "source" = the eye's real view (as SteamVR rendered it and as
+// the headset displays it), "encoded" = position in the transmitted video.
+// The source range [srcStart, srcEnd] (around the lens center) is mapped to the
+// encoded range [encStart, encEnd]; the edges on either side share what's left.
+// Identity (no foveation): src == enc. See FoveateAxis / UnfoveateAxis below.
+struct EyeFoveation
+{
+    float srcStartX, srcEndX, encStartX, encEndX;
+    float srcStartY, srcEndY, encStartY, encEndY; // Y runs top (0) to bottom (1)
+};
+
+struct StreamConfig
+{
+    uint32_t width;  // full side-by-side frame (both eyes)
+    uint32_t height;
+    uint32_t codec;  // Codec
+    float fps;
+    uint32_t bitrateBps;
+    // Resolution per eye the headset should display at after undoing foveation
+    // (larger than width/2 x height when foveation is on).
+    uint32_t eyeDisplayWidth;
+    uint32_t eyeDisplayHeight;
+    EyeFoveation foveation[2]; // [0] left, [1] right
+};
+
+// Source position -> encoded position on one axis.
+inline float FoveateAxis(float s, float s0, float s1, float e0, float e1)
+{
+    if (s < s0)
+        return s0 > 0.0f ? s * (e0 / s0) : e0;
+    if (s <= s1)
+        return e0 + (s - s0) * ((e1 - e0) / (s1 - s0));
+    return s1 < 1.0f ? e1 + (s - s1) * ((1.0f - e1) / (1.0f - s1)) : e1;
+}
+
+// Encoded position -> source position on one axis (inverse of FoveateAxis).
+inline float UnfoveateAxis(float e, float s0, float s1, float e0, float e1)
+{
+    if (e < e0)
+        return e0 > 0.0f ? e * (s0 / e0) : s0;
+    if (e <= e1)
+        return s0 + (e - e0) * ((s1 - s0) / (e1 - e0));
+    return e1 < 1.0f ? s1 + (e - e1) * ((1.0f - s1) / (1.0f - e1)) : s1;
+}
+
+// Builds one axis of foveation: `center` is the lens center (0..1), `size` the
+// source fraction kept dense, `density` how many times the plain density it gets.
+inline void MakeFoveationAxis(float center, float size, float density, float* s0, float* s1, float* e0, float* e1)
+{
+    if (density <= 1.0f || size <= 0.0f || size >= 1.0f) {
+        *s0 = *e0 = 0.25f;
+        *s1 = *e1 = 0.75f; // identity
+        return;
+    }
+    float start = center - size * 0.5f;
+    if (start < 0.0f) start = 0.0f;
+    if (start > 1.0f - size) start = 1.0f - size;
+    const float end = start + size;
+    float encodedCenter = size * density;
+    if (encodedCenter > 0.95f) encodedCenter = 0.95f;
+    const float edges = 1.0f - encodedCenter;
+    const float outside = start + (1.0f - end);
+    *s0 = start;
+    *s1 = end;
+    *e0 = edges * (start / outside); // edges keep equal density on both sides
+    *e1 = *e0 + encodedCenter;
+}
+
+// A game asked a controller to vibrate.
+struct HapticPayload
+{
+    uint8_t hand; // 0 left, 1 right
+    uint8_t reserved[3];
+    float durationSeconds; // 0 = shortest pulse the controller can do
+    float frequency;       // Hz, 0 = controller default
+    float amplitude;       // 0..1
+};
+
+struct PingPayload
+{
+    uint64_t senderTimeUs; // sender's monotonic clock
+};
+
+struct PongPayload
+{
+    uint64_t echoedTimeUs;   // PingPayload::senderTimeUs, unchanged
+    uint64_t responderTimeUs; // responder's monotonic clock when replying
+};
+
+// ---------------------------------------------------------------- stream (UDP 9945)
+// The PC learns the headset's UDP address from the tracking packets it sends, and
+// only accepts them from the IP of the connected control client.
+
+enum class StreamType : uint8_t
+{
+    Video = 1,    // PC -> headset
+    Tracking = 2, // headset -> PC
+};
+
+enum VideoFlags : uint8_t
+{
+    VideoFlagKeyframe = 1 << 0,
+};
+
+// One fragment of an encoded frame. A frame is complete when all `packetCount`
+// fragments with its frameIndex have arrived; payloads concatenate in packetIndex order.
+struct VideoPacketHeader
+{
+    uint8_t type;  // StreamType::Video
+    uint8_t flags; // VideoFlags
+    uint16_t packetIndex;
+    uint16_t packetCount;
+    uint16_t reserved;
+    uint32_t frameIndex; // increases by 1 per encoded frame sent
+    uint32_t frameSize;  // total bytes of the encoded frame
+    // TrackingPacket::sampleTimeUs of the newest head pose SteamVR had when it
+    // composited this frame (0 = none). The headset looks up the pose it sent with
+    // that timestamp and submits the frame at that pose, so its compositor can
+    // correct for head motion since then.
+    uint64_t trackingTimeUs;
+};
+
+struct Pose
+{
+    float position[3];    // meters, OpenXR LOCAL_FLOOR / STAGE space (+Y up, -Z forward)
+    float orientation[4]; // quaternion x, y, z, w
+    float linearVelocity[3];
+    float angularVelocity[3];
+};
+
+enum TrackingFlags : uint32_t
+{
+    TrackingHeadValid = 1 << 0,
+};
+
+enum ControllerFlags : uint32_t
+{
+    ControllerActive = 1 << 0,    // the controller is on and tracked by the headset
+    ControllerPoseValid = 1 << 1, // pose below is usable this sample
+};
+
+// Buttons as a bitmask. On the left controller, X/Y take the A/B bits and the menu
+// button is Menu; the right controller's Meta button belongs to the headset's system.
+enum ControllerButtons : uint32_t
+{
+    ButtonAClick = 1 << 0,  // A (right) / X (left)
+    ButtonATouch = 1 << 1,
+    ButtonBClick = 1 << 2,  // B (right) / Y (left)
+    ButtonBTouch = 1 << 3,
+    ButtonStickClick = 1 << 4,
+    ButtonStickTouch = 1 << 5,
+    ButtonTriggerTouch = 1 << 6,
+    ButtonMenuClick = 1 << 7, // left controller only
+    ButtonThumbrestTouch = 1 << 8,
+};
+
+struct ControllerState
+{
+    uint32_t flags;  // ControllerFlags
+    Pose pose;       // grip pose (OpenXR /input/grip/pose), same space as the head
+    float trigger;   // 0..1
+    float grip;      // 0..1 (squeeze)
+    float stickX;    // -1..1, right positive
+    float stickY;    // -1..1, up positive
+    uint32_t buttons; // ControllerButtons
+};
+
+struct TrackingPacket
+{
+    uint8_t type; // StreamType::Tracking
+    uint8_t reserved[3];
+    uint32_t flags;           // TrackingFlags
+    uint64_t sampleTimeUs;    // headset monotonic clock when the pose was sampled
+    uint64_t predictedTimeUs; // headset clock the pose was predicted for (0 = not predicted)
+    Pose head;
+    ControllerState controllers[2]; // [0] left, [1] right
+};
+
+#pragma pack(pop)
+
+static_assert(sizeof(DiscoveryProbe) == 6);
+static_assert(sizeof(DiscoveryAnnounce) == 74);
+static_assert(sizeof(ControlHeader) == 8);
+static_assert(sizeof(Hello) == 116);
+static_assert(sizeof(EyeFoveation) == 32);
+static_assert(sizeof(StreamConfig) == 92);
+static_assert(sizeof(VideoPacketHeader) == 24);
+static_assert(sizeof(Pose) == 52);
+static_assert(sizeof(HapticPayload) == 16);
+static_assert(sizeof(ControllerState) == 76);
+static_assert(sizeof(TrackingPacket) == 228);
+
+} // namespace fvr::proto

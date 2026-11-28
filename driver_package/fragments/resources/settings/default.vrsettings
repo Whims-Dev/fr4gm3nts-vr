@@ -1,0 +1,25 @@
+﻿{
+    "driver_fragments": {
+        "enable": true,
+
+        "renderWidth": 1440,
+        "renderHeight": 1584,
+        "renderScale": 1.25,
+
+        "outputWidth": 3264,
+        "outputHeight": 1728,
+
+        "refreshRate": 90,
+        "ipdMeters": 0.064,
+
+        "showPreviewWindow": true,
+
+        "bitrateMbps": 150,
+        "encoderPreset": 1,
+
+        "foveatedEncoding": true,
+        "foveationCenterSize": 0.5,
+        "foveationDensity": 1.3,
+        "recordDir": ""
+    }
+}

@@ -1,0 +1,387 @@
+#include "direct_mode.h"
+
+#include "frame_sink.h"
+#include "log.h"
+
+#include <d3dcompiler.h>
+#include <dxgi.h>
+
+#include <algorithm>
+#include <cstring>
+#include <iterator>
+
+using Microsoft::WRL::ComPtr;
+
+namespace fvr {
+
+namespace {
+
+const char* kShader = R"(
+Texture2D layerTexture : register(t0);
+SamplerState linearSampler : register(s0);
+cbuffer Constants : register(b0)
+{
+    float4 uvRect;   // xy = top-left uv, zw = size
+    float4 options;  // x = 1 to re-encode linear samples as sRGB
+    float4 fovX;     // foveation, x axis: srcStart, srcEnd, encStart, encEnd
+    float4 fovY;     // same for y
+};
+struct VSOut { float4 pos : SV_Position; float2 enc : TEXCOORD0; };
+
+// Encoded position -> real view position (fvr::proto::UnfoveateAxis).
+float Unfoveate(float e, float4 f)
+{
+    if (e < f.z) return f.z > 0.0 ? e * (f.x / f.z) : f.x;
+    if (e <= f.w) return f.x + (e - f.z) * ((f.y - f.x) / (f.w - f.z));
+    return f.w < 1.0 ? f.y + (e - f.w) * ((1.0 - f.y) / (1.0 - f.w)) : f.y;
+}
+
+VSOut VS(uint id : SV_VertexID)
+{
+    // One triangle covering the eye's viewport; p = 0..1 across it.
+    float2 p = float2((id << 1) & 2, id & 2);
+    VSOut o;
+    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    o.enc = p;
+    return o;
+}
+
+float4 PS(VSOut i) : SV_Target
+{
+    // Each output pixel is a spot in the (foveated) video; find which part of the
+    // eye's real view belongs there, then sample the layer at that spot.
+    float2 view = float2(Unfoveate(i.enc.x, fovX), Unfoveate(i.enc.y, fovY));
+    float4 c = layerTexture.Sample(linearSampler, uvRect.xy + view * uvRect.zw);
+    if (options.x > 0.5)
+    {
+        float3 lo = c.rgb * 12.92;
+        float3 hi = 1.055 * pow(max(c.rgb, 0.0), 1.0 / 2.4) - 0.055;
+        c.rgb = lerp(lo, hi, step(0.0031308, c.rgb));
+    }
+    return c;
+}
+)";
+
+struct Constants
+{
+    float uvRect[4];
+    float options[4];
+    float fovX[4];
+    float fovY[4];
+};
+
+// Which view to sample a layer texture through, and whether the result is linear
+// (needs sRGB re-encoding, since the encoder expects sRGB-encoded 8-bit values).
+void ViewFormatFor(DXGI_FORMAT f, DXGI_FORMAT* view, bool* encode)
+{
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        *view = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; *encode = true; return;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        *view = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; *encode = true; return;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        *view = DXGI_FORMAT_R16G16B16A16_FLOAT; *encode = true; return;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        *view = DXGI_FORMAT_R10G10B10A2_UNORM; *encode = false; return;
+    default:
+        *view = f; *encode = false; return; // plain UNORM: already sRGB-encoded values
+    }
+}
+
+} // namespace
+
+bool DirectModeCompositor::Init(FrameSink* sink, uint32_t outputWidth, uint32_t outputHeight)
+{
+    m_sink = sink;
+    m_device = sink->Device();
+    m_context = sink->Context();
+    m_width = outputWidth & ~1u;
+    m_height = outputHeight;
+    return CreatePipeline();
+}
+
+void DirectModeCompositor::Shutdown()
+{
+    std::lock_guard l(m_mutex);
+    m_textures.clear();
+    m_sets.clear();
+    m_layers.clear();
+    m_syncTextures.clear();
+    m_targets.clear();
+}
+
+bool DirectModeCompositor::CreatePipeline()
+{
+    ComPtr<ID3DBlob> vsBlob, psBlob, errors;
+    if (FAILED(D3DCompile(kShader, std::strlen(kShader), "compositor", nullptr, nullptr, "VS", "vs_5_0", 0, 0,
+            &vsBlob, &errors)) ||
+        FAILED(D3DCompile(kShader, std::strlen(kShader), "compositor", nullptr, nullptr, "PS", "ps_5_0", 0, 0,
+            &psBlob, &errors))) {
+        Log("compositor shader compile failed: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        return false;
+    }
+    m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_vs);
+    m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_ps);
+
+    D3D11_BUFFER_DESC cb{ sizeof(Constants), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE };
+    m_device->CreateBuffer(&cb, nullptr, &m_constants);
+
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    m_device->CreateSamplerState(&sd, &m_sampler);
+
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    m_device->CreateBlendState(&bd, &m_opaque);
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    m_device->CreateBlendState(&bd, &m_alphaBlend);
+
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    m_device->CreateRasterizerState(&rd, &m_raster);
+
+    return m_vs && m_ps && m_constants && m_sampler && m_opaque && m_alphaBlend && m_raster;
+}
+
+void DirectModeCompositor::SetFoveation(const proto::EyeFoveation (&foveation)[2])
+{
+    std::lock_guard l(m_mutex); // Present reads these under the same lock
+    m_foveation[0] = foveation[0];
+    m_foveation[1] = foveation[1];
+}
+
+// ---- swap texture sets (SteamVR renders into these) ----
+
+void DirectModeCompositor::CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc, SwapTextureSet_t* out)
+{
+    std::lock_guard l(m_mutex);
+    *out = {};
+    const auto format = static_cast<DXGI_FORMAT>(desc->nFormat);
+    DXGI_FORMAT viewFormat;
+    bool encode;
+    ViewFormatFor(format, &viewFormat, &encode);
+
+    SwapSet set;
+    set.pid = pid;
+    for (int i = 0; i < 3; ++i) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = desc->nWidth;
+        td.Height = desc->nHeight;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = format;
+        td.SampleDesc.Count = desc->nSampleCount ? desc->nSampleCount : 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+        SwapTexture tex;
+        HRESULT hr = m_device->CreateTexture2D(&td, nullptr, &tex.texture);
+        if (FAILED(hr)) {
+            Log("direct mode: swap texture %ux%u format %d failed (0x%08lx)", td.Width, td.Height, format,
+                static_cast<unsigned long>(hr));
+            return;
+        }
+        if (td.SampleDesc.Count == 1) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+            sv.Format = viewFormat;
+            sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sv.Texture2D.MipLevels = 1;
+            m_device->CreateShaderResourceView(tex.texture.Get(), &sv, &tex.srv);
+        }
+        tex.encodeToSrgb = encode;
+
+        ComPtr<IDXGIResource> res;
+        HANDLE shared = nullptr;
+        tex.texture.As(&res);
+        if (!res || FAILED(res->GetSharedHandle(&shared)))
+            return;
+        const auto handle = reinterpret_cast<vr::SharedTextureHandle_t>(shared);
+        set.handles[i] = handle;
+        out->rSharedTextureHandles[i] = handle;
+        m_textures.emplace(handle, std::move(tex));
+    }
+    m_sets.push_back(set);
+    Log("direct mode: texture set for pid %u: %ux%u format %d x%u", pid, desc->nWidth, desc->nHeight, format,
+        desc->nSampleCount);
+}
+
+void DirectModeCompositor::DestroySwapTextureSet(vr::SharedTextureHandle_t handle)
+{
+    std::lock_guard l(m_mutex);
+    for (auto it = m_sets.begin(); it != m_sets.end(); ++it) {
+        if (std::find(std::begin(it->handles), std::end(it->handles), handle) != std::end(it->handles)) {
+            for (auto h : it->handles)
+                m_textures.erase(h);
+            m_sets.erase(it);
+            return;
+        }
+    }
+}
+
+void DirectModeCompositor::DestroyAllSwapTextureSets(uint32_t pid)
+{
+    std::lock_guard l(m_mutex);
+    for (auto it = m_sets.begin(); it != m_sets.end();) {
+        if (it->pid == pid) {
+            for (auto h : it->handles)
+                m_textures.erase(h);
+            it = m_sets.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void DirectModeCompositor::GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*indices)[2])
+{
+    std::lock_guard l(m_mutex);
+    for (int eye = 0; eye < 2; ++eye) {
+        (*indices)[eye] = 0;
+        for (const SwapSet& s : m_sets) {
+            for (uint32_t i = 0; i < 3; ++i) {
+                if (s.handles[i] == handles[eye])
+                    (*indices)[eye] = (i + 1) % 3;
+            }
+        }
+    }
+}
+
+// ---- per-frame composition ----
+
+void DirectModeCompositor::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
+{
+    std::lock_guard l(m_mutex);
+    if (m_layers.size() >= 16)
+        return;
+    Layer layer;
+    for (int eye = 0; eye < 2; ++eye) {
+        layer.texture[eye] = perEye[eye].hTexture;
+        layer.bounds[eye] = perEye[eye].bounds;
+    }
+    layer.pose = perEye[0].mHmdPose;
+    m_layers.push_back(layer);
+}
+
+void DirectModeCompositor::DrawLayerEye(const SwapTexture& tex, const vr::VRTextureBounds_t& b, int eye, bool blend)
+{
+    if (!tex.srv)
+        return;
+
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(m_context->Map(m_constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        const proto::EyeFoveation& f = m_foveation[eye == 0 ? 0 : 1];
+        Constants c{ { b.uMin, b.vMin, b.uMax - b.uMin, b.vMax - b.vMin }, { tex.encodeToSrgb ? 1.0f : 0.0f, 0, 0, 0 },
+            { f.srcStartX, f.srcEndX, f.encStartX, f.encEndX }, { f.srcStartY, f.srcEndY, f.encStartY, f.encEndY } };
+        std::memcpy(mapped.pData, &c, sizeof(c));
+        m_context->Unmap(m_constants.Get(), 0);
+    }
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = eye == 0 ? 0.0f : static_cast<float>(m_width / 2);
+    vp.Width = static_cast<float>(m_width / 2);
+    vp.Height = static_cast<float>(m_height);
+    vp.MaxDepth = 1.0f;
+    m_context->RSSetViewports(1, &vp);
+    m_context->OMSetBlendState(blend ? m_alphaBlend.Get() : m_opaque.Get(), nullptr, 0xFFFFFFFF);
+    ID3D11ShaderResourceView* srv = tex.srv.Get();
+    m_context->PSSetShaderResources(0, 1, &srv);
+    m_context->Draw(3, 0);
+}
+
+void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
+{
+    std::lock_guard l(m_mutex);
+    std::vector<Layer> layers;
+    layers.swap(m_layers);
+
+    // SteamVR signals "all layers finished rendering" through this texture's keyed mutex.
+    ComPtr<IDXGIKeyedMutex> sync;
+    if (syncTexture) {
+        auto it = m_syncTextures.find(syncTexture);
+        if (it == m_syncTextures.end()) {
+            ComPtr<ID3D11Texture2D> t;
+            if (SUCCEEDED(m_device->OpenSharedResource(reinterpret_cast<HANDLE>(syncTexture), IID_PPV_ARGS(&t))))
+                it = m_syncTextures.emplace(syncTexture, t).first;
+        }
+        if (it != m_syncTextures.end())
+            it->second.As(&sync);
+    }
+    if (sync && sync->AcquireSync(0, 100) != S_OK)
+        return;
+
+    int slot = -1;
+    ID3D11Texture2D* target = m_sink->BeginFrame(m_width, m_height, &slot);
+    if (target) {
+        auto rt = m_targets.find(target);
+        if (rt == m_targets.end()) {
+            ComPtr<ID3D11RenderTargetView> rtv;
+            m_device->CreateRenderTargetView(target, nullptr, &rtv);
+            rt = m_targets.emplace(target, rtv).first;
+        }
+        const float black[4] = { 0, 0, 0, 1 };
+        ID3D11RenderTargetView* rtv = rt->second.Get();
+        m_context->ClearRenderTargetView(rtv, black);
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetInputLayout(nullptr);
+        m_context->VSSetShader(m_vs.Get(), nullptr, 0);
+        m_context->PSSetShader(m_ps.Get(), nullptr, 0);
+        ID3D11Buffer* cb = m_constants.Get();
+        m_context->VSSetConstantBuffers(0, 1, &cb);
+        m_context->PSSetConstantBuffers(0, 1, &cb);
+        ID3D11SamplerState* s = m_sampler.Get();
+        m_context->PSSetSamplers(0, 1, &s);
+        m_context->RSSetState(m_raster.Get());
+
+        // First layer is the scene; later ones (dashboard, overlays) blend on top.
+        for (size_t i = 0; i < layers.size(); ++i) {
+            for (int eye = 0; eye < 2; ++eye) {
+                auto tex = m_textures.find(layers[i].texture[eye]);
+                if (tex != m_textures.end())
+                    DrawLayerEye(tex->second, layers[i].bounds[eye], eye, i > 0);
+            }
+        }
+        ID3D11ShaderResourceView* none = nullptr;
+        m_context->PSSetShaderResources(0, 1, &none);
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+    if (sync)
+        sync->ReleaseSync(0);
+
+    if (!m_loggedFormats && !layers.empty()) {
+        m_loggedFormats = true;
+        Log("direct mode: first frame with %zu layer(s)", layers.size());
+    }
+
+    if (target) {
+        uint64_t trackingTime = 0;
+        if (!layers.empty() && m_matchPose)
+            trackingTime = m_matchPose(layers[0].pose);
+        if (trackingTime == 0 && ++m_unmatchedFrames % 300 == 1)
+            Log("direct mode: couldn't match a frame's render pose to a headset sample (%llu so far)",
+                static_cast<unsigned long long>(m_unmatchedFrames));
+        m_sink->EndFrame(slot, ++m_frameCounter, trackingTime);
+    }
+}
+
+void DirectModeCompositor::PostPresent(const Throttling_t*)
+{
+    // Pace SteamVR to the (simulated) display refresh.
+    if (m_pace)
+        m_pace();
+}
+
+} // namespace fvr

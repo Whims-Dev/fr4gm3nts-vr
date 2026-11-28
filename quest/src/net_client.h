@@ -1,0 +1,93 @@
+#pragma once
+
+#include <fvr_protocol.h>
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fvr {
+
+struct ReceivedFrame
+{
+    std::vector<uint8_t> data; // one HEVC access unit
+    uint32_t frameIndex = 0;
+    bool keyframe = false;
+    uint64_t trackingTimeUs = 0;
+};
+
+// Headset end of docs/protocol.md. One background thread finds the PC, runs the
+// control session, and reassembles video; it reconnects by itself if the PC goes away.
+class NetClient
+{
+public:
+    enum class State { Searching, Connected };
+    using FrameHandler = std::function<void(ReceivedFrame&&)>;
+
+    using HapticHandler = std::function<void(const proto::HapticPayload&)>;
+
+    void Start(const proto::Hello& hello, FrameHandler onFrame, HapticHandler onHaptic);
+    void Stop();
+
+    State GetState() const { return m_state.load(); }
+    bool GetStreamConfig(proto::StreamConfig* out);
+    std::string PcName();
+
+    // Any thread.
+    void SendTracking(const proto::TrackingPacket& packet);
+    void RequestKeyframe();
+
+private:
+    void ThreadMain();
+    bool Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* streamPort);
+    void RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamPort);
+    bool SendControl(proto::ControlType type, const void* payload, uint32_t size);
+    void HandleVideoPacket(const uint8_t* data, int size);
+    void CloseSockets();
+
+    proto::Hello m_hello{};
+    FrameHandler m_onFrame;
+    HapticHandler m_onHaptic;
+    std::thread m_thread;
+    std::atomic<bool> m_running{ false };
+    std::atomic<State> m_state{ State::Searching };
+
+    std::mutex m_mutex; // guards the fields below that other threads read
+    int m_tcp = -1;
+    int m_udp = -1;
+    uint32_t m_pcIp = 0;
+    uint16_t m_pcStreamPort = 0;
+    proto::StreamConfig m_config{};
+    bool m_haveConfig = false;
+    std::string m_pcName;
+
+    // Reassembly (session thread only).
+    struct Partial
+    {
+        uint16_t count = 0;
+        uint16_t received = 0;
+        uint8_t flags = 0;
+        uint32_t frameSize = 0;
+        uint64_t trackingTimeUs = 0;
+        std::vector<std::vector<uint8_t>> chunks;
+    };
+    std::map<uint32_t, Partial> m_partials;
+    int64_t m_newestDone = -1;
+    bool m_waitingForKeyframe = true;
+    uint64_t m_lastKeyframeRequestUs = 0;
+    uint64_t m_lastPingUs = 0;
+
+    // Stats, logged every 5 s.
+    uint64_t m_statsStartUs = 0;
+    uint32_t m_framesOk = 0;
+    uint32_t m_framesLost = 0;
+    uint64_t m_bytes = 0;
+    float m_lastRttMs = 0.0f;
+};
+
+} // namespace fvr

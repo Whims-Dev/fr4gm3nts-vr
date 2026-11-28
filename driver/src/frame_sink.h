@@ -1,0 +1,143 @@
+#pragma once
+
+#include "config.h"
+#include "nvenc_encoder.h"
+
+#include <openvr_driver.h>
+
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+namespace fvr {
+
+class PreviewWindow;
+
+// Receives SteamVR's final composited frame for each refresh and turns it into video.
+// The frame already contains the game, the SteamVR dashboard and any Steam overlay
+// popups (such as purchase confirmations), side by side for both eyes.
+//
+//   SteamVR present thread:  shared backbuffer --copy--> slot texture --> queue
+//   encoder thread:          newest queued slot --NVENC--> HEVC access unit --> callback / recording
+//
+// The present thread never waits for the encoder; if encoding falls behind, the
+// oldest unencoded frames are dropped so latency doesn't pile up.
+class FrameSink
+{
+public:
+    using FrameCallback = std::function<void(const EncodedFrame&)>;
+
+    bool Init(const Config& config);
+    void Shutdown();
+
+    // LUID of the GPU we opened. SteamVR must composite on the same GPU so the
+    // shared backbuffer can be opened here without a cross-adapter copy.
+    uint64_t AdapterLuid() const { return m_adapterLuid; }
+
+    void SetPreview(PreviewWindow* preview) { m_preview = preview; }
+
+    // Receives every encoded frame on the encoder thread (the network sender hooks in here).
+    void SetFrameCallback(FrameCallback cb);
+
+    // Next encoded frame will be a keyframe (a receiver joined or lost data).
+    void RequestKeyframe() { m_keyframeRequested = true; }
+
+
+    // Writes the next `seconds` of video to a .h265 file. Returns the path, or an error message.
+    std::string StartRecording(double seconds);
+
+    // One-line human-readable status for logs and debug requests.
+    std::string StatusLine();
+
+    // Direct mode: the compositor draws each frame into a free encoder slot texture
+    // (RGBA8, width x height), then hands it over with the matching tracking timestamp.
+    // BeginFrame returns nullptr if the encoder is still busy with every slot.
+    ID3D11Texture2D* BeginFrame(uint32_t width, uint32_t height, int* slotIndex);
+    void EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeUs);
+
+    ID3D11Device* Device() const { return m_device.Get(); }
+    ID3D11DeviceContext* Context() const { return m_context.Get(); }
+
+private:
+    static constexpr int kSlotCount = 3;
+    enum SlotState : int { SlotFree = 0, SlotQueued = 1, SlotEncoding = 2 };
+
+    struct Slot
+    {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11Query> copyDone;
+        std::atomic<int> state{ SlotFree };
+        uint64_t frameId = 0;
+        double presentTime = 0.0;
+        uint64_t trackingTimeUs = 0;
+    };
+
+
+    bool EnsureSlots(const D3D11_TEXTURE2D_DESC& sharedDesc);
+    void EncodeThreadMain();
+    void HandleRecording(const EncodedFrame& frame);
+    void LogStatsIfDue();
+
+    Config m_config;
+
+    Microsoft::WRL::ComPtr<ID3D11Device> m_device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;
+    uint64_t m_adapterLuid = 0;
+
+
+    Slot m_slots[kSlotCount];
+    uint32_t m_slotWidth = 0;
+    uint32_t m_slotHeight = 0;
+    DXGI_FORMAT m_slotFormat = DXGI_FORMAT_UNKNOWN;
+    int m_nextSlot = 0;
+    std::atomic<bool> m_encoderFailed{ false };
+
+    NvencEncoder m_encoder;
+    std::thread m_encodeThread;
+    std::atomic<bool> m_running{ false };
+    std::mutex m_queueMutex;
+    std::condition_variable m_queueCv;
+    std::deque<int> m_queue;
+    std::atomic<bool> m_keyframeRequested{ true };
+
+    std::mutex m_callbackMutex;
+    FrameCallback m_callback;
+
+    PreviewWindow* m_preview = nullptr;
+
+    // Recording (encoder thread writes, control thread starts).
+    std::mutex m_recordMutex;
+    FILE* m_recordFile = nullptr;
+    std::string m_recordPath;
+    double m_recordEnd = 0.0;
+    bool m_recordStarted = false; // waiting for a keyframe before writing
+    uint64_t m_recordFrames = 0;
+    uint64_t m_recordBytes = 0;
+
+    // Stats, reset every 10 s. Present-thread and encoder-thread counters are atomics.
+    std::atomic<uint64_t> m_presented{ 0 };
+    std::atomic<uint64_t> m_droppedMutex{ 0 };
+    std::atomic<uint64_t> m_droppedBusy{ 0 };
+    std::atomic<uint64_t> m_droppedStale{ 0 };
+    std::atomic<uint64_t> m_encoded{ 0 };
+    std::atomic<uint64_t> m_encodedBytes{ 0 };
+    std::atomic<uint64_t> m_keyframes{ 0 };
+    std::atomic<uint64_t> m_encodeMicrosTotal{ 0 };
+    std::atomic<uint64_t> m_encodeMicrosMax{ 0 };
+    std::atomic<uint64_t> m_latencyMicrosTotal{ 0 }; // present -> encoded
+    double m_statsStart = 0.0;
+    std::mutex m_statsMutex;
+    std::string m_lastStatus = "no frames yet";
+};
+
+} // namespace fvr

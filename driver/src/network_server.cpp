@@ -1,0 +1,447 @@
+#include "network_server.h"
+
+#include "log.h"
+#include "vsync_clock.h"
+
+#include <ws2tcpip.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace fvr {
+
+namespace {
+
+SOCKET MakeUdpSocket(uint16_t port, int recvTimeoutMs)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET)
+        return s;
+
+    DWORD timeout = static_cast<DWORD>(recvTimeoutMs);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        Log("network: can't bind UDP port %u (error %d) - is another copy running?", port, WSAGetLastError());
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+uint64_t NowMicros()
+{
+    return static_cast<uint64_t>(VsyncClock::Now() * 1e6);
+}
+
+std::string IpToString(uint32_t ipNetworkOrder)
+{
+    in_addr a{};
+    a.s_addr = ipNetworkOrder;
+    char buf[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, &a, buf, sizeof(buf));
+    return buf;
+}
+
+void CloseSocket(SOCKET& s)
+{
+    if (s != INVALID_SOCKET) {
+        closesocket(s);
+        s = INVALID_SOCKET;
+    }
+}
+
+} // namespace
+
+bool NetworkServer::Start(const proto::StreamConfig& config, Callbacks callbacks)
+{
+    m_config = config;
+    m_cb = std::move(callbacks);
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        Log("network: WSAStartup failed");
+        return false;
+    }
+    m_wsaStarted = true;
+
+    m_discoverySocket = MakeUdpSocket(proto::kDiscoveryPort, 250);
+    m_streamSocket = MakeUdpSocket(proto::kStreamPort, 250);
+    if (m_discoverySocket == INVALID_SOCKET || m_streamSocket == INVALID_SOCKET) {
+        Stop();
+        return false;
+    }
+
+    // Video bursts ~100 datagrams per frame; give the OS room to queue them.
+    int sndbuf = 8 * 1024 * 1024;
+    setsockopt(m_streamSocket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+
+    m_listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(proto::kControlPort);
+    if (m_listenSocket == INVALID_SOCKET ||
+        bind(m_listenSocket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        listen(m_listenSocket, 2) == SOCKET_ERROR) {
+        Log("network: can't listen on TCP port %u (error %d)", proto::kControlPort, WSAGetLastError());
+        Stop();
+        return false;
+    }
+
+    m_packet.resize(sizeof(proto::VideoPacketHeader) + proto::kMaxVideoPayload);
+    m_statsStart = VsyncClock::Now();
+    m_running = true;
+    m_discoveryThread = std::thread(&NetworkServer::DiscoveryThread, this);
+    m_controlThread = std::thread(&NetworkServer::ControlThread, this);
+    m_streamThread = std::thread(&NetworkServer::StreamThread, this);
+
+    Log("network: listening (discovery UDP %u, control TCP %u, stream UDP %u)",
+        proto::kDiscoveryPort, proto::kControlPort, proto::kStreamPort);
+    return true;
+}
+
+void NetworkServer::Stop()
+{
+    m_running = false;
+    // Closing sockets unblocks any thread sitting in recv/select.
+    CloseSocket(m_discoverySocket);
+    CloseSocket(m_listenSocket);
+    if (m_discoveryThread.joinable())
+        m_discoveryThread.join();
+    if (m_controlThread.joinable())
+        m_controlThread.join();
+    {
+        std::lock_guard l(m_peerMutex);
+        CloseSocket(m_streamSocket);
+    }
+    if (m_streamThread.joinable())
+        m_streamThread.join();
+    CloseSocket(m_client);
+    m_hasClient = false;
+
+    if (m_wsaStarted) {
+        WSACleanup();
+        m_wsaStarted = false;
+    }
+}
+
+void NetworkServer::SendHaptic(int hand, float durationSeconds, float frequency, float amplitude)
+{
+    if (!m_hasClient)
+        return;
+    proto::HapticPayload h{};
+    h.hand = static_cast<uint8_t>(hand);
+    h.durationSeconds = durationSeconds;
+    h.frequency = frequency;
+    h.amplitude = amplitude;
+    SendControl(proto::ControlType::Haptic, &h, sizeof(h));
+}
+
+void NetworkServer::SetStreamConfig(const proto::StreamConfig& config)
+{
+    std::lock_guard l(m_configMutex);
+    m_config = config;
+}
+
+// ---------------------------------------------------------------- discovery
+
+void NetworkServer::DiscoveryThread()
+{
+    char host[64]{};
+    if (gethostname(host, sizeof(host) - 1) != 0)
+        strcpy_s(host, "PC");
+
+    while (m_running) {
+        proto::DiscoveryProbe probe{};
+        sockaddr_in from{};
+        int fromLen = sizeof(from);
+        const int n = recvfrom(m_discoverySocket, reinterpret_cast<char*>(&probe), sizeof(probe), 0,
+            reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n != static_cast<int>(sizeof(probe)) || std::memcmp(probe.magic, proto::kProbeMagic, 4) != 0)
+            continue;
+
+        proto::DiscoveryAnnounce reply{};
+        std::memcpy(reply.magic, proto::kAnnounceMagic, 4);
+        reply.version = proto::kVersion;
+        reply.controlPort = proto::kControlPort;
+        reply.streamPort = proto::kStreamPort;
+        strncpy_s(reply.hostName, host, _TRUNCATE);
+        sendto(m_discoverySocket, reinterpret_cast<const char*>(&reply), sizeof(reply), 0,
+            reinterpret_cast<sockaddr*>(&from), fromLen);
+    }
+}
+
+// ---------------------------------------------------------------- control
+
+void NetworkServer::ControlThread()
+{
+    while (m_running) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(m_listenSocket, &readable);
+        if (m_client != INVALID_SOCKET)
+            FD_SET(m_client, &readable);
+        timeval tv{ 0, 200'000 };
+        const int ready = select(0, &readable, nullptr, nullptr, &tv);
+        if (!m_running)
+            break;
+        if (ready <= 0)
+            continue;
+
+        if (FD_ISSET(m_listenSocket, &readable))
+            AcceptClient();
+        if (m_client != INVALID_SOCKET && FD_ISSET(m_client, &readable) && !ReadFromClient())
+            DropClient("connection closed");
+    }
+    if (m_client != INVALID_SOCKET)
+        DropClient("server stopping");
+}
+
+void NetworkServer::AcceptClient()
+{
+    sockaddr_in from{};
+    int fromLen = sizeof(from);
+    SOCKET s = accept(m_listenSocket, reinterpret_cast<sockaddr*>(&from), &fromLen);
+    if (s == INVALID_SOCKET)
+        return;
+
+    if (m_client != INVALID_SOCKET)
+        DropClient("replaced by a new connection");
+
+    BOOL noDelay = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+
+    m_client = s;
+    m_rxBuffer.clear();
+    {
+        std::lock_guard l(m_peerMutex);
+        m_clientIp = from.sin_addr.s_addr;
+        m_haveVideoPeer = false;
+        m_clientName.clear();
+    }
+    Log("network: headset connected from %s", IpToString(from.sin_addr.s_addr).c_str());
+}
+
+void NetworkServer::DropClient(const char* reason)
+{
+    CloseSocket(m_client);
+    m_hasClient = false;
+    std::string name;
+    uint32_t ip;
+    {
+        std::lock_guard l(m_peerMutex);
+        ip = m_clientIp;
+        name = m_clientName;
+        m_clientIp = 0;
+        m_haveVideoPeer = false;
+    }
+    Log("network: headset %s (%s) disconnected: %s", name.empty() ? "?" : name.c_str(),
+        IpToString(ip).c_str(), reason);
+    if (m_cb.onDisconnect)
+        m_cb.onDisconnect();
+}
+
+bool NetworkServer::ReadFromClient()
+{
+    uint8_t buf[4096];
+    const int n = recv(m_client, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+    if (n <= 0)
+        return false;
+    m_rxBuffer.insert(m_rxBuffer.end(), buf, buf + n);
+
+    size_t offset = 0;
+    while (m_rxBuffer.size() - offset >= sizeof(proto::ControlHeader)) {
+        proto::ControlHeader h;
+        std::memcpy(&h, m_rxBuffer.data() + offset, sizeof(h));
+        if (h.size > 64 * 1024)
+            return false; // garbage; drop the connection rather than buffer forever
+        if (m_rxBuffer.size() - offset < sizeof(h) + h.size)
+            break;
+        HandleControlMessage(static_cast<proto::ControlType>(h.type), m_rxBuffer.data() + offset + sizeof(h), h.size);
+        offset += sizeof(h) + h.size;
+    }
+    m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + static_cast<ptrdiff_t>(offset));
+    return m_client != INVALID_SOCKET;
+}
+
+void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t* payload, uint32_t size)
+{
+    switch (type) {
+    case proto::ControlType::Hello: {
+        if (size < sizeof(proto::Hello)) {
+            DropClient("short Hello");
+            return;
+        }
+        proto::Hello hello;
+        std::memcpy(&hello, payload, sizeof(hello));
+        hello.deviceName[sizeof(hello.deviceName) - 1] = '\0';
+        if (hello.version != proto::kVersion) {
+            Log("network: headset speaks protocol %u, PC speaks %u", hello.version, proto::kVersion);
+            DropClient("protocol version mismatch");
+            return;
+        }
+        {
+            std::lock_guard l(m_peerMutex);
+            m_clientName = hello.deviceName;
+        }
+        Log("network: hello from '%s': %ux%u per eye @ %.0f Hz, IPD %.1f mm", hello.deviceName,
+            hello.eyeWidth, hello.eyeHeight, hello.refreshRate, hello.ipdMeters * 1000.0f);
+        if (m_cb.onHello)
+            m_cb.onHello(hello);
+        proto::StreamConfig config;
+        {
+            std::lock_guard l(m_configMutex);
+            config = m_config;
+        }
+        SendControl(proto::ControlType::StreamConfig, &config, sizeof(config));
+        m_hasClient = true;
+        break;
+    }
+    case proto::ControlType::RequestKeyframe:
+        if (m_cb.onKeyframeRequest)
+            m_cb.onKeyframeRequest();
+        break;
+    case proto::ControlType::Ping: {
+        if (size < sizeof(proto::PingPayload))
+            return;
+        proto::PingPayload ping;
+        std::memcpy(&ping, payload, sizeof(ping));
+        proto::PongPayload pong{ ping.senderTimeUs, NowMicros() };
+        SendControl(proto::ControlType::Pong, &pong, sizeof(pong));
+        break;
+    }
+    default:
+        break; // unknown messages are ignored so newer headsets can add some
+    }
+}
+
+bool NetworkServer::SendControl(proto::ControlType type, const void* payload, uint32_t size)
+{
+    std::lock_guard l(m_controlSendMutex);
+    if (m_client == INVALID_SOCKET)
+        return false;
+    std::vector<uint8_t> msg(sizeof(proto::ControlHeader) + size);
+    proto::ControlHeader h{ static_cast<uint16_t>(type), 0, size };
+    std::memcpy(msg.data(), &h, sizeof(h));
+    if (size)
+        std::memcpy(msg.data() + sizeof(h), payload, size);
+    return send(m_client, reinterpret_cast<const char*>(msg.data()), static_cast<int>(msg.size()), 0) ==
+           static_cast<int>(msg.size());
+}
+
+// ---------------------------------------------------------------- stream
+
+void NetworkServer::StreamThread()
+{
+    uint8_t buf[512];
+    while (m_running) {
+        sockaddr_in from{};
+        int fromLen = sizeof(from);
+        const int n = recvfrom(m_streamSocket, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+            reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n < static_cast<int>(sizeof(proto::TrackingPacket)) ||
+            buf[0] != static_cast<uint8_t>(proto::StreamType::Tracking))
+            continue;
+
+        bool newPeer = false;
+        {
+            std::lock_guard l(m_peerMutex);
+            if (m_clientIp == 0 || from.sin_addr.s_addr != m_clientIp)
+                continue; // not our session's headset
+            if (!m_haveVideoPeer || m_videoPeer.sin_port != from.sin_port) {
+                m_videoPeer = from;
+                m_haveVideoPeer = true;
+                newPeer = true;
+            }
+        }
+        if (newPeer) {
+            Log("network: streaming video to %s:%u", IpToString(from.sin_addr.s_addr).c_str(), ntohs(from.sin_port));
+            if (m_cb.onKeyframeRequest)
+                m_cb.onKeyframeRequest(); // a fresh receiver needs a keyframe to start decoding
+        }
+
+        proto::TrackingPacket packet;
+        std::memcpy(&packet, buf, sizeof(packet));
+        ++m_trackingReceived;
+        if (m_cb.onTracking)
+            m_cb.onTracking(packet);
+    }
+}
+
+void NetworkServer::SendFrame(const EncodedFrame& frame)
+{
+    sockaddr_in peer;
+    {
+        std::lock_guard l(m_peerMutex);
+        if (!m_haveVideoPeer || m_streamSocket == INVALID_SOCKET)
+            return;
+        peer = m_videoPeer;
+    }
+
+    const uint32_t size = static_cast<uint32_t>(frame.data.size());
+    const uint32_t count = (size + proto::kMaxVideoPayload - 1) / proto::kMaxVideoPayload;
+    if (count == 0 || count > 0xFFFF)
+        return;
+
+    proto::VideoPacketHeader h{};
+    h.type = static_cast<uint8_t>(proto::StreamType::Video);
+    h.flags = frame.isKeyframe ? proto::VideoFlagKeyframe : 0;
+    h.packetCount = static_cast<uint16_t>(count);
+    h.frameIndex = m_frameIndex++;
+    h.frameSize = size;
+    h.trackingTimeUs = frame.trackingTimeUs;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t offset = i * proto::kMaxVideoPayload;
+        const uint32_t chunk = std::min(proto::kMaxVideoPayload, size - offset);
+        h.packetIndex = static_cast<uint16_t>(i);
+        std::memcpy(m_packet.data(), &h, sizeof(h));
+        std::memcpy(m_packet.data() + sizeof(h), frame.data.data() + offset, chunk);
+        const int len = static_cast<int>(sizeof(h) + chunk);
+        if (sendto(m_streamSocket, reinterpret_cast<const char*>(m_packet.data()), len, 0,
+                reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != len)
+            ++m_sendErrors;
+    }
+    ++m_framesSent;
+    m_packetsSent += count;
+    m_bytesSent += size;
+}
+
+std::string NetworkServer::StatusLine()
+{
+    const double now = VsyncClock::Now();
+    const double elapsed = std::max(now - m_statsStart, 0.001);
+    m_statsStart = now;
+    const uint64_t frames = m_framesSent.exchange(0);
+    const uint64_t bytes = m_bytesSent.exchange(0);
+    const uint64_t packets = m_packetsSent.exchange(0);
+    const uint64_t errors = m_sendErrors.exchange(0);
+    const uint64_t tracking = m_trackingReceived.exchange(0);
+
+    std::string name;
+    uint32_t ip;
+    bool streaming;
+    {
+        std::lock_guard l(m_peerMutex);
+        name = m_clientName;
+        ip = m_clientIp;
+        streaming = m_haveVideoPeer;
+    }
+    if (ip == 0)
+        return "network: no headset connected";
+
+    char line[256];
+    snprintf(line, sizeof(line),
+        "network: '%s' at %s, %s, sent %.1f fps / %.1f Mbps / %.0f pkt/s (%llu errors), tracking %.0f Hz",
+        name.empty() ? "?" : name.c_str(), IpToString(ip).c_str(), streaming ? "streaming" : "waiting for tracking",
+        frames / elapsed, bytes * 8.0 / elapsed / 1e6, packets / elapsed, static_cast<unsigned long long>(errors),
+        tracking / elapsed);
+    return line;
+}
+
+} // namespace fvr

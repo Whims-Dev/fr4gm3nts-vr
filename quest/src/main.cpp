@@ -1,0 +1,728 @@
+// FragmentsVR for Quest: open the app, it finds the PC, and SteamVR appears.
+//
+// Every display frame:
+//   1. ask OpenXR where the head will be, send that pose to the PC
+//   2. take the newest decoded video frame (if any) and copy each eye's half into
+//      that eye's swapchain
+//   3. submit it at the head pose the PC rendered it with, so the Quest compositor
+//      re-projects it to where the head actually is now (hides network latency)
+
+#include "common.h"
+#include "controllers.h"
+#include "net_client.h"
+#include "renderer.h"
+#include "video_decoder.h"
+
+#include <android_native_app_glue.h>
+
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_OPENGL_ES
+#include <jni.h>
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace fvr {
+namespace {
+
+constexpr int64_t kGlSrgb8Alpha8 = 0x8C43;
+constexpr int64_t kGlRgba8 = 0x8058;
+constexpr float kSharpening = 0.25f; // Steam Link's default is 0.2
+
+#define XR_CHECK(call)                                                       \
+    do {                                                                     \
+        XrResult r_ = (call);                                                \
+        if (XR_FAILED(r_)) {                                                 \
+            LOGE("%s failed: %d (%s:%d)", #call, r_, __FILE__, __LINE__);    \
+            return false;                                                    \
+        }                                                                    \
+    } while (0)
+
+// ---- pose math (OpenXR and SteamVR share axes: +Y up, -Z forward) ----
+
+XrQuaternionf Mul(const XrQuaternionf& a, const XrQuaternionf& b)
+{
+    return {
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    };
+}
+
+XrVector3f Rotate(const XrQuaternionf& q, const XrVector3f& v)
+{
+    // v' = v + 2w(u x v) + 2(u x (u x v)), u = q.xyz
+    const XrVector3f u{ q.x, q.y, q.z };
+    const XrVector3f t{ 2 * (u.y * v.z - u.z * v.y), 2 * (u.z * v.x - u.x * v.z), 2 * (u.x * v.y - u.y * v.x) };
+    return { v.x + q.w * t.x + (u.y * t.z - u.z * t.y), v.y + q.w * t.y + (u.z * t.x - u.x * t.z),
+        v.z + q.w * t.z + (u.x * t.y - u.y * t.x) };
+}
+
+XrPosef Compose(const XrPosef& a, const XrPosef& b) // a then b (b expressed in a's frame)
+{
+    XrPosef r;
+    r.orientation = Mul(a.orientation, b.orientation);
+    const XrVector3f p = Rotate(a.orientation, b.position);
+    r.position = { a.position.x + p.x, a.position.y + p.y, a.position.z + p.z };
+    return r;
+}
+
+const XrPosef kIdentity{ { 0, 0, 0, 1 }, { 0, 0, 0 } };
+
+// ---- the app ----
+
+struct Swapchain
+{
+    XrSwapchain handle = XR_NULL_HANDLE;
+    int32_t width = 0;
+    int32_t height = 0;
+    std::vector<XrSwapchainImageOpenGLESKHR> images;
+};
+
+class App
+{
+public:
+    explicit App(android_app* app) : m_app(app) {}
+
+    bool Init();
+    void Run();
+    void Shutdown();
+
+private:
+    bool InitOpenXr();
+    bool CreateSession();
+    bool CreateSwapchains(int32_t eyeWidth, int32_t eyeHeight);
+    void DestroySwapchains();
+    void PollXrEvents();
+    void RenderFrame();
+    proto::Hello BuildHello();
+    void HandleAndroidEvents(bool block);
+
+    android_app* m_app;
+    Renderer m_renderer;
+    VideoDecoder m_decoder;
+    NetClient m_net;
+    ControllerInput m_controllers;
+
+    // Vibration requests arrive on the network thread; played on the render thread.
+    std::mutex m_hapticMutex;
+    std::vector<proto::HapticPayload> m_pendingHaptics;
+
+    XrInstance m_instance = XR_NULL_HANDLE;
+    XrSystemId m_system = XR_NULL_SYSTEM_ID;
+    XrSession m_session = XR_NULL_HANDLE;
+    XrSpace m_baseSpace = XR_NULL_HANDLE;
+    XrSpace m_viewSpace = XR_NULL_HANDLE;
+    XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
+    bool m_sessionRunning = false;
+    bool m_exit = false;
+
+    bool m_hasLocalFloor = false;
+    bool m_hasRefreshRate = false;
+    bool m_hasLayerSettings = false;
+    float m_refreshRate = 90.0f;
+
+    std::array<XrViewConfigurationView, 2> m_viewConfig{};
+    std::array<Swapchain, 2> m_swapchains;
+    int64_t m_swapchainFormat = 0;
+
+    // Per-eye FOV we told the PC about; frames come back rendered with exactly these.
+    std::array<XrFovf, 2> m_helloFov{};
+    // Eye position/orientation relative to the head (constant while IPD doesn't change).
+    std::array<XrPosef, 2> m_eyeFromHead{ kIdentity, kIdentity };
+
+    // Head poses we sent, by timestamp, to look up the pose a video frame was rendered at.
+    struct SentPose
+    {
+        uint64_t timeUs;
+        XrPosef pose;
+    };
+    static constexpr size_t kPoseHistory = 512;
+    std::array<SentPose, kPoseHistory> m_sentPoses{};
+    size_t m_sentPoseNext = 0;
+
+    // Streaming delay: how old a frame's render pose is when we show it (smoothed).
+    static constexpr double kMaxExtraPredictionUs = 80000.0; // beyond this, prediction overshoots
+    double m_frameAgeEmaUs = 0.0;
+    double m_ageSumUs = 0.0;
+    double m_ageMaxUs = 0.0;
+    uint32_t m_ageCount = 0;
+    uint64_t m_latencyLogUs = 0;
+
+    bool m_haveVideo = false;
+    XrPosef m_videoHeadPose = kIdentity;
+    uint64_t m_lastVideoFrameUs = 0;
+    bool m_netStarted = false;
+
+    // Debug capture (tools/quest_capture.py): the PC drops a "capture_request" file into
+    // our own external files folder; we save both eye images + layer info next to it.
+    void CheckCaptureRequest();
+    void WriteCaptureInfo(const XrPosef& head, const std::array<XrView, 2>& views,
+        const std::array<XrCompositionLayerProjectionView, 2>& projViews, size_t layerCount);
+    std::string m_captureDir;
+    bool m_capturing = false;
+    uint64_t m_frameCount = 0;
+    uint32_t m_lastVideoIndex = 0;
+    uint64_t m_lastVideoTrackingUs = 0;
+    bool m_lastPoseFound = false;
+};
+
+void App::CheckCaptureRequest()
+{
+    if (m_captureDir.empty() || (m_frameCount % 30) != 0)
+        return;
+    const std::string req = m_captureDir + "/capture_request";
+    if (access(req.c_str(), F_OK) == 0) {
+        unlink(req.c_str());
+        unlink((m_captureDir + "/capture_done").c_str());
+        m_capturing = true;
+        LOGI("capture requested");
+    }
+}
+
+void App::WriteCaptureInfo(const XrPosef& head, const std::array<XrView, 2>& views,
+    const std::array<XrCompositionLayerProjectionView, 2>& projViews, size_t layerCount)
+{
+    FILE* f = fopen((m_captureDir + "/capture_info.txt").c_str(), "w");
+    if (!f)
+        return;
+    auto pose = [&](const char* name, const XrPosef& p) {
+        fprintf(f, "%s: pos (%.3f, %.3f, %.3f) quat (%.4f, %.4f, %.4f, %.4f)\n", name, p.position.x, p.position.y,
+            p.position.z, p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w);
+    };
+    auto fov = [&](const char* name, const XrFovf& v) {
+        fprintf(f, "%s: L %.1f R %.1f U %.1f D %.1f deg\n", name, v.angleLeft * 57.2958f, v.angleRight * 57.2958f,
+            v.angleUp * 57.2958f, v.angleDown * 57.2958f);
+    };
+    fprintf(f, "frame %llu, net %s, haveVideo %d, layers submitted %zu\n", static_cast<unsigned long long>(m_frameCount),
+        m_net.GetState() == NetClient::State::Connected ? "connected" : "searching", m_haveVideo ? 1 : 0, layerCount);
+    fprintf(f, "video: index %u, trackingTimeUs %llu, render pose found in history: %d\n", m_lastVideoIndex,
+        static_cast<unsigned long long>(m_lastVideoTrackingUs), m_lastPoseFound ? 1 : 0);
+    fprintf(f, "decoder %ux%u, swapchains %dx%d / %dx%d, format 0x%llx\n", m_decoder.Width(), m_decoder.Height(),
+        m_swapchains[0].width, m_swapchains[0].height, m_swapchains[1].width, m_swapchains[1].height,
+        static_cast<long long>(m_swapchainFormat));
+    pose("head now", head);
+    pose("head of video frame", m_videoHeadPose);
+    for (int i = 0; i < 2; ++i) {
+        char n[64];
+        snprintf(n, sizeof(n), "eye%d from head", i);
+        pose(n, m_eyeFromHead[i]);
+        snprintf(n, sizeof(n), "eye%d fov (runtime)", i);
+        fov(n, views[i].fov);
+        snprintf(n, sizeof(n), "eye%d fov (sent to PC)", i);
+        fov(n, m_helloFov[i]);
+        snprintf(n, sizeof(n), "eye%d layer pose", i);
+        pose(n, projViews[i].pose);
+        snprintf(n, sizeof(n), "eye%d layer fov", i);
+        fov(n, projViews[i].fov);
+        fprintf(f, "eye%d layer rect %dx%d at (%d,%d), swapchain %p\n", i, projViews[i].subImage.imageRect.extent.width,
+            projViews[i].subImage.imageRect.extent.height, projViews[i].subImage.imageRect.offset.x,
+            projViews[i].subImage.imageRect.offset.y, static_cast<void*>(projViews[i].subImage.swapchain));
+    }
+    fclose(f);
+}
+
+bool App::Init()
+{
+    if (m_app->activity->externalDataPath) {
+        m_captureDir = m_app->activity->externalDataPath;
+        mkdir(m_captureDir.c_str(), 0770);
+    }
+    if (!m_renderer.Init())
+        return false;
+    return InitOpenXr() && CreateSession();
+}
+
+bool App::InitOpenXr()
+{
+    // The Android loader needs the app's JVM and context before anything else.
+    PFN_xrInitializeLoaderKHR initLoader = nullptr;
+    XR_CHECK(xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR",
+        reinterpret_cast<PFN_xrVoidFunction*>(&initLoader)));
+    XrLoaderInitInfoAndroidKHR loaderInfo{ XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR };
+    loaderInfo.applicationVM = m_app->activity->vm;
+    loaderInfo.applicationContext = m_app->activity->clazz;
+    XR_CHECK(initLoader(reinterpret_cast<XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo)));
+
+    uint32_t extCount = 0;
+    XR_CHECK(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr));
+    std::vector<XrExtensionProperties> exts(extCount, { XR_TYPE_EXTENSION_PROPERTIES });
+    XR_CHECK(xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data()));
+    auto has = [&](const char* name) {
+        return std::any_of(exts.begin(), exts.end(), [&](const XrExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+    };
+
+    std::vector<const char*> enabled = { XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
+        XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME };
+    m_hasLocalFloor = has(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
+    m_hasRefreshRate = has(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    if (m_hasLocalFloor)
+        enabled.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
+    if (m_hasRefreshRate)
+        enabled.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    m_hasLayerSettings = has(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    if (m_hasLayerSettings)
+        enabled.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    LOGI("extensions: local floor %d, refresh rate %d, layer sharpening %d", m_hasLocalFloor, m_hasRefreshRate,
+        m_hasLayerSettings);
+
+    XrInstanceCreateInfoAndroidKHR androidInfo{ XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR };
+    androidInfo.applicationVM = m_app->activity->vm;
+    androidInfo.applicationActivity = m_app->activity->clazz;
+
+    XrInstanceCreateInfo ci{ XR_TYPE_INSTANCE_CREATE_INFO };
+    ci.next = &androidInfo;
+    std::strcpy(ci.applicationInfo.applicationName, "FragmentsVR");
+    ci.applicationInfo.applicationVersion = 1;
+    std::strcpy(ci.applicationInfo.engineName, "FragmentsVR");
+    ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+    ci.enabledExtensionCount = static_cast<uint32_t>(enabled.size());
+    ci.enabledExtensionNames = enabled.data();
+    XR_CHECK(xrCreateInstance(&ci, &m_instance));
+
+    XrInstanceProperties props{ XR_TYPE_INSTANCE_PROPERTIES };
+    xrGetInstanceProperties(m_instance, &props);
+    LOGI("OpenXR runtime: %s %u.%u.%u", props.runtimeName, XR_VERSION_MAJOR(props.runtimeVersion),
+        XR_VERSION_MINOR(props.runtimeVersion), XR_VERSION_PATCH(props.runtimeVersion));
+
+    XrSystemGetInfo sys{ XR_TYPE_SYSTEM_GET_INFO };
+    sys.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    XR_CHECK(xrGetSystem(m_instance, &sys, &m_system));
+
+    uint32_t viewCount = 2;
+    for (auto& v : m_viewConfig)
+        v = { XR_TYPE_VIEW_CONFIGURATION_VIEW };
+    XR_CHECK(xrEnumerateViewConfigurationViews(m_instance, m_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2,
+        &viewCount, m_viewConfig.data()));
+    LOGI("recommended per-eye size %ux%u", m_viewConfig[0].recommendedImageRectWidth,
+        m_viewConfig[0].recommendedImageRectHeight);
+    return true;
+}
+
+bool App::CreateSession()
+{
+    PFN_xrGetOpenGLESGraphicsRequirementsKHR getReqs = nullptr;
+    XR_CHECK(xrGetInstanceProcAddr(m_instance, "xrGetOpenGLESGraphicsRequirementsKHR",
+        reinterpret_cast<PFN_xrVoidFunction*>(&getReqs)));
+    XrGraphicsRequirementsOpenGLESKHR reqs{ XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR };
+    XR_CHECK(getReqs(m_instance, m_system, &reqs));
+
+    XrGraphicsBindingOpenGLESAndroidKHR binding{ XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR };
+    binding.display = m_renderer.Display();
+    binding.config = m_renderer.Config();
+    binding.context = m_renderer.Context();
+
+    XrSessionCreateInfo sci{ XR_TYPE_SESSION_CREATE_INFO };
+    sci.next = &binding;
+    sci.systemId = m_system;
+    XR_CHECK(xrCreateSession(m_instance, &sci, &m_session));
+
+    XrReferenceSpaceCreateInfo space{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
+    space.poseInReferenceSpace = kIdentity;
+    // Floor-level space so SteamVR gets real standing height.
+    space.referenceSpaceType = m_hasLocalFloor ? XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT : XR_REFERENCE_SPACE_TYPE_STAGE;
+    if (XR_FAILED(xrCreateReferenceSpace(m_session, &space, &m_baseSpace))) {
+        space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        XR_CHECK(xrCreateReferenceSpace(m_session, &space, &m_baseSpace));
+        LOGW("no floor-level space; using LOCAL (height will be off)");
+    }
+    space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    XR_CHECK(xrCreateReferenceSpace(m_session, &space, &m_viewSpace));
+
+    uint32_t formatCount = 0;
+    XR_CHECK(xrEnumerateSwapchainFormats(m_session, 0, &formatCount, nullptr));
+    std::vector<int64_t> formats(formatCount);
+    XR_CHECK(xrEnumerateSwapchainFormats(m_session, formatCount, &formatCount, formats.data()));
+    m_swapchainFormat = std::find(formats.begin(), formats.end(), kGlSrgb8Alpha8) != formats.end() ? kGlSrgb8Alpha8 : kGlRgba8;
+    LOGI("session created (swapchain format 0x%llx)", static_cast<long long>(m_swapchainFormat));
+    m_controllers.Init(m_instance, m_session); // without controllers we still stream; logged inside
+    return true;
+}
+
+bool App::CreateSwapchains(int32_t eyeWidth, int32_t eyeHeight)
+{
+    DestroySwapchains();
+    for (auto& sc : m_swapchains) {
+        XrSwapchainCreateInfo ci{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
+        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        ci.format = m_swapchainFormat;
+        ci.sampleCount = 1;
+        ci.width = static_cast<uint32_t>(eyeWidth);
+        ci.height = static_cast<uint32_t>(eyeHeight);
+        ci.faceCount = 1;
+        ci.arraySize = 1;
+        ci.mipCount = 1;
+        XR_CHECK(xrCreateSwapchain(m_session, &ci, &sc.handle));
+        sc.width = eyeWidth;
+        sc.height = eyeHeight;
+        uint32_t n = 0;
+        XR_CHECK(xrEnumerateSwapchainImages(sc.handle, 0, &n, nullptr));
+        sc.images.assign(n, { XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR });
+        XR_CHECK(xrEnumerateSwapchainImages(sc.handle, n, &n,
+            reinterpret_cast<XrSwapchainImageBaseHeader*>(sc.images.data())));
+    }
+    LOGI("swapchains %dx%d per eye", eyeWidth, eyeHeight);
+    return true;
+}
+
+void App::DestroySwapchains()
+{
+    m_renderer.ForgetTargets();
+    for (auto& sc : m_swapchains) {
+        if (sc.handle != XR_NULL_HANDLE)
+            xrDestroySwapchain(sc.handle);
+        sc = Swapchain{};
+    }
+}
+
+proto::Hello App::BuildHello()
+{
+    proto::Hello h{};
+    h.version = proto::kVersion;
+    h.eyeWidth = m_viewConfig[0].recommendedImageRectWidth;
+    h.eyeHeight = m_viewConfig[0].recommendedImageRectHeight;
+    h.refreshRate = m_refreshRate;
+    for (int i = 0; i < 2; ++i) {
+        h.fov[i] = { m_helloFov[i].angleLeft, m_helloFov[i].angleRight, m_helloFov[i].angleUp, m_helloFov[i].angleDown };
+    }
+    const XrVector3f& l = m_eyeFromHead[0].position;
+    const XrVector3f& r = m_eyeFromHead[1].position;
+    h.ipdMeters = std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z));
+    std::strncpy(h.deviceName, "Quest Pro (FragmentsVR)", sizeof(h.deviceName) - 1);
+    return h;
+}
+
+void App::PollXrEvents()
+{
+    XrEventDataBuffer ev{ XR_TYPE_EVENT_DATA_BUFFER };
+    while (xrPollEvent(m_instance, &ev) == XR_SUCCESS) {
+        if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            const auto* sc = reinterpret_cast<const XrEventDataSessionStateChanged*>(&ev);
+            m_state = sc->state;
+            LOGI("session state %d", m_state);
+            if (m_state == XR_SESSION_STATE_READY) {
+                XrSessionBeginInfo bi{ XR_TYPE_SESSION_BEGIN_INFO };
+                bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                if (XR_SUCCEEDED(xrBeginSession(m_session, &bi))) {
+                    m_sessionRunning = true;
+                    if (m_hasRefreshRate) {
+                        PFN_xrRequestDisplayRefreshRateFB setRate = nullptr;
+                        xrGetInstanceProcAddr(m_instance, "xrRequestDisplayRefreshRateFB",
+                            reinterpret_cast<PFN_xrVoidFunction*>(&setRate));
+                        if (setRate && XR_SUCCEEDED(setRate(m_session, 90.0f)))
+                            m_refreshRate = 90.0f;
+                    }
+                }
+            } else if (m_state == XR_SESSION_STATE_STOPPING) {
+                xrEndSession(m_session);
+                m_sessionRunning = false;
+            } else if (m_state == XR_SESSION_STATE_EXITING || m_state == XR_SESSION_STATE_LOSS_PENDING) {
+                m_exit = true;
+            }
+        } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+            m_exit = true;
+        }
+        ev = { XR_TYPE_EVENT_DATA_BUFFER };
+    }
+}
+
+void App::RenderFrame()
+{
+    XrFrameState fs{ XR_TYPE_FRAME_STATE };
+    if (XR_FAILED(xrWaitFrame(m_session, nullptr, &fs)))
+        return;
+    xrBeginFrame(m_session, nullptr);
+
+    // Eye offsets and FOV (head-relative), then the head itself in floor space.
+    XrViewLocateInfo li{ XR_TYPE_VIEW_LOCATE_INFO };
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = fs.predictedDisplayTime;
+    li.space = m_viewSpace;
+    XrViewState vs{ XR_TYPE_VIEW_STATE };
+    std::array<XrView, 2> views{ { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } } };
+    uint32_t viewCount = 2;
+    xrLocateViews(m_session, &li, &vs, 2, &viewCount, views.data());
+    for (int i = 0; i < 2; ++i)
+        m_eyeFromHead[i] = views[i].pose;
+
+    XrSpaceVelocity vel{ XR_TYPE_SPACE_VELOCITY };
+    XrSpaceLocation head{ XR_TYPE_SPACE_LOCATION, &vel };
+    xrLocateSpace(m_viewSpace, m_baseSpace, fs.predictedDisplayTime, &head);
+    const bool headValid = (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+                           (head.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+
+    // First frame with real view data: now we can introduce ourselves to the PC.
+    if (!m_netStarted && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+        for (int i = 0; i < 2; ++i)
+            m_helloFov[i] = views[i].fov;
+        m_net.Start(
+            BuildHello(), [this](ReceivedFrame&& f) { m_decoder.Submit(std::move(f)); },
+            [this](const proto::HapticPayload& h) {
+                std::lock_guard l(m_hapticMutex);
+                if (m_pendingHaptics.size() < 32)
+                    m_pendingHaptics.push_back(h);
+            });
+        m_netStarted = true;
+    }
+
+    // Send the head pose for when the PC's frame will actually be on screen: this frame's
+    // display time plus the measured streaming delay. The PC renders exactly that pose,
+    // so the Quest only has to correct for the small prediction error, not 40+ ms of motion.
+    m_controllers.Sync();
+    {
+        std::vector<proto::HapticPayload> haptics;
+        {
+            std::lock_guard l(m_hapticMutex);
+            haptics.swap(m_pendingHaptics);
+        }
+        for (const proto::HapticPayload& h : haptics)
+            m_controllers.Vibrate(h.hand, h.durationSeconds, h.frequency, h.amplitude);
+    }
+
+    XrSpaceVelocity sendVel{ XR_TYPE_SPACE_VELOCITY };
+    XrSpaceLocation sendLoc{ XR_TYPE_SPACE_LOCATION, &sendVel };
+    const double extraUs = std::clamp(m_frameAgeEmaUs, 0.0, kMaxExtraPredictionUs);
+    const XrTime sendTime = fs.predictedDisplayTime + static_cast<XrDuration>(extraUs * 1000.0);
+    bool sendValid = headValid;
+    if (extraUs > 1000.0) {
+        xrLocateSpace(m_viewSpace, m_baseSpace, fs.predictedDisplayTime + static_cast<XrDuration>(extraUs * 1000.0), &sendLoc);
+        sendValid = (sendLoc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+                    (sendLoc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+    } else {
+        sendLoc = head;
+        sendVel = vel;
+        sendLoc.next = nullptr;
+    }
+
+    if (sendValid && m_net.GetState() == NetClient::State::Connected) {
+        proto::TrackingPacket tp{};
+        tp.type = static_cast<uint8_t>(proto::StreamType::Tracking);
+        tp.flags = proto::TrackingHeadValid;
+        tp.sampleTimeUs = NowUs();
+        const XrPosef& p = sendLoc.pose;
+        const XrSpaceVelocity& vel = sendVel;
+        tp.head = { { p.position.x, p.position.y, p.position.z },
+            { p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w },
+            { vel.linearVelocity.x, vel.linearVelocity.y, vel.linearVelocity.z },
+            { vel.angularVelocity.x, vel.angularVelocity.y, vel.angularVelocity.z } };
+        m_controllers.Read(m_baseSpace, sendTime, tp.controllers);
+        m_net.SendTracking(tp);
+        m_sentPoses[m_sentPoseNext] = { tp.sampleTimeUs, p };
+        m_sentPoseNext = (m_sentPoseNext + 1) % kPoseHistory;
+    }
+
+    // Video plumbing follows the stream config the PC sent.
+    proto::StreamConfig cfg{};
+    const bool haveCfg = m_net.GetStreamConfig(&cfg);
+    if (haveCfg) {
+        if (!m_decoder.IsStarted() || m_decoder.Width() != cfg.width || m_decoder.Height() != cfg.height) {
+            m_decoder.Stop();
+            m_decoder.Start(cfg.width, cfg.height, [this] { m_net.RequestKeyframe(); });
+            m_haveVideo = false;
+        }
+    }
+    // With foveated encoding the eye images are unpacked to a larger size than their
+    // share of the video, so the dense center keeps its extra detail.
+    int32_t eyeW = 1024, eyeH = 1024;
+    if (haveCfg && cfg.eyeDisplayWidth >= 256 && cfg.eyeDisplayHeight >= 256) {
+        eyeW = static_cast<int32_t>(cfg.eyeDisplayWidth);
+        eyeH = static_cast<int32_t>(cfg.eyeDisplayHeight);
+    } else if (m_decoder.IsStarted()) {
+        eyeW = static_cast<int32_t>(m_decoder.Width() / 2);
+        eyeH = static_cast<int32_t>(m_decoder.Height());
+    }
+    static const proto::EyeFoveation kNoFoveation{ 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f };
+    if (m_swapchains[0].handle == XR_NULL_HANDLE || m_swapchains[0].width != eyeW || m_swapchains[0].height != eyeH)
+        CreateSwapchains(eyeW, eyeH);
+
+    VideoDecoder::Image img;
+    if (m_decoder.IsStarted() && m_decoder.AcquireLatest(&img) && m_renderer.SetVideoBuffer(img.buffer)) {
+        m_haveVideo = true;
+        m_lastVideoFrameUs = NowUs();
+        m_lastVideoIndex = img.frameIndex;
+        m_lastVideoTrackingUs = img.trackingTimeUs;
+        // Find the head pose this frame was rendered for.
+        m_videoHeadPose = head.pose;
+        m_lastPoseFound = false;
+        for (const SentPose& sp : m_sentPoses) {
+            if (sp.timeUs != 0 && sp.timeUs == img.trackingTimeUs) {
+                m_videoHeadPose = sp.pose;
+                m_lastPoseFound = true;
+                break;
+            }
+        }
+        // How old the pose behind this frame is now: the delay to predict ahead by.
+        if (m_lastPoseFound) {
+            const double ageUs = static_cast<double>(NowUs() - img.trackingTimeUs);
+            m_frameAgeEmaUs = (m_frameAgeEmaUs <= 0.0) ? ageUs : m_frameAgeEmaUs * 0.95 + ageUs * 0.05;
+            m_ageSumUs += ageUs;
+            m_ageMaxUs = std::max(m_ageMaxUs, ageUs);
+            ++m_ageCount;
+        }
+    }
+    if (NowUs() - m_latencyLogUs > 5000000) {
+        if (m_ageCount > 0)
+            LOGI("latency: pose age at display %.1f ms avg / %.1f ms max, predicting +%.1f ms", m_ageSumUs / m_ageCount / 1000.0,
+                m_ageMaxUs / 1000.0, std::clamp(m_frameAgeEmaUs, 0.0, kMaxExtraPredictionUs) / 1000.0);
+        m_latencyLogUs = NowUs();
+        m_ageSumUs = m_ageMaxUs = 0.0;
+        m_ageCount = 0;
+    }
+    if (m_haveVideo && NowUs() - m_lastVideoFrameUs > 1000000)
+        m_haveVideo = false; // stream stalled: fall back to the status screen
+    if (m_net.GetState() != NetClient::State::Connected)
+        m_haveVideo = false;
+
+    std::vector<XrCompositionLayerBaseHeader*> layers;
+    XrCompositionLayerProjection layer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+    std::array<XrCompositionLayerProjectionView, 2> projViews{};
+
+    if (fs.shouldRender) {
+        // Searching: deep blue. Connected, waiting for picture: deep teal.
+        const float searching[3] = { 0.005f, 0.005f, 0.03f };
+        const float waiting[3] = { 0.0f, 0.02f, 0.015f };
+        const bool connected = m_net.GetState() == NetClient::State::Connected;
+
+        for (int eye = 0; eye < 2; ++eye) {
+            Swapchain& sc = m_swapchains[eye];
+            uint32_t index = 0;
+            xrAcquireSwapchainImage(sc.handle, nullptr, &index);
+            XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+            wi.timeout = XR_INFINITE_DURATION;
+            xrWaitSwapchainImage(sc.handle, &wi);
+            m_renderer.DrawEye(sc.images[index].image, sc.width, sc.height, eye, m_haveVideo,
+                connected ? waiting : searching, m_swapchainFormat == kGlSrgb8Alpha8,
+                haveCfg ? cfg.foveation[eye] : kNoFoveation, static_cast<int>(m_decoder.Width()),
+                static_cast<int>(m_decoder.Height()), kSharpening);
+            if (m_capturing) {
+                std::vector<uint8_t> rgba;
+                if (m_renderer.ReadTarget(sc.images[index].image, sc.width, sc.height, &rgba)) {
+                    char path[512];
+                    snprintf(path, sizeof(path), "%s/capture_eye%d.rgba", m_captureDir.c_str(), eye);
+                    if (FILE* f = fopen(path, "wb")) {
+                        const uint32_t header[3] = { 0x43525646u /* "FVRC" */, static_cast<uint32_t>(sc.width),
+                            static_cast<uint32_t>(sc.height) };
+                        fwrite(header, sizeof(header), 1, f);
+                        fwrite(rgba.data(), 1, rgba.size(), f);
+                        fclose(f);
+                    }
+                }
+            }
+            xrReleaseSwapchainImage(sc.handle, nullptr);
+
+            XrCompositionLayerProjectionView& pv = projViews[eye];
+            pv = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
+            if (m_haveVideo) {
+                // Exactly the view the PC rendered: its head pose and the FOV we gave it.
+                pv.pose = Compose(m_videoHeadPose, m_eyeFromHead[eye]);
+                pv.fov = m_helloFov[eye];
+            } else {
+                pv.pose = Compose(head.pose, m_eyeFromHead[eye]);
+                pv.fov = views[eye].fov;
+            }
+            pv.subImage.swapchain = sc.handle;
+            pv.subImage.imageRect = { { 0, 0 }, { sc.width, sc.height } };
+        }
+        layer.space = m_baseSpace;
+        layer.viewCount = 2;
+        layer.views = projViews.data();
+        // The compositor resamples our image through the lens correction onto the panels.
+        // By default that softens fine detail; ask for its high-quality filter + sharpening.
+        static XrCompositionLayerSettingsFB settings{ XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB };
+        settings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
+                              XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+        if (m_hasLayerSettings && m_haveVideo)
+            layer.next = &settings;
+        if (headValid || m_haveVideo)
+            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));
+    }
+
+    if (m_capturing) {
+        WriteCaptureInfo(head.pose, views, projViews, layers.size());
+        if (FILE* f = fopen((m_captureDir + "/capture_done").c_str(), "w"))
+            fclose(f);
+        m_capturing = false;
+        LOGI("capture written to %s", m_captureDir.c_str());
+    }
+    ++m_frameCount;
+    CheckCaptureRequest();
+
+    XrFrameEndInfo ei{ XR_TYPE_FRAME_END_INFO };
+    ei.displayTime = fs.predictedDisplayTime;
+    ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    ei.layerCount = static_cast<uint32_t>(layers.size());
+    ei.layers = layers.data();
+    xrEndFrame(m_session, &ei);
+}
+
+void App::HandleAndroidEvents(bool block)
+{
+    int events = 0;
+    android_poll_source* source = nullptr;
+    while (ALooper_pollOnce(block ? 100 : 0, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
+        if (source)
+            source->process(m_app, source);
+        if (m_app->destroyRequested) {
+            m_exit = true;
+            return;
+        }
+        block = false;
+    }
+}
+
+void App::Run()
+{
+    while (!m_exit) {
+        HandleAndroidEvents(!m_sessionRunning);
+        if (m_exit)
+            break;
+        PollXrEvents();
+        if (m_sessionRunning)
+            RenderFrame();
+    }
+}
+
+void App::Shutdown()
+{
+    m_net.Stop();
+    m_controllers.Shutdown();
+    m_decoder.Stop();
+    DestroySwapchains();
+    if (m_viewSpace != XR_NULL_HANDLE)
+        xrDestroySpace(m_viewSpace);
+    if (m_baseSpace != XR_NULL_HANDLE)
+        xrDestroySpace(m_baseSpace);
+    if (m_session != XR_NULL_HANDLE)
+        xrDestroySession(m_session);
+    if (m_instance != XR_NULL_HANDLE)
+        xrDestroyInstance(m_instance);
+    m_renderer.Shutdown();
+}
+
+} // namespace
+} // namespace fvr
+
+void android_main(android_app* app)
+{
+    LOGI("FragmentsVR starting");
+    fvr::App fvrApp(app);
+    if (fvrApp.Init()) {
+        fvrApp.Run();
+    } else {
+        LOGE("startup failed; see errors above");
+    }
+    fvrApp.Shutdown();
+    ANativeActivity_finish(app->activity);
+    LOGI("FragmentsVR exited");
+}

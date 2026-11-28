@@ -1,0 +1,363 @@
+#include "net_client.h"
+
+#include "common.h"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+
+namespace fvr {
+
+namespace {
+
+std::string IpString(uint32_t ipNetworkOrder)
+{
+    char buf[INET_ADDRSTRLEN]{};
+    in_addr a{};
+    a.s_addr = ipNetworkOrder;
+    inet_ntop(AF_INET, &a, buf, sizeof(buf));
+    return buf;
+}
+
+void CloseFd(int& fd)
+{
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
+} // namespace
+
+void NetClient::Start(const proto::Hello& hello, FrameHandler onFrame, HapticHandler onHaptic)
+{
+    m_hello = hello;
+    m_onFrame = std::move(onFrame);
+    m_onHaptic = std::move(onHaptic);
+    m_running = true;
+    m_thread = std::thread(&NetClient::ThreadMain, this);
+}
+
+void NetClient::Stop()
+{
+    m_running = false;
+    if (m_thread.joinable())
+        m_thread.join();
+    CloseSockets();
+}
+
+bool NetClient::GetStreamConfig(proto::StreamConfig* out)
+{
+    std::lock_guard l(m_mutex);
+    if (!m_haveConfig)
+        return false;
+    *out = m_config;
+    return true;
+}
+
+std::string NetClient::PcName()
+{
+    std::lock_guard l(m_mutex);
+    return m_pcName;
+}
+
+void NetClient::CloseSockets()
+{
+    std::lock_guard l(m_mutex);
+    CloseFd(m_tcp);
+    CloseFd(m_udp);
+    m_haveConfig = false;
+    m_pcIp = 0;
+}
+
+void NetClient::ThreadMain()
+{
+    while (m_running) {
+        m_state = State::Searching;
+        uint32_t ip = 0;
+        uint16_t controlPort = 0, streamPort = 0;
+        if (!Discover(&ip, &controlPort, &streamPort))
+            continue;
+        RunSession(ip, controlPort, streamPort);
+        CloseSockets();
+        m_state = State::Searching;
+        if (m_running)
+            usleep(500 * 1000); // brief pause before searching again
+    }
+}
+
+// Broadcasts a probe once a second until a PC answers (or we're stopped).
+bool NetClient::Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* streamPort)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0)
+        return false;
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
+    timeval tv{ 0, 250 * 1000 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    proto::DiscoveryProbe probe{};
+    std::memcpy(probe.magic, proto::kProbeMagic, 4);
+    probe.version = proto::kVersion;
+    sockaddr_in bcast{};
+    bcast.sin_family = AF_INET;
+    bcast.sin_port = htons(proto::kDiscoveryPort);
+    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+    bool found = false;
+    uint64_t lastProbe = 0;
+    while (m_running && !found) {
+        const uint64_t now = NowUs();
+        if (now - lastProbe > 1000000) {
+            sendto(s, &probe, sizeof(probe), 0, reinterpret_cast<sockaddr*>(&bcast), sizeof(bcast));
+            lastProbe = now;
+        }
+        proto::DiscoveryAnnounce reply{};
+        sockaddr_in from{};
+        socklen_t fromLen = sizeof(from);
+        const ssize_t n = recvfrom(s, &reply, sizeof(reply), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n != static_cast<ssize_t>(sizeof(reply)) || std::memcmp(reply.magic, proto::kAnnounceMagic, 4) != 0)
+            continue;
+        reply.hostName[sizeof(reply.hostName) - 1] = '\0';
+        if (reply.version != proto::kVersion) {
+            LOGW("PC '%s' speaks protocol %u, we speak %u; ignoring", reply.hostName, reply.version, proto::kVersion);
+            continue;
+        }
+        *pcIp = from.sin_addr.s_addr;
+        *controlPort = reply.controlPort;
+        *streamPort = reply.streamPort;
+        {
+            std::lock_guard l(m_mutex);
+            m_pcName = reply.hostName;
+        }
+        LOGI("found PC '%s' at %s", reply.hostName, IpString(*pcIp).c_str());
+        found = true;
+    }
+    close(s);
+    return found;
+}
+
+bool NetClient::SendControl(proto::ControlType type, const void* payload, uint32_t size)
+{
+    std::lock_guard l(m_mutex);
+    if (m_tcp < 0)
+        return false;
+    uint8_t buf[sizeof(proto::ControlHeader) + 256];
+    if (size > 256)
+        return false;
+    proto::ControlHeader h{ static_cast<uint16_t>(type), 0, size };
+    std::memcpy(buf, &h, sizeof(h));
+    if (size)
+        std::memcpy(buf + sizeof(h), payload, size);
+    const ssize_t total = static_cast<ssize_t>(sizeof(h) + size);
+    return send(m_tcp, buf, total, MSG_NOSIGNAL) == total;
+}
+
+void NetClient::SendTracking(const proto::TrackingPacket& packet)
+{
+    std::lock_guard l(m_mutex);
+    if (m_udp < 0 || m_pcIp == 0)
+        return;
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = m_pcIp;
+    to.sin_port = htons(m_pcStreamPort);
+    sendto(m_udp, &packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+}
+
+void NetClient::RequestKeyframe()
+{
+    const uint64_t now = NowUs();
+    if (now - m_lastKeyframeRequestUs < 100000)
+        return; // one request per 100 ms is plenty
+    m_lastKeyframeRequestUs = now;
+    SendControl(proto::ControlType::RequestKeyframe, nullptr, 0);
+}
+
+void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamPort)
+{
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = pcIp;
+    addr.sin_port = htons(controlPort);
+    timeval tv{ 3, 0 };
+    setsockopt(tcp, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(tcp, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        LOGW("connect to %s:%u failed: %s", IpString(pcIp).c_str(), controlPort, strerror(errno));
+        close(tcp);
+        return;
+    }
+    int one = 1;
+    setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    int rcvbuf = 8 * 1024 * 1024;
+    setsockopt(udp, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    sockaddr_in any{};
+    any.sin_family = AF_INET;
+    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind(udp, reinterpret_cast<sockaddr*>(&any), sizeof(any));
+
+    {
+        std::lock_guard l(m_mutex);
+        m_tcp = tcp;
+        m_udp = udp;
+        m_pcIp = pcIp;
+        m_pcStreamPort = streamPort;
+        m_haveConfig = false;
+    }
+    m_partials.clear();
+    m_newestDone = -1;
+    m_waitingForKeyframe = true;
+    m_statsStartUs = NowUs();
+    m_framesOk = m_framesLost = 0;
+    m_bytes = 0;
+
+    SendControl(proto::ControlType::Hello, &m_hello, sizeof(m_hello));
+    LOGI("connected to %s, sent hello", IpString(pcIp).c_str());
+
+    std::vector<uint8_t> rx;
+    std::vector<uint8_t> dgram(2048);
+    while (m_running) {
+        pollfd fds[2] = { { tcp, POLLIN, 0 }, { udp, POLLIN, 0 } };
+        const int ready = poll(fds, 2, 100);
+        if (ready < 0 && errno != EINTR)
+            break;
+
+        if (fds[0].revents & (POLLERR | POLLHUP)) {
+            LOGW("control connection lost");
+            break;
+        }
+        if (fds[0].revents & POLLIN) {
+            uint8_t buf[4096];
+            const ssize_t n = recv(tcp, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                LOGW("PC closed the session");
+                break;
+            }
+            rx.insert(rx.end(), buf, buf + n);
+            size_t off = 0;
+            while (rx.size() - off >= sizeof(proto::ControlHeader)) {
+                proto::ControlHeader h;
+                std::memcpy(&h, rx.data() + off, sizeof(h));
+                if (rx.size() - off < sizeof(h) + h.size)
+                    break;
+                const uint8_t* p = rx.data() + off + sizeof(h);
+                const auto type = static_cast<proto::ControlType>(h.type);
+                if (type == proto::ControlType::StreamConfig && h.size >= sizeof(proto::StreamConfig)) {
+                    std::lock_guard l(m_mutex);
+                    std::memcpy(&m_config, p, sizeof(m_config));
+                    m_haveConfig = true;
+                    LOGI("stream: %ux%u @ %.0f fps, %.0f Mbps", m_config.width, m_config.height, m_config.fps,
+                        m_config.bitrateBps / 1e6);
+                    m_state = State::Connected;
+                } else if (type == proto::ControlType::Haptic && h.size >= sizeof(proto::HapticPayload)) {
+                    proto::HapticPayload hp;
+                    std::memcpy(&hp, p, sizeof(hp));
+                    if (m_onHaptic)
+                        m_onHaptic(hp);
+                } else if (type == proto::ControlType::Pong && h.size >= sizeof(proto::PongPayload)) {
+                    proto::PongPayload pong;
+                    std::memcpy(&pong, p, sizeof(pong));
+                    m_lastRttMs = static_cast<float>(NowUs() - pong.echoedTimeUs) / 1000.0f;
+                }
+                off += sizeof(h) + h.size;
+            }
+            rx.erase(rx.begin(), rx.begin() + static_cast<ptrdiff_t>(off));
+        }
+
+        // Drain every queued datagram before polling again.
+        if (fds[1].revents & POLLIN) {
+            for (;;) {
+                const ssize_t n = recv(udp, dgram.data(), dgram.size(), MSG_DONTWAIT);
+                if (n <= 0)
+                    break;
+                HandleVideoPacket(dgram.data(), static_cast<int>(n));
+            }
+        }
+
+        const uint64_t now = NowUs();
+        if (now - m_lastPingUs > 1000000) {
+            proto::PingPayload ping{ now };
+            SendControl(proto::ControlType::Ping, &ping, sizeof(ping));
+            m_lastPingUs = now;
+        }
+        if (now - m_statsStartUs > 5000000) {
+            const double s = (now - m_statsStartUs) / 1e6;
+            LOGI("net: %.1f fps ok, %u lost, %.1f Mbps, rtt %.1f ms", m_framesOk / s, m_framesLost,
+                m_bytes * 8.0 / s / 1e6, m_lastRttMs);
+            m_statsStartUs = now;
+            m_framesOk = m_framesLost = 0;
+            m_bytes = 0;
+        }
+    }
+}
+
+void NetClient::HandleVideoPacket(const uint8_t* data, int size)
+{
+    if (size < static_cast<int>(sizeof(proto::VideoPacketHeader)) || data[0] != static_cast<uint8_t>(proto::StreamType::Video))
+        return;
+    proto::VideoPacketHeader h;
+    std::memcpy(&h, data, sizeof(h));
+    if (static_cast<int64_t>(h.frameIndex) <= m_newestDone || h.packetCount == 0 || h.packetIndex >= h.packetCount)
+        return; // late fragment of a frame already finished or abandoned
+
+    Partial& part = m_partials[h.frameIndex];
+    if (part.count == 0) {
+        part.count = h.packetCount;
+        part.flags = h.flags;
+        part.frameSize = h.frameSize;
+        part.trackingTimeUs = h.trackingTimeUs;
+        part.chunks.assign(h.packetCount, {});
+    }
+    auto& chunk = part.chunks[h.packetIndex];
+    if (chunk.empty()) {
+        chunk.assign(data + sizeof(h), data + size);
+        ++part.received;
+    }
+    if (part.received < part.count)
+        return;
+
+    // Complete. Anything older that is still incomplete will never finish.
+    for (auto it = m_partials.begin(); it != m_partials.end() && it->first < h.frameIndex;) {
+        it = m_partials.erase(it);
+        ++m_framesLost;
+        m_waitingForKeyframe = true;
+    }
+
+    ReceivedFrame frame;
+    frame.frameIndex = h.frameIndex;
+    frame.keyframe = (part.flags & proto::VideoFlagKeyframe) != 0;
+    frame.trackingTimeUs = part.trackingTimeUs;
+    frame.data.reserve(part.frameSize);
+    for (auto& c : part.chunks)
+        frame.data.insert(frame.data.end(), c.begin(), c.end());
+    const bool sizeOk = frame.data.size() == part.frameSize;
+    m_partials.erase(h.frameIndex);
+    m_newestDone = h.frameIndex;
+
+    if (!sizeOk) {
+        ++m_framesLost;
+        m_waitingForKeyframe = true;
+    }
+    if (m_waitingForKeyframe && !(sizeOk && frame.keyframe)) {
+        RequestKeyframe();
+        return; // P-frames are useless until the decoder has a fresh keyframe
+    }
+    m_waitingForKeyframe = false;
+    ++m_framesOk;
+    m_bytes += frame.data.size();
+    if (m_onFrame)
+        m_onFrame(std::move(frame));
+}
+
+} // namespace fvr

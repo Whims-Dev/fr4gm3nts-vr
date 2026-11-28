@@ -1,0 +1,58 @@
+#pragma once
+
+#include "config.h"
+
+#include <fvr_protocol.h>
+#include <openvr_driver.h>
+
+#include <atomic>
+#include <string>
+
+namespace fvr {
+
+// One Quest Pro controller as SteamVR sees it. It uses SteamVR's own Oculus Touch
+// input profile and Quest Pro render model, so games treat it exactly like a Touch
+// controller (existing bindings, button prompts, controller model).
+class ControllerDevice final : public vr::ITrackedDeviceServerDriver
+{
+public:
+    ControllerDevice(int hand, const Config& config); // 0 left, 1 right
+
+    const char* Serial() const { return m_serial.c_str(); }
+    int Hand() const { return m_hand; }
+
+    // Latest state from the headset (network thread).
+    void Update(const proto::ControllerState& state);
+    void MarkDisconnected();
+
+    // True if `handle` is this controller's vibration output.
+    bool OwnsHaptic(vr::VRInputComponentHandle_t handle) const { return handle == m_haptic; }
+
+    // ITrackedDeviceServerDriver
+    vr::EVRInitError Activate(uint32_t objectId) override;
+    void Deactivate() override;
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*, char* response, uint32_t size) override
+    {
+        if (size)
+            response[0] = '\0';
+    }
+    vr::DriverPose_t GetPose() override { return m_lastPose; }
+
+private:
+    enum Bool { TriggerTouch, GripTouch, StickClick, StickTouch, AClick, ATouch, BClick, BTouch, SystemClick, SystemTouch, ThumbrestTouch, BoolCount };
+    enum Scalar { Trigger, Grip, StickX, StickY, ScalarCount };
+
+    int m_hand;
+    Config m_config;
+    std::string m_serial;
+    uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+    vr::VRInputComponentHandle_t m_bools[BoolCount] = {};
+    vr::VRInputComponentHandle_t m_scalars[ScalarCount] = {};
+    vr::VRInputComponentHandle_t m_haptic = vr::k_ulInvalidInputComponentHandle;
+    vr::DriverPose_t m_lastPose{};
+    std::atomic<bool> m_connected{ false };
+};
+
+} // namespace fvr

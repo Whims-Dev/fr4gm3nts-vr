@@ -1,0 +1,231 @@
+"""Fake headset for testing the PC side of FragmentsVR without a Quest.
+
+Does what the Quest app does (see docs/protocol.md): finds the PC by broadcast,
+opens the control session with a Quest Pro-like Hello, sends head tracking at the
+display rate (a slow left-right head sweep, so the SteamVR preview window visibly
+turns), receives and reassembles video, asks for a keyframe after any loss, and
+optionally saves the received stream to an .h265 file.
+
+    python tools/fake_headset.py --seconds 10 --record recordings/received.h265
+"""
+import argparse
+import math
+import socket
+import struct
+import threading
+import time
+
+VERSION = 3
+DISCOVERY_PORT = 9943
+
+# struct layouts mirror protocol/fvr_protocol.h (little-endian, packed)
+PROBE = struct.Struct("<4sH")
+ANNOUNCE = struct.Struct("<4sHHH64s")
+CONTROL_HEADER = struct.Struct("<HHI")
+HELLO = struct.Struct("<HHIIf8ff64s")
+STREAM_CONFIG = struct.Struct("<IIIfIII16f")
+PING = struct.Struct("<Q")
+PONG = struct.Struct("<QQ")
+VIDEO_HEADER = struct.Struct("<BBHHHIIQ")
+TRACKING = struct.Struct("<B3xIQQ13f152x")  # head + two zeroed (inactive) controllers
+
+CT_HELLO, CT_STREAM_CONFIG, CT_REQUEST_KEYFRAME, CT_PING, CT_PONG = 1, 2, 3, 4, 5
+ST_VIDEO, ST_TRACKING = 1, 2
+VIDEO_FLAG_KEYFRAME = 1
+TRACKING_HEAD_VALID = 1
+
+assert HELLO.size == 116 and STREAM_CONFIG.size == 92 and TRACKING.size == 228 and VIDEO_HEADER.size == 24 and ANNOUNCE.size == 74
+
+
+def now_us():
+    return time.perf_counter_ns() // 1000
+
+
+def discover(timeout=2.0, target=None):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(0.3)
+    probe = PROBE.pack(b"FVRQ", VERSION)
+    targets = [target] if target else ["255.255.255.255", "127.0.0.1"]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for t in targets:
+            s.sendto(probe, (t, DISCOVERY_PORT))
+        try:
+            data, addr = s.recvfrom(256)
+        except socket.timeout:
+            continue
+        if len(data) >= ANNOUNCE.size:
+            magic, ver, control, stream, name = ANNOUNCE.unpack_from(data)
+            if magic == b"FVRA":
+                return addr[0], control, stream, name.split(b"\0")[0].decode(errors="replace"), ver
+    return None
+
+
+class Control:
+    def __init__(self, host, port):
+        self.sock = socket.create_connection((host, port), timeout=3)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.lock = threading.Lock()
+        self.buf = b""
+
+    def send(self, msg_type, payload=b""):
+        with self.lock:
+            self.sock.sendall(CONTROL_HEADER.pack(msg_type, 0, len(payload)) + payload)
+
+    def recv(self, timeout=None):
+        self.sock.settimeout(timeout)
+        while True:
+            if len(self.buf) >= CONTROL_HEADER.size:
+                t, _, size = CONTROL_HEADER.unpack_from(self.buf)
+                if len(self.buf) >= CONTROL_HEADER.size + size:
+                    payload = self.buf[CONTROL_HEADER.size:CONTROL_HEADER.size + size]
+                    self.buf = self.buf[CONTROL_HEADER.size + size:]
+                    return t, payload
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("PC closed the control connection")
+            self.buf += chunk
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seconds", type=float, default=10)
+    ap.add_argument("--record", help="write the received HEVC stream here")
+    ap.add_argument("--pc", help="skip broadcast and probe this address directly")
+    ap.add_argument("--fps", type=float, default=90)
+    args = ap.parse_args()
+
+    found = discover(target=args.pc)
+    if not found:
+        print("No FragmentsVR PC answered the discovery probe. Is SteamVR running with the driver?")
+        return 1
+    host, control_port, stream_port, name, ver = found
+    print(f"found '{name}' at {host} (protocol {ver}, control {control_port}, stream {stream_port})")
+
+    ctl = Control(host, control_port)
+    # Quest Pro-ish display: ~1800x1920 per eye, asymmetric FOV, 64 mm IPD
+    fov = [-math.radians(54), math.radians(43), math.radians(44), -math.radians(53),   # left eye
+           -math.radians(43), math.radians(54), math.radians(44), -math.radians(53)]   # right eye
+    hello = HELLO.pack(VERSION, 0, 1800, 1920, args.fps, *fov, 0.064, b"FakeHeadset (PC test)")
+    ctl.send(CT_HELLO, hello)
+    t, payload = ctl.recv(timeout=3)
+    assert t == CT_STREAM_CONFIG, f"expected StreamConfig, got {t}"
+    width, height, codec, fps, bitrate, eye_w, eye_h, *_fov = STREAM_CONFIG.unpack_from(payload)
+    print(f"stream config: {width}x{height} codec {codec} @ {fps:.0f} fps, {bitrate/1e6:.0f} Mbps")
+
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
+    udp.bind(("0.0.0.0", 0))
+    udp.settimeout(0.5)
+
+    running = True
+    rtts = []
+
+    def tracking_loop():
+        period = 1.0 / args.fps
+        start = time.perf_counter()
+        n = 0
+        while running:
+            t = time.perf_counter() - start
+            yaw = math.radians(30) * math.sin(t * 2 * math.pi / 4.0)       # +/-30 deg over 4 s
+            yaw_rate = math.radians(30) * (2 * math.pi / 4.0) * math.cos(t * 2 * math.pi / 4.0)
+            q = (0.0, math.sin(yaw / 2), 0.0, math.cos(yaw / 2))            # x, y, z, w
+            pose = (0.0, 1.6, 0.0, *q, 0.0, 0.0, 0.0, 0.0, yaw_rate, 0.0)
+            udp.sendto(TRACKING.pack(ST_TRACKING, TRACKING_HEAD_VALID, now_us(), 0, *pose), (host, stream_port))
+            n += 1
+            time.sleep(max(0.0, start + n * period - time.perf_counter()))
+
+    def control_loop():
+        while running:
+            ctl.send(CT_PING, PING.pack(now_us()))
+            try:
+                t, payload = ctl.recv(timeout=1.0)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if t == CT_PONG:
+                echoed, _ = PONG.unpack(payload)
+                rtts.append((now_us() - echoed) / 1000.0)
+            time.sleep(1.0)
+
+    threading.Thread(target=tracking_loop, daemon=True).start()
+    threading.Thread(target=control_loop, daemon=True).start()
+
+    out = open(args.record, "wb") if args.record else None
+    frames = {}               # frameIndex -> [packetCount, received, chunks]
+    newest_done = -1
+    complete = lost = keyframes = bytes_rx = packets_rx = 0
+    waiting_for_keyframe = True
+    arrival_gaps, last_arrival = [], None
+    first_frame_time = None
+    t_end = time.time() + args.seconds
+
+    while time.time() < t_end:
+        try:
+            data, _ = udp.recvfrom(2048)
+        except socket.timeout:
+            continue
+        if len(data) < VIDEO_HEADER.size or data[0] != ST_VIDEO:
+            continue
+        _, flags, index, count, _, frame_index, frame_size, _tracking_us = VIDEO_HEADER.unpack_from(data)
+        packets_rx += 1
+        if frame_index <= newest_done:
+            continue  # late packet of a frame we already finished or gave up on
+        entry = frames.setdefault(frame_index, [count, 0, [None] * count, flags])
+        if entry[2][index] is None:
+            entry[2][index] = data[VIDEO_HEADER.size:]
+            entry[1] += 1
+        if entry[1] < entry[0]:
+            continue
+
+        # Frame complete. Anything older still incomplete is lost.
+        for old in [k for k in frames if k < frame_index]:
+            del frames[old]
+            lost += 1
+            if not waiting_for_keyframe:
+                waiting_for_keyframe = True
+                ctl.send(CT_REQUEST_KEYFRAME)
+        payload = b"".join(entry[2])
+        del frames[frame_index]
+        newest_done = frame_index
+        if len(payload) != frame_size:
+            lost += 1
+            continue
+        is_key = bool(entry[3] & VIDEO_FLAG_KEYFRAME)
+        if waiting_for_keyframe and not is_key:
+            continue
+        waiting_for_keyframe = False
+
+        now = time.perf_counter()
+        if last_arrival is not None:
+            arrival_gaps.append((now - last_arrival) * 1000)
+        last_arrival = now
+        first_frame_time = first_frame_time or now
+        complete += 1
+        keyframes += is_key
+        bytes_rx += len(payload)
+        if out:
+            out.write(payload)
+
+    running = False
+    if out:
+        out.close()
+
+    elapsed = (last_arrival - first_frame_time) if complete > 1 else 0
+    print(f"received {complete} complete frames ({keyframes} keyframes), {lost} lost, {packets_rx} packets")
+    if elapsed:
+        gaps = sorted(arrival_gaps)
+        p99 = gaps[int(len(gaps) * 0.99) - 1] if gaps else 0
+        print(f"rate {complete/elapsed:.1f} fps, {bytes_rx*8/elapsed/1e6:.1f} Mbps; "
+              f"frame gap avg {sum(gaps)/len(gaps):.2f} ms, p99 {p99:.2f} ms, max {gaps[-1]:.2f} ms")
+    if rtts:
+        print(f"control round trip: {min(rtts):.2f} ms min, {sum(rtts)/len(rtts):.2f} ms avg")
+    if out:
+        print(f"saved {args.record}")
+    return 0 if complete > 0 else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,204 @@
+#include "controller_device.h"
+
+#include "log.h"
+
+#include <cmath>
+
+namespace fvr {
+
+namespace {
+
+vr::DriverPose_t DisconnectedPose()
+{
+    vr::DriverPose_t p{};
+    p.qWorldFromDriverRotation = { 1, 0, 0, 0 };
+    p.qDriverFromHeadRotation = { 1, 0, 0, 0 };
+    p.qRotation = { 1, 0, 0, 0 };
+    p.poseIsValid = false;
+    p.deviceIsConnected = false;
+    p.result = vr::TrackingResult_Uninitialized;
+    return p;
+}
+
+// Euler degrees (pitch about X, yaw about Y, roll about Z) -> quaternion (w, x, y, z).
+vr::HmdQuaternion_t FromEulerDegrees(float pitch, float yaw, float roll)
+{
+    const float d = 3.14159265f / 360.0f; // degrees -> half-angle radians
+    const float cx = std::cos(pitch * d), sx = std::sin(pitch * d);
+    const float cy = std::cos(yaw * d), sy = std::sin(yaw * d);
+    const float cz = std::cos(roll * d), sz = std::sin(roll * d);
+    // yaw * pitch * roll
+    return {
+        cy * cx * cz + sy * sx * sz,
+        cy * sx * cz + sy * cx * sz,
+        sy * cx * cz - cy * sx * sz,
+        cy * cx * sz - sy * sx * cz,
+    };
+}
+
+vr::HmdQuaternion_t Multiply(const vr::HmdQuaternion_t& a, const vr::HmdQuaternion_t& b)
+{
+    return {
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    };
+}
+
+vr::HmdVector3_t Rotate(const vr::HmdQuaternion_t& q, const float v[3])
+{
+    // v' = v + 2w(u x v) + 2 u x (u x v), u = (x, y, z)
+    const double ux = q.x, uy = q.y, uz = q.z, w = q.w;
+    const double tx = 2 * (uy * v[2] - uz * v[1]), ty = 2 * (uz * v[0] - ux * v[2]), tz = 2 * (ux * v[1] - uy * v[0]);
+    return { { static_cast<float>(v[0] + w * tx + (uy * tz - uz * ty)),
+        static_cast<float>(v[1] + w * ty + (uz * tx - ux * tz)),
+        static_cast<float>(v[2] + w * tz + (ux * ty - uy * tx)) } };
+}
+
+} // namespace
+
+ControllerDevice::ControllerDevice(int hand, const Config& config)
+    : m_hand(hand), m_config(config), m_serial(hand == 0 ? "FRAGMENTS-LEFT" : "FRAGMENTS-RIGHT")
+{
+    m_lastPose = DisconnectedPose();
+}
+
+vr::EVRInitError ControllerDevice::Activate(uint32_t objectId)
+{
+    m_objectId = objectId;
+    const bool left = m_hand == 0;
+
+    vr::CVRPropertyHelpers* props = vr::VRProperties();
+    const vr::PropertyContainerHandle_t c = props->TrackedDeviceToPropertyContainer(objectId);
+    props->SetStringProperty(c, vr::Prop_ManufacturerName_String, "Oculus");
+    props->SetStringProperty(c, vr::Prop_ModelNumber_String,
+        left ? "Meta Quest Pro (Left Controller)" : "Meta Quest Pro (Right Controller)");
+    props->SetStringProperty(c, vr::Prop_SerialNumber_String, m_serial.c_str());
+    props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "fragments");
+    props->SetStringProperty(c, vr::Prop_ControllerType_String, "oculus_touch");
+    props->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{oculus}/input/touch_profile.json");
+    props->SetStringProperty(c, vr::Prop_RenderModelName_String,
+        left ? "oculus_quest_pro_controller_left" : "oculus_quest_pro_controller_right");
+    props->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
+        left ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+    props->SetBoolProperty(c, vr::Prop_DeviceIsWireless_Bool, true);
+    props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+
+    vr::IVRDriverInput* input = vr::VRDriverInput();
+    auto boolean = [&](Bool id, const char* path) { input->CreateBooleanComponent(c, path, &m_bools[id]); };
+    auto scalar = [&](Scalar id, const char* path, vr::EVRScalarUnits units) {
+        input->CreateScalarComponent(c, path, &m_scalars[id], vr::VRScalarType_Absolute, units);
+    };
+    scalar(Trigger, "/input/trigger/value", vr::VRScalarUnits_NormalizedOneSided);
+    boolean(TriggerTouch, "/input/trigger/touch");
+    scalar(Grip, "/input/grip/value", vr::VRScalarUnits_NormalizedOneSided);
+    boolean(GripTouch, "/input/grip/touch");
+    scalar(StickX, "/input/joystick/x", vr::VRScalarUnits_NormalizedTwoSided);
+    scalar(StickY, "/input/joystick/y", vr::VRScalarUnits_NormalizedTwoSided);
+    boolean(StickClick, "/input/joystick/click");
+    boolean(StickTouch, "/input/joystick/touch");
+    boolean(AClick, left ? "/input/x/click" : "/input/a/click");
+    boolean(ATouch, left ? "/input/x/touch" : "/input/a/touch");
+    boolean(BClick, left ? "/input/y/click" : "/input/b/click");
+    boolean(BTouch, left ? "/input/y/touch" : "/input/b/touch");
+    if (left) {
+        boolean(SystemClick, "/input/system/click"); // the left menu button
+        boolean(SystemTouch, "/input/system/touch");
+    }
+    boolean(ThumbrestTouch, "/input/thumbrest/touch");
+    input->CreateHapticComponent(c, "/output/haptic", &m_haptic);
+
+    Log("%s controller active", left ? "left" : "right");
+    return vr::VRInitError_None;
+}
+
+void ControllerDevice::Deactivate()
+{
+    m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+}
+
+void ControllerDevice::MarkDisconnected()
+{
+    if (!m_connected.exchange(false))
+        return;
+    m_lastPose = DisconnectedPose();
+    if (m_objectId != vr::k_unTrackedDeviceIndexInvalid)
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, m_lastPose, sizeof(m_lastPose));
+}
+
+void ControllerDevice::Update(const proto::ControllerState& s)
+{
+    if (m_objectId == vr::k_unTrackedDeviceIndexInvalid)
+        return;
+    if (!(s.flags & proto::ControllerActive)) {
+        MarkDisconnected();
+        return;
+    }
+    if (!m_connected.exchange(true))
+        Log("%s controller connected", m_hand == 0 ? "left" : "right");
+
+    vr::DriverPose_t pose{};
+    pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
+    // The headset sends OpenXR's grip pose; SteamVR's Touch profile and Quest Pro model
+    // expect the controller's own origin. SteamVR's model file gives the grip relative to
+    // that origin ("openxr_grip": 0.102 m down the handle, tilted 20.6 degrees), so the
+    // device origin = grip * inverse(openxr_grip). Settings can fine-tune on top.
+    const float mirror = m_hand == 0 ? -1.0f : 1.0f; // values below are the right hand's
+    const vr::HmdQuaternion_t base = FromEulerDegrees(-20.6f, 0.0f, 0.0f);
+    const float baseT[3] = { mirror * 0.007f, -0.034157f, -0.096074f }; // -(R^-1 * grip origin)
+    const vr::HmdQuaternion_t user = FromEulerDegrees(m_config.controllerRotationOffset[0],
+        mirror * m_config.controllerRotationOffset[1], mirror * m_config.controllerRotationOffset[2]);
+    const float userT[3] = { mirror * m_config.controllerPositionOffset[0], m_config.controllerPositionOffset[1],
+        m_config.controllerPositionOffset[2] };
+    // driverFromHead = base then user (user offset expressed in the corrected frame).
+    pose.qDriverFromHeadRotation = Multiply(base, user);
+    const vr::HmdVector3_t rotatedUser = Rotate(base, userT);
+    for (int i = 0; i < 3; ++i)
+        pose.vecDriverFromHeadTranslation[i] = baseT[i] + rotatedUser.v[i];
+    if (s.flags & proto::ControllerPoseValid) {
+        const proto::Pose& p = s.pose;
+        pose.qRotation = { p.orientation[3], p.orientation[0], p.orientation[1], p.orientation[2] };
+        for (int i = 0; i < 3; ++i) {
+            pose.vecPosition[i] = p.position[i];
+            // Linear velocity is in room space, which is what SteamVR expects; it makes
+            // throwing work. Angular velocity is left out (different frame conventions).
+            pose.vecVelocity[i] = p.linearVelocity[i];
+        }
+        pose.poseIsValid = true;
+        pose.result = vr::TrackingResult_Running_OK;
+    } else {
+        pose.qRotation = m_lastPose.qRotation;
+        for (int i = 0; i < 3; ++i)
+            pose.vecPosition[i] = m_lastPose.vecPosition[i];
+        pose.poseIsValid = false;
+        pose.result = vr::TrackingResult_Running_OutOfRange;
+    }
+    pose.deviceIsConnected = true;
+    m_lastPose = pose;
+    vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, pose, sizeof(pose));
+
+    vr::IVRDriverInput* input = vr::VRDriverInput();
+    const auto b = [&](Bool id, bool v) {
+        if (m_bools[id])
+            input->UpdateBooleanComponent(m_bools[id], v, 0.0);
+    };
+    const auto f = [&](Scalar id, float v) { input->UpdateScalarComponent(m_scalars[id], v, 0.0); };
+    f(Trigger, s.trigger);
+    f(Grip, s.grip);
+    f(StickX, s.stickX);
+    f(StickY, s.stickY);
+    b(TriggerTouch, (s.buttons & proto::ButtonTriggerTouch) != 0);
+    b(GripTouch, s.grip > 0.05f);
+    b(StickClick, (s.buttons & proto::ButtonStickClick) != 0);
+    b(StickTouch, (s.buttons & proto::ButtonStickTouch) != 0);
+    b(AClick, (s.buttons & proto::ButtonAClick) != 0);
+    b(ATouch, (s.buttons & proto::ButtonATouch) != 0);
+    b(BClick, (s.buttons & proto::ButtonBClick) != 0);
+    b(BTouch, (s.buttons & proto::ButtonBTouch) != 0);
+    b(SystemClick, (s.buttons & proto::ButtonMenuClick) != 0);
+    b(SystemTouch, (s.buttons & proto::ButtonMenuClick) != 0);
+    b(ThumbrestTouch, (s.buttons & proto::ButtonThumbrestTouch) != 0);
+}
+
+} // namespace fvr

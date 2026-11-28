@@ -1,0 +1,100 @@
+#pragma once
+
+#include <fvr_protocol.h>
+#include <openvr_driver.h>
+
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <vector>
+
+namespace fvr {
+
+class FrameSink;
+
+// SteamVR's "direct mode" display path. SteamVR renders into textures we allocate,
+// then hands us every layer of a frame (game, dashboard, overlays) with the exact
+// head pose each was rendered at. We blend the layers into one side-by-side image
+// and pass it on to the encoder, tagged with the matching headset tracking sample.
+class DirectModeCompositor final : public vr::IVRDriverDirectModeComponent
+{
+public:
+    using PoseMatcher = std::function<uint64_t(const vr::HmdMatrix34_t&)>;
+    using FramePacer = std::function<void()>;
+
+    bool Init(FrameSink* sink, uint32_t outputWidth, uint32_t outputHeight);
+    void Shutdown();
+    void SetPoseMatcher(PoseMatcher matcher) { m_matchPose = std::move(matcher); }
+    void SetFramePacer(FramePacer pacer) { m_pace = std::move(pacer); }
+
+    // How each eye's view is packed into the video (see proto::EyeFoveation).
+    void SetFoveation(const proto::EyeFoveation (&foveation)[2]);
+
+    // IVRDriverDirectModeComponent
+    void CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc, SwapTextureSet_t* out) override;
+    void DestroySwapTextureSet(vr::SharedTextureHandle_t handle) override;
+    void DestroyAllSwapTextureSets(uint32_t pid) override;
+    void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*indices)[2]) override;
+    void SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) override;
+    void Present(vr::SharedTextureHandle_t syncTexture) override;
+    void PostPresent(const Throttling_t* throttling) override;
+
+private:
+    struct SwapTexture
+    {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        bool encodeToSrgb = false; // sampled values are linear and must be re-encoded
+    };
+    struct SwapSet
+    {
+        uint32_t pid = 0;
+        vr::SharedTextureHandle_t handles[3] = {};
+    };
+    struct Layer
+    {
+        vr::SharedTextureHandle_t texture[2];
+        vr::VRTextureBounds_t bounds[2];
+        vr::HmdMatrix34_t pose;
+    };
+
+    bool CreatePipeline();
+    void DrawLayerEye(const SwapTexture& tex, const vr::VRTextureBounds_t& bounds, int eye, bool blend);
+
+    FrameSink* m_sink = nullptr;
+    ID3D11Device* m_device = nullptr;
+    ID3D11DeviceContext* m_context = nullptr;
+    uint32_t m_width = 0;
+    uint32_t m_height = 0;
+
+    std::mutex m_mutex; // texture sets are created/destroyed from SteamVR threads
+    std::map<vr::SharedTextureHandle_t, SwapTexture> m_textures;
+    std::vector<SwapSet> m_sets;
+    std::vector<Layer> m_layers; // submitted for the current frame
+    std::map<vr::SharedTextureHandle_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> m_syncTextures;
+
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> m_ps;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_constants;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> m_sampler;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_opaque;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaBlend;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_raster;
+    std::map<ID3D11Texture2D*, Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> m_targets;
+
+    // Identity until SetFoveation is called.
+    proto::EyeFoveation m_foveation[2] = { { 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f },
+        { 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f } };
+
+    PoseMatcher m_matchPose;
+    FramePacer m_pace;
+    uint64_t m_frameCounter = 0;
+    uint64_t m_unmatchedFrames = 0;
+    bool m_loggedFormats = false;
+};
+
+} // namespace fvr
