@@ -1,5 +1,7 @@
 #include "frame_sink.h"
 
+#include <cstring>
+
 #include "log.h"
 #include "preview_window.h"
 #include "vsync_clock.h"
@@ -148,11 +150,11 @@ void FrameSink::SetFrameCallback(FrameCallback cb)
 // (Re)creates the slot textures and the encoder when the backbuffer size/format changes.
 // Runs on the present thread; the encoder thread only touches slots that are queued,
 // so it is paused around the swap.
-bool FrameSink::EnsureSlots(const D3D11_TEXTURE2D_DESC& sharedDesc)
+bool FrameSink::EnsureSlots(const D3D11_TEXTURE2D_DESC& frameDesc)
 {
-    const DXGI_FORMAT encodable = EncodableFormatFor(sharedDesc.Format);
-    const DXGI_FORMAT slotFormat = encodable != DXGI_FORMAT_UNKNOWN ? encodable : sharedDesc.Format;
-    if (m_slots[0].texture && m_slotWidth == sharedDesc.Width && m_slotHeight == sharedDesc.Height &&
+    const DXGI_FORMAT encodable = EncodableFormatFor(frameDesc.Format);
+    const DXGI_FORMAT slotFormat = encodable != DXGI_FORMAT_UNKNOWN ? encodable : frameDesc.Format;
+    if (m_slots[0].texture && m_slotWidth == frameDesc.Width && m_slotHeight == frameDesc.Height &&
         m_slotFormat == slotFormat)
         return true;
 
@@ -173,8 +175,8 @@ bool FrameSink::EnsureSlots(const D3D11_TEXTURE2D_DESC& sharedDesc)
         s.state = SlotFree;
 
         D3D11_TEXTURE2D_DESC d{};
-        d.Width = sharedDesc.Width;
-        d.Height = sharedDesc.Height;
+        d.Width = frameDesc.Width;
+        d.Height = frameDesc.Height;
         d.MipLevels = 1;
         d.ArraySize = 1;
         d.Format = slotFormat;
@@ -188,18 +190,18 @@ bool FrameSink::EnsureSlots(const D3D11_TEXTURE2D_DESC& sharedDesc)
         if (FAILED(m_device->CreateQuery(&q, &s.copyDone)))
             return false;
     }
-    m_slotWidth = sharedDesc.Width;
-    m_slotHeight = sharedDesc.Height;
+    m_slotWidth = frameDesc.Width;
+    m_slotHeight = frameDesc.Height;
     m_slotFormat = slotFormat;
     m_nextSlot = 0;
 
     m_encoderFailed = true;
     if (encodable == DXGI_FORMAT_UNKNOWN) {
-        Log("backbuffer format %d can't be encoded; preview only", static_cast<int>(sharedDesc.Format));
+        Log("backbuffer format %d can't be encoded; preview only", static_cast<int>(frameDesc.Format));
     } else {
         EncoderSettings es;
-        es.width = sharedDesc.Width;
-        es.height = sharedDesc.Height;
+        es.width = frameDesc.Width;
+        es.height = frameDesc.Height;
         es.fps = static_cast<uint32_t>(m_config.refreshRate + 0.5f);
         es.bitrateBps = m_config.bitrateMbps * 1'000'000u;
         es.preset = m_config.encoderPreset;
@@ -253,7 +255,7 @@ ID3D11Texture2D* FrameSink::BeginFrame(uint32_t width, uint32_t height, int* slo
     return m_slots[*slotIndex].texture.Get();
 }
 
-void FrameSink::EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeUs)
+void FrameSink::EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeUs, const uint16_t foveaCenter[4])
 {
     if (slotIndex < 0 || slotIndex >= kSlotCount)
         return;
@@ -270,6 +272,7 @@ void FrameSink::EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeU
     slot.frameId = frameId;
     slot.presentTime = VsyncClock::Now();
     slot.trackingTimeUs = trackingTimeUs;
+    std::memcpy(slot.foveaCenter, foveaCenter, sizeof(slot.foveaCenter));
     slot.state = SlotQueued;
     {
         std::lock_guard l(m_queueMutex);
@@ -306,7 +309,7 @@ void FrameSink::EncodeThreadMain()
 
             // Wait for the GPU to finish copying SteamVR's frame into the slot.
             while (m_context->GetData(slot.copyDone.Get(), nullptr, 0, 0) == S_FALSE && m_running)
-                YieldProcessor();
+                SwitchToThread(); // usually done already; don't burn a core if not
 
             if (const uint32_t bitrate = m_pendingBitrate.exchange(0))
                 m_encoder.SetBitrate(bitrate);
@@ -316,6 +319,7 @@ void FrameSink::EncodeThreadMain()
             const double t1 = VsyncClock::Now();
             const double presentTime = slot.presentTime;
             frame.trackingTimeUs = slot.trackingTimeUs;
+            std::memcpy(frame.foveaCenter, slot.foveaCenter, sizeof(frame.foveaCenter));
             slot.state = SlotFree;
 
             if (ok) {

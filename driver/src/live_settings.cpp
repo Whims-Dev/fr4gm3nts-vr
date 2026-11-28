@@ -1,4 +1,4 @@
-#include "live_settings.h"
+﻿#include "live_settings.h"
 
 #include "config.h"
 #include "log.h"
@@ -32,6 +32,12 @@ const SettingInfo kSettings[] = {
       "Higher looks a little better but takes the PC longer per frame (adds latency)." },
     { Setting::ShowPreviewWindow, "showPreviewWindow", "Picture", "PC preview window (uses ~45 MB VRAM)", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, false,
       "A desktop window mirroring the stream. Useful for debugging, otherwise wasted VRAM." },
+    { Setting::FollowEyes, "followEyes", "Picture", "Sharp area follows your eyes", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, true,
+      "Uses Quest Pro eye tracking to put the sharpest part of the picture wherever you look. Off: always the lens center." },
+    { Setting::FollowDistanceDeg, "followDistanceDeg", "Picture", "Eye follow distance", "deg", SettingInfo::Float, 2.0f, 15.0f, 10.0f, true,
+      "How far you look from the sharp area's center before it moves to you. Lower follows sooner but moves more often (costs a little quality each move)." },
+    { Setting::ShowFovea, "showFovea", "Picture", "Show the sharp area (debug)", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, true,
+      "Draws the sharp area's edge in cyan and a magenta circle at its center, right in the headset view." },
 
     { Setting::LocalDimming, "localDimming", "Display", "Local dimming", "Auto/On/Off", SettingInfo::Choice, 0.0f, 2.0f, 0.0f, true,
       "Quest Pro's zone backlight: deeper blacks, but dark games can get much darker. Auto leaves it to the headset." },

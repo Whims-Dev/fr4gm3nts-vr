@@ -1,4 +1,4 @@
-// FragmentsVR for Quest: open the app, it finds the PC, and SteamVR appears.
+﻿// FragmentsVR for Quest: open the app, it finds the PC, and SteamVR appears.
 //
 // Every display frame:
 //   1. ask OpenXR where the head will be, send that pose to the PC
@@ -184,7 +184,7 @@ private:
     bool m_capturing = false;
     uint64_t m_frameCount = 0;
     uint32_t m_lastVideoIndex = 0;
-    uint64_t m_lastVideoTrackingUs = 0;
+    uint64_t m_lastVideoTrackingUs = 0; uint16_t m_videoFovea[4] = {}; // the shown picture's foveation centers
     bool m_lastPoseFound = false;
 };
 
@@ -595,6 +595,7 @@ void App::RenderFrame()
         m_lastVideoFrameUs = NowUs();
         m_lastVideoIndex = img.frameIndex;
         m_lastVideoTrackingUs = img.trackingTimeUs;
+        std::memcpy(m_videoFovea, img.foveaCenter, sizeof(m_videoFovea));
         // Find the head pose this frame was rendered for.
         m_videoHeadPose = head.pose;
         m_lastPoseFound = false;
@@ -660,6 +661,16 @@ void App::RenderFrame()
         const bool connected = m_net.GetState() == NetClient::State::Connected;
 
         const proto::HeadsetSettings look = m_net.Settings(); // sharpening + color from the PC
+        // Undo this picture's packing exactly as the PC did it: rebuilt from the centers it
+        // sent with the frame (the sharp area follows the eyes, so it changes per frame).
+        proto::EyeFoveation frameFov[2] = { kNoFoveation, kNoFoveation };
+        const bool hasCenters = m_videoFovea[0] | m_videoFovea[1] | m_videoFovea[2] | m_videoFovea[3];
+        for (int eye = 0; eye < 2 && haveCfg; ++eye) {
+            frameFov[eye] = hasCenters ? proto::MakeEyeFoveation(proto::DequantizeCenter(m_videoFovea[eye * 2]),
+                                             proto::DequantizeCenter(m_videoFovea[eye * 2 + 1]), cfg.foveationSize,
+                                             cfg.foveationDensity)
+                                       : cfg.foveation[eye];
+        }
         for (int eye = 0; eye < 2; ++eye) {
             Swapchain& sc = m_swapchains[eye];
             uint32_t index = 0;
@@ -669,7 +680,7 @@ void App::RenderFrame()
             xrWaitSwapchainImage(sc.handle, &wi);
             m_renderer.DrawEye(sc.images[index].image, sc.width, sc.height, eye, m_haveVideo,
                 connected ? waiting : searching, m_swapchainFormat == kGlSrgb8Alpha8,
-                haveCfg ? cfg.foveation[eye] : kNoFoveation, static_cast<int>(m_decoder.Width()),
+                frameFov[eye], static_cast<int>(m_decoder.Width()),
                 static_cast<int>(m_decoder.Height()), look);
             if (m_capturing) {
                 std::vector<uint8_t> rgba;

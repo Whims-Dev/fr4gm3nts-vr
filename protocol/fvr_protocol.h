@@ -7,8 +7,9 @@
 
 namespace fvr::proto {
 
-inline constexpr uint16_t kVersion = 7; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
-                                         // 7: color + local dimming settings, headset status (battery)
+inline constexpr uint16_t kVersion = 8; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
+                                         // 7: color + local dimming settings, headset status (battery),
+                                         // 8: per-frame foveation centers (follows the eyes)
 
 inline constexpr uint16_t kDiscoveryPort = 9943; // UDP: headset broadcasts a probe, PC answers
 inline constexpr uint16_t kControlPort = 9944;   // TCP: session setup and control messages
@@ -71,7 +72,13 @@ struct HeadsetSettings
     float contrast;   // around mid-grey
     float saturation; // 0 = greyscale
     uint32_t localDimming; // LocalDimming (Quest Pro's per-zone backlight)
-    float reserved[2];
+    uint32_t debugFlags;   // HeadsetDebugFlags
+    float reserved;
+};
+
+enum HeadsetDebugFlags : uint32_t
+{
+    DebugShowFovea = 1 << 0, // outline each frame's sharp (dense) area, circle at its center
 };
 
 // Battery and similar slow-changing headset state.
@@ -140,7 +147,11 @@ struct StreamConfig
     // (larger than width/2 x height when foveation is on).
     uint32_t eyeDisplayWidth;
     uint32_t eyeDisplayHeight;
-    EyeFoveation foveation[2]; // [0] left, [1] right
+    EyeFoveation foveation[2]; // [0] left, [1] right: at the lens centers (frames without centers)
+    // Each video frame carries its own dense-area centers (VideoPacketHeader::foveaCenter);
+    // both sides build that frame's foveation with MakeEyeFoveation(center, size, density).
+    float foveationSize;    // fraction of each axis kept dense
+    float foveationDensity; // 1 = foveation off
 };
 
 // Source position -> encoded position on one axis.
@@ -185,6 +196,25 @@ inline void MakeFoveationAxis(float center, float size, float density, float* s0
     *e0 = edges * (start / outside); // edges keep equal density on both sides
     *e1 = *e0 + encodedCenter;
 }
+
+// The whole foveation for one eye around a center point (0..1 in the eye's image, y down).
+inline EyeFoveation MakeEyeFoveation(float centerX, float centerY, float size, float density)
+{
+    EyeFoveation f;
+    MakeFoveationAxis(centerX, size, density, &f.srcStartX, &f.srcEndX, &f.encStartX, &f.encEndX);
+    MakeFoveationAxis(centerY, size, density, &f.srcStartY, &f.srcEndY, &f.encStartY, &f.encEndY);
+    return f;
+}
+
+// Fovea centers travel as 0..65535. Both sides must use the quantized value, so the PC
+// encodes with exactly what the headset will decode with.
+inline uint16_t QuantizeCenter(float v)
+{
+    if (!(v > 0.0f)) return 0;
+    if (v >= 1.0f) return 65535;
+    return static_cast<uint16_t>(v * 65535.0f + 0.5f);
+}
+inline float DequantizeCenter(uint16_t q) { return q / 65535.0f; }
 
 // A game asked a controller to vibrate.
 struct HapticPayload
@@ -241,6 +271,10 @@ struct VideoPacketHeader
     // that timestamp and submits the frame at that pose, so its compositor can
     // correct for head motion since then.
     uint64_t trackingTimeUs;
+    // Where this frame's dense (sharp) area is centered, per eye: left x, left y, right x,
+    // right y, each QuantizeCenter(0..1 of that eye's image, y down). All 0 = use
+    // StreamConfig::foveation.
+    uint16_t foveaCenter[4];
 };
 
 struct Pose
@@ -347,8 +381,8 @@ static_assert(sizeof(DiscoveryAnnounce) == 74);
 static_assert(sizeof(ControlHeader) == 8);
 static_assert(sizeof(Hello) == 116);
 static_assert(sizeof(EyeFoveation) == 32);
-static_assert(sizeof(StreamConfig) == 92);
-static_assert(sizeof(VideoPacketHeader) == 24);
+static_assert(sizeof(StreamConfig) == 100);
+static_assert(sizeof(VideoPacketHeader) == 32);
 static_assert(sizeof(Pose) == 52);
 static_assert(sizeof(HapticPayload) == 16);
 static_assert(sizeof(HeadsetSettings) == 32);

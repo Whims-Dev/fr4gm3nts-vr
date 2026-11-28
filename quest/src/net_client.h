@@ -19,6 +19,7 @@ struct ReceivedFrame
     uint32_t frameIndex = 0;
     bool keyframe = false;
     uint64_t trackingTimeUs = 0;
+    uint16_t foveaCenter[4] = {}; // proto::VideoPacketHeader::foveaCenter
 };
 
 // Headset end of docs/protocol.md. One background thread finds the PC, runs the
@@ -71,7 +72,7 @@ private:
     std::atomic<bool> m_running{ false };
     std::atomic<State> m_state{ State::Searching };
     std::mutex m_settingsMutex;
-    proto::HeadsetSettings m_settings{ 0.25f, 1.0f, 0.0f, 1.0f, 1.0f, 0, {} };
+    proto::HeadsetSettings m_settings{ 0.25f, 1.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f };
 
     std::mutex m_mutex; // guards the fields below that other threads read
     int m_tcp = -1;
@@ -90,6 +91,7 @@ private:
         uint8_t flags = 0;
         uint32_t frameSize = 0;
         uint64_t trackingTimeUs = 0;
+        uint16_t foveaCenter[4] = {}; // proto::VideoPacketHeader::foveaCenter
         std::vector<std::vector<uint8_t>> chunks;
     };
     std::map<uint32_t, Partial> m_partials;

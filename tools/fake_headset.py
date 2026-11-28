@@ -1,4 +1,4 @@
-﻿"""Fake headset for testing the PC side of FragmentsVR without a Quest.
+"""Fake headset for testing the PC side of FragmentsVR without a Quest.
 
 Does what the Quest app does (see docs/protocol.md): finds the PC by broadcast,
 opens the control session with a Quest Pro-like Hello, sends head tracking at the
@@ -15,7 +15,7 @@ import struct
 import threading
 import time
 
-VERSION = 3
+VERSION = 8
 DISCOVERY_PORT = 9943
 
 # struct layouts mirror protocol/fvr_protocol.h (little-endian, packed)
@@ -23,10 +23,10 @@ PROBE = struct.Struct("<4sH")
 ANNOUNCE = struct.Struct("<4sHHH64s")
 CONTROL_HEADER = struct.Struct("<HHI")
 HELLO = struct.Struct("<HHIIf8ff64s")
-STREAM_CONFIG = struct.Struct("<IIIfIII16f")
+STREAM_CONFIG = struct.Struct("<IIIfIII16fff")  # ... foveation[2], foveationSize, foveationDensity
 PING = struct.Struct("<Q")
 PONG = struct.Struct("<QQ")
-VIDEO_HEADER = struct.Struct("<BBHHHIIQ")
+VIDEO_HEADER = struct.Struct("<BBHHHIIQ4H")  # ... trackingTimeUs, foveaCenter[4]
 TRACKING = struct.Struct("<B3xIQQ13f152x")  # head + two zeroed (inactive) controllers
 
 CT_HELLO, CT_STREAM_CONFIG, CT_REQUEST_KEYFRAME, CT_PING, CT_PONG = 1, 2, 3, 4, 5
@@ -34,7 +34,7 @@ ST_VIDEO, ST_TRACKING = 1, 2
 VIDEO_FLAG_KEYFRAME = 1
 TRACKING_HEAD_VALID = 1
 
-assert HELLO.size == 116 and STREAM_CONFIG.size == 92 and TRACKING.size == 228 and VIDEO_HEADER.size == 24 and ANNOUNCE.size == 74
+assert HELLO.size == 116 and STREAM_CONFIG.size == 100 and TRACKING.size == 228 and VIDEO_HEADER.size == 32 and ANNOUNCE.size == 74
 
 
 def now_us():
@@ -169,7 +169,7 @@ def main():
             continue
         if len(data) < VIDEO_HEADER.size or data[0] != ST_VIDEO:
             continue
-        _, flags, index, count, _, frame_index, frame_size, _tracking_us = VIDEO_HEADER.unpack_from(data)
+        _, flags, index, count, _, frame_index, frame_size, _tracking_us, *_fovea = VIDEO_HEADER.unpack_from(data)
         packets_rx += 1
         if frame_index <= newest_done:
             continue  # late packet of a frame we already finished or gave up on

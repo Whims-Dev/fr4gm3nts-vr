@@ -1,4 +1,4 @@
-#include "device_provider.h"
+﻿#include "device_provider.h"
 
 #include "audio_bridge.h"
 #include "controller_device.h"
@@ -10,10 +10,13 @@
 #include "network_server.h"
 #include "preview_window.h"
 #include "vrchat_osc.h"
+#include "vsync_clock.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 
 namespace fvr {
@@ -54,7 +57,7 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
 
     // Network: discovery, the headset's control session, video out, tracking in.
     const proto::StreamConfig stream = BuildStreamConfig();
-    m_directMode->SetFoveation(stream.foveation);
+    UpdateFoveation();
 
     NetworkServer::Callbacks cb;
     HmdDevice* hmd = m_hmd.get();
@@ -63,7 +66,7 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
         m_hmd->OnHeadsetHello(hello);
         // The headset's exact lens FOV decides where each lens center sits in the image.
         const proto::StreamConfig updated = BuildStreamConfig();
-        m_directMode->SetFoveation(updated.foveation);
+        UpdateFoveation();
         if (m_network)
             m_network->SetStreamConfig(updated);
     };
@@ -82,6 +85,14 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
             m_audio->OnMicPacket(h, samples);
     };
     cb.onFace = [this](const proto::FacePacket& f) {
+        {
+            std::lock_guard l(m_gaze.mutex);
+            for (int eye = 0; eye < 2; ++eye) {
+                m_gaze.valid[eye] = (f.flags & (eye == 0 ? proto::FaceGazeLeftValid : proto::FaceGazeRightValid)) != 0;
+                std::memcpy(m_gaze.q[eye], f.gaze[eye], sizeof(m_gaze.q[eye]));
+            }
+            m_gaze.time = VsyncClock::Now();
+        }
         if (m_osc)
             m_osc->OnFace(f);
     };
@@ -158,6 +169,7 @@ void DeviceProvider::ApplySetting(Setting s, float v)
     case Setting::Brightness:
     case Setting::Contrast:
     case Setting::Saturation:
+    case Setting::ShowFovea:
         if (m_network) { // the headset gets all of its settings in one message
             proto::HeadsetSettings hs{};
             hs.sharpening = m_settings->Get(Setting::Sharpening);
@@ -166,6 +178,7 @@ void DeviceProvider::ApplySetting(Setting s, float v)
             hs.contrast = m_settings->Get(Setting::Contrast);
             hs.saturation = m_settings->Get(Setting::Saturation);
             hs.localDimming = static_cast<uint32_t>(m_settings->Get(Setting::LocalDimming));
+            hs.debugFlags = m_settings->Get(Setting::ShowFovea) > 0.5f ? proto::DebugShowFovea : 0;
             m_network->SetHeadsetSettings(hs);
         }
         break;
@@ -228,6 +241,8 @@ proto::StreamConfig DeviceProvider::BuildStreamConfig()
     s.eyeDisplayWidth = (static_cast<uint32_t>(eyeW * density) + 1) & ~1u;
     s.eyeDisplayHeight = (static_cast<uint32_t>(eyeH * density) + 1) & ~1u;
 
+    s.foveationSize = m_config.foveationCenterSize;
+    s.foveationDensity = density;
     for (int eye = 0; eye < 2; ++eye) {
         // Lens center in image coordinates, from the projection's tangents
         // (left, right, top = -tan(down), bottom = tan(up)); image y runs from the top.
@@ -246,6 +261,87 @@ proto::StreamConfig DeviceProvider::BuildStreamConfig()
         s.foveation[0].encStartX, s.foveation[0].encEndX, s.foveation[0].srcStartY, s.foveation[0].srcEndY,
         s.foveation[0].encStartY, s.foveation[0].encEndY);
     return s;
+}
+
+void DeviceProvider::UpdateFoveation()
+{
+    const float density = m_config.foveatedEncoding ? m_config.foveationDensity : 1.0f;
+    m_directMode->SetFoveation(m_config.foveationCenterSize, density, [this](float c[4]) { FoveaCenters(c); });
+}
+
+// Where each eye's sharp area should be this frame (render thread). Follows the eyes when
+// eye tracking is on and fresh, otherwise sits on the lens centers. It doesn't drift with
+// every small eye movement: shifting the packing moves every pixel of the encoded video,
+// which defeats the encoder's frame-to-frame prediction. Instead it stays put while you
+// look inside the sharp area and jumps (one frame, like a scene cut) when you look away.
+void DeviceProvider::FoveaCenters(float out[4])
+{
+    float proj[2][4];
+    float lens[2][2];
+    for (int eye = 0; eye < 2; ++eye) {
+        // Tangents (left, right, down, up) as SetDisplayProjectionRaw got them.
+        m_hmd->GetProjection(eye, proj[eye]);
+        const float* p = proj[eye];
+        lens[eye][0] = -p[0] / (p[1] - p[0]);
+        lens[eye][1] = p[3] / (p[3] - p[2]);
+    }
+    float q[2][4];
+    bool valid[2];
+    double age;
+    {
+        std::lock_guard l(m_gaze.mutex);
+        std::memcpy(q, m_gaze.q, sizeof(q));
+        valid[0] = m_gaze.valid[0];
+        valid[1] = m_gaze.valid[1];
+        age = m_gaze.time < 0 ? 1e9 : VsyncClock::Now() - m_gaze.time;
+    }
+    const bool follow = m_settings->Get(Setting::FollowEyes) > 0.5f && age < 0.25;
+
+    float target[4];
+    bool haveGaze = false;
+    for (int eye = 0; eye < 2; ++eye) {
+        target[eye * 2] = lens[eye][0];
+        target[eye * 2 + 1] = lens[eye][1];
+        // One eye's tracking dropped? Use the other's direction.
+        const int src = valid[eye] ? eye : valid[1 - eye] ? 1 - eye : -1;
+        if (!follow || src < 0)
+            continue;
+        const float* g = q[src];
+        // Look direction = gaze rotation applied to (0, 0, -1).
+        const float dx = -2.0f * (g[0] * g[2] + g[3] * g[1]);
+        const float dy = -2.0f * (g[1] * g[2] - g[3] * g[0]);
+        const float dz = -(1.0f - 2.0f * (g[0] * g[0] + g[1] * g[1]));
+        if (dz > -0.2f)
+            continue; // looking way off to the side: nothing sensible to center on
+        const float tx = dx / -dz, ty = dy / -dz; // tangents, right and up positive
+        const float* p = proj[eye];
+        target[eye * 2] = std::clamp((tx - p[0]) / (p[1] - p[0]), 0.0f, 1.0f);
+        target[eye * 2 + 1] = std::clamp((p[3] - ty) / (p[3] - p[2]), 0.0f, 1.0f);
+        haveGaze = true;
+    }
+
+    float maxMove = 0.0f;
+    for (int i = 0; i < 4; ++i)
+        maxMove = std::max(maxMove, std::fabs(target[i] - m_fovea[i]));
+    // Jump when the gaze leaves the middle of the sharp area, or straight back to the lens
+    // centers when tracking stops. Small movements inside it don't move anything.
+    // The setting is in degrees; the centers are fractions of the image width.
+    const float fovDeg = (std::atan(proj[0][1]) - std::atan(proj[0][0])) * 57.29578f;
+    const float threshold = haveGaze ? m_settings->Get(Setting::FollowDistanceDeg) / std::max(fovDeg, 30.0f) : 0.0f;
+    static uint64_t jumps = 0;
+    static double lastLog = 0.0;
+    if (!m_foveaInit || maxMove > threshold) {
+        std::memcpy(m_fovea, target, sizeof(m_fovea));
+        m_foveaInit = true;
+        ++jumps;
+    }
+    const double now = VsyncClock::Now();
+    if (now - lastLog > 10.0) {
+        lastLog = now;
+        Log("foveation: %s, left eye centered at %.2f, %.2f, %llu moves so far", haveGaze ? "following the eyes" : "at the lens centers",
+            m_fovea[0], m_fovea[1], static_cast<unsigned long long>(jumps));
+    }
+    std::memcpy(out, m_fovea, sizeof(m_fovea));
 }
 
 void DeviceProvider::Cleanup()

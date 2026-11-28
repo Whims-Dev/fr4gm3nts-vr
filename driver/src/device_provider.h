@@ -7,6 +7,7 @@
 #include <openvr_driver.h>
 
 #include <memory>
+#include <mutex>
 
 namespace fvr {
 
@@ -51,6 +52,19 @@ private:
     std::unique_ptr<AudioBridge> m_audio;
     std::unique_ptr<VrchatOsc> m_osc;
     std::unique_ptr<LiveSettings> m_settings;
+
+    // Eye gaze from the headset (network thread) for gaze-following foveation (render thread).
+    struct Gaze
+    {
+        std::mutex mutex;
+        float q[2][4] = {};   // per-eye gaze rotation, x y z w, head/view space
+        bool valid[2] = {};
+        double time = -1.0;   // VsyncClock time of the last face packet
+    } m_gaze;
+    float m_fovea[4] = { 0.5f, 0.5f, 0.5f, 0.5f }; // current dense-area centers (render thread only)
+    bool m_foveaInit = false;
+    void UpdateFoveation();
+    void FoveaCenters(float out[4]);
     void* m_settingsApp = nullptr; // process handle
 };
 

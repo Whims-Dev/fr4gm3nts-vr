@@ -26,6 +26,7 @@ public:
         AHardwareBuffer* buffer = nullptr;
         uint32_t frameIndex = 0;
         uint64_t trackingTimeUs = 0;
+        uint16_t foveaCenter[4] = {}; // how this picture was packed (all 0 = StreamConfig's)
     };
 
     // `requestKeyframe` is called when the decoder needs a fresh start.
@@ -67,6 +68,7 @@ private:
     std::mutex m_metaMutex;
     uint32_t m_metaIndex[kMetaRing] = {};
     uint64_t m_metaTracking[kMetaRing] = {};
+    uint16_t m_metaFovea[kMetaRing][4] = {};
 
     // Stats.
     uint64_t m_statsStartUs = 0;

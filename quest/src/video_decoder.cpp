@@ -187,6 +187,7 @@ void VideoDecoder::ThreadMain()
                         const int slot = frame.frameIndex % kMetaRing;
                         m_metaIndex[slot] = frame.frameIndex;
                         m_metaTracking[slot] = frame.trackingTimeUs;
+                        std::memcpy(m_metaFovea[slot], frame.foveaCenter, sizeof(m_metaFovea[slot]));
                         m_submitTimeUs[slot] = NowUs();
                     }
                     // Presentation timestamp = frame index, read back from the AImage.
@@ -271,7 +272,12 @@ bool VideoDecoder::AcquireLatest(Image* out)
     {
         std::lock_guard l(m_metaMutex);
         const int slot = out->frameIndex % kMetaRing;
-        out->trackingTimeUs = (m_metaIndex[slot] == out->frameIndex) ? m_metaTracking[slot] : 0;
+        const bool known = m_metaIndex[slot] == out->frameIndex;
+        out->trackingTimeUs = known ? m_metaTracking[slot] : 0;
+        if (known)
+            std::memcpy(out->foveaCenter, m_metaFovea[slot], sizeof(out->foveaCenter));
+        else
+            std::memset(out->foveaCenter, 0, sizeof(out->foveaCenter));
     }
     return true;
 }

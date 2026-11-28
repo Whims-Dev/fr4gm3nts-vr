@@ -25,14 +25,18 @@ class DirectModeCompositor final : public vr::IVRDriverDirectModeComponent
 public:
     using PoseMatcher = std::function<uint64_t(const vr::HmdMatrix34_t&)>;
     using FramePacer = std::function<void()>;
+    // Fills where each eye's dense area should be centered this frame: left x, left y,
+    // right x, right y, as 0..1 of that eye's image (y down). Called once per frame.
+    using FoveaSource = std::function<void(float centers[4])>;
 
     bool Init(FrameSink* sink, uint32_t outputWidth, uint32_t outputHeight);
     void Shutdown();
     void SetPoseMatcher(PoseMatcher matcher) { m_matchPose = std::move(matcher); }
     void SetFramePacer(FramePacer pacer) { m_pace = std::move(pacer); }
 
-    // How each eye's view is packed into the video (see proto::EyeFoveation).
-    void SetFoveation(const proto::EyeFoveation (&foveation)[2]);
+    // How each eye's view is packed into the video (see proto::EyeFoveation): a dense
+    // area of `size` per axis at `density`, centered each frame where `source` says.
+    void SetFoveation(float size, float density, FoveaSource source);
 
     // IVRDriverDirectModeComponent
     void CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc, SwapTextureSet_t* out) override;
@@ -86,7 +90,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_raster;
     std::map<ID3D11Texture2D*, Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> m_targets;
 
-    // Identity until SetFoveation is called.
+    float m_fovSize = 0.5f;
+    float m_fovDensity = 1.0f; // 1 = foveation off
+    FoveaSource m_foveaSource;
+    // This frame's packing; identity until SetFoveation is called.
     proto::EyeFoveation m_foveation[2] = { { 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f },
         { 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f } };
 

@@ -29,6 +29,7 @@ struct EncodedFrame
     uint64_t frameId = 0;
     uint32_t averageQp = 0;
     uint64_t trackingTimeUs = 0; // headset pose timestamp this frame was rendered from (set by FrameSink)
+    uint16_t foveaCenter[4] = {}; // proto::VideoPacketHeader::foveaCenter, as this frame was packed
 };
 
 // HEVC encoder on NVIDIA's hardware encoder (NVENC), reading D3D11 textures directly

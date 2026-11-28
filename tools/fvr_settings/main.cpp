@@ -779,7 +779,10 @@ void StatCard(const char* id, const char* label, const char* value, const char* 
 }
 
 // Two on/off indicators in one card, e.g. Game audio / Mic.
-void DualCard(const char* id, const char* label, const char* a, bool aOn, const char* b, bool bOn, float width)
+// Two status lights in one card, e.g. Game / Mic: a row each with a dot, the name and a
+// plain-word state on the right, spaced to fill the card like the number cards beside it.
+void DualCard(const char* id, const char* label, const char* a, bool aOn, const char* b, bool bOn, const char* onWord,
+    const char* offWord, float width)
 {
     const float h = kStatH * S();
     BeginCard(id, width, h);
@@ -789,12 +792,31 @@ void DualCard(const char* id, const char* label, const char* a, bool aOn, const 
     Glow(dl, ImVec2(wp.x + 70 * S(), wp.y + 66 * S()), 66 * S(), accent, 0.10f);
     dl->AddRectFilled(ImVec2(wp.x, wp.y + 20 * S()), ImVec2(wp.x + 4 * S(), wp.y + h - 20 * S()), U32(accent), 2 * S());
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, label);
-    ImGui::Dummy(ImVec2(0, 14 * S()));
+
+    const float left = ImGui::GetCursorScreenPos().x;
+    const float right = wp.x + width - 22 * S();
+    const float top = ImGui::GetItemRectMax().y + 6 * S();
+    const float bottom = wp.y + h - 14 * S();
+    const float rowH = (bottom - top) / 2;
     for (int i = 0; i < 2; ++i) {
         const bool on = i == 0 ? aOn : bOn;
-        Pill(i == 0 ? a : b, on ? col::Good : col::Dim);
-        if (i == 0)
-            ImGui::SameLine(0, 8 * S());
+        const float cy = top + rowH * (i + 0.5f);
+        const ImVec4 c = on ? col::Good : col::Dim;
+        const float dot = 5 * S();
+        if (on)
+            dl->AddCircleFilled(ImVec2(left + dot, cy), dot * 2.2f, U32(c, 0.18f), 20);
+        dl->AddCircleFilled(ImVec2(left + dot, cy), dot, U32(c), 16);
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        const float th = ImGui::GetTextLineHeight();
+        dl->AddText(ImVec2(left + dot * 2 + 12 * S(), cy - th * 0.5f), U32(on ? col::Text : col::Dim), i == 0 ? a : b);
+        ImGui::PopFont();
+        ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.9f);
+        const char* word = on ? onWord : offWord;
+        const ImVec2 ws = ImGui::CalcTextSize(word);
+        dl->AddText(ImVec2(right - ws.x, cy - ws.y * 0.5f), U32(c), word);
+        ImGui::PopFont();
+        if (i == 0) // hairline between the rows
+            dl->AddLine(ImVec2(left, top + rowH), ImVec2(right, top + rowH), U32(ImVec4(1, 1, 1, 0.06f)), 1.0f);
     }
     EndCard();
 }
@@ -1009,9 +1031,9 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
     snprintf(v, sizeof(v), "%.0f", link.StatF("trackingHz"));
     StatCard("trk", "HEAD TRACKING", v, "Hz", link.StatF("trackingHz") > 60 ? col::Accent : col::Line, cardW, &ui.history["trackingHz"]);
     ImGui::SameLine(0, gap);
-    DualCard("aud", "AUDIO", "Game", link.StatB("gameAudio"), "Mic", link.StatB("mic"), cardW);
+    DualCard("aud", "AUDIO", "Game sound", link.StatB("gameAudio"), "Mic", link.StatB("mic"), "live", "quiet", cardW);
     ImGui::SameLine(0, gap);
-    DualCard("face", "FACE & EYES", "Eyes", link.StatB("eyes"), "Face", link.StatB("face"), cardW);
+    DualCard("face", "FACE & EYES", "Eyes", link.StatB("eyes"), "Face", link.StatB("face"), "tracking", "off", cardW);
 
     ImGui::Dummy(ImVec2(0, 8 * S()));
     if (GhostButton("Open VR View on the desktop")) {

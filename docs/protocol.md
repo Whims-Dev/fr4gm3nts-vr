@@ -1,15 +1,17 @@
-# FragmentsVR protocol (version 1)
+# FragmentsVR protocol (version 8)
 
 The byte layout lives in [`protocol/fvr_protocol.h`](../protocol/fvr_protocol.h), which both the
-PC driver and the Quest app compile. This page explains the flow.
+PC driver and the Quest app compile. This page explains the flow. All values are
+little-endian and packed. The PC and headset must speak the same version; on a mismatch
+the PC drops the connection (and logs both versions).
 
 ## Ports
 
 | Port | Transport | Direction | Purpose |
 |------|-----------|-----------|---------|
-| 9943 | UDP | headset → broadcast, PC → headset | Discovery |
-| 9944 | TCP | both | Session setup, keyframe requests, clock pings |
-| 9945 | UDP | PC → headset: video; headset → PC: tracking | Real-time data |
+| 9943 | UDP | headset to broadcast, PC to headset | Discovery |
+| 9944 | TCP | both | Session setup, settings, status, keyframe requests, haptics, clock pings |
+| 9945 | UDP | PC to headset: video, game audio. Headset to PC: tracking, mic, eye/face | Real-time data |
 
 The PC (inside SteamVR's `vrserver.exe`) listens on all three. Windows Firewall has to allow
 `vrserver.exe` on private networks for the headset to reach it.
@@ -18,37 +20,76 @@ The PC (inside SteamVR's `vrserver.exe`) listens on all three. Windows Firewall 
 
 1. **Find the PC.** The headset broadcasts a `DiscoveryProbe` to `255.255.255.255:9943`
    about once a second. Each PC running FragmentsVR replies with a `DiscoveryAnnounce`
-   carrying its name and ports. With one PC on the network, the headset connects straight
-   away; with several it can show a list.
-2. **Open the session.** The headset connects over TCP to the control port and sends
-   `Hello` with its display: per-eye resolution, refresh rate, the exact FOV of each eye,
-   and IPD. The PC applies these to the SteamVR headset and replies with
-   `StreamConfig` (frame size, codec, fps, bitrate).
-3. **Start tracking.** The headset sends a `TrackingPacket` to UDP 9945 every display
-   frame. The first one tells the PC where to send video. Packets from any IP other
-   than the control client's are ignored.
-4. **Receive video.** The PC sends every encoded frame as `VideoPacketHeader` + up to
-   1400 bytes of payload per datagram. Each header also carries the timestamp of the head
-   pose the frame was rendered from (`trackingTimeUs`), for the headset's reprojection. The first frame of a session is a keyframe.
+   carrying its name and ports.
+2. **Open the session.** The headset connects over TCP and sends `Hello`: per-eye
+   resolution, refresh rate, the exact FOV of each eye, and IPD. The PC applies these to
+   the SteamVR headset and replies with `StreamConfig` (frame size, codec, fps, bitrate,
+   foveation), then `HeadsetSettings`.
+3. **Start tracking.** The headset sends a `TrackingPacket` (head + both controllers) to
+   UDP 9945 every display frame. The first one tells the PC where to send video and
+   audio. Packets from any IP other than the control client's are ignored.
+4. **Receive video and audio** (below). The headset also sends `HeadsetStatus` (battery)
+   right away and every ~30 s.
 
 One headset at a time: a new control connection replaces the old one.
 
+## Control messages (TCP)
+
+Each message is a `ControlHeader` (type, size) and `size` bytes of payload. Unknown types
+are ignored, so either side can add messages.
+
+| Type | Direction | Payload |
+|------|-----------|---------|
+| `Hello` | headset to PC | display description, first message |
+| `StreamConfig` | PC to headset | reply to Hello |
+| `RequestKeyframe` | headset to PC | none: a frame was lost |
+| `Ping` / `Pong` | either way | clock offset and round trip |
+| `Haptic` | PC to headset | a game asked a controller to vibrate |
+| `HeadsetSettings` | PC to headset | after StreamConfig and on every change |
+| `HeadsetStatus` | headset to PC | battery level and charging |
+
+**HeadsetSettings** are the settings the headset applies itself; the PC (settings panel)
+owns them and the headset just follows: sharpening, the color controls (gamma,
+brightness, contrast, saturation, applied to the sRGB-encoded image), local dimming
+(Auto asks the runtime for nothing, On/Off are requested every frame through
+`XR_META_local_dimming`) and debug flags (`DebugShowFovea` outlines each frame's sharp area).
+
 ## Video
 
-- HEVC Main, 4:2:0, Annex-B start codes, one access unit per frame.
-- The frame is both eyes side by side (left eye on the left), already composited by
-  SteamVR, including the dashboard and Steam overlay. No lens distortion is applied on
-  the PC: the headset's compositor handles its own lenses.
-- Keyframes carry VPS/SPS/PPS, so decoding can start at any keyframe.
-- There are no automatic keyframes. When a frame arrives incomplete, the headset drops
-  it, waits for the next keyframe, and sends `RequestKeyframe` over TCP.
-  (Intra-refresh, to avoid big keyframes, is a later improvement.)
+- HEVC Main, 4:2:0, Annex-B start codes, one access unit per frame, CBR with intra
+  refresh (no periodic keyframes). Keyframes carry VPS/SPS/PPS.
+- Each frame is sent as `VideoPacketHeader` + up to 1400 bytes per datagram. The header
+  carries `trackingTimeUs` (the head pose the frame was rendered from, for the headset's
+  reprojection) and `foveaCenter` (below).
+- When a frame arrives incomplete, the headset drops it, waits for the next keyframe and
+  sends `RequestKeyframe`.
+- The frame is both eyes side by side, already composited by SteamVR (dashboard and
+  overlays included). No lens distortion on the PC: the headset's compositor handles it.
 
-## Tracking
+### Foveated encoding
 
-- Poses are in OpenXR's `LOCAL_FLOOR` (or `STAGE`) space, which uses the same axes as
-  SteamVR: +Y up, -Z forward, meters. The PC passes them through unchanged.
-- `sampleTimeUs` / `predictedTimeUs` are on the headset's clock. `Ping`/`Pong` on the
-  control channel lets the PC estimate the clock offset and round-trip time.
-- While tracking packets are arriving, they drive the SteamVR headset pose. If they stop
-  for 0.5 s, the pose falls back to the PC preview window's mouse controls.
+Each eye's view is packed so a dense (sharp) area gets more of the video's pixels than
+the edges, separately on each axis (`EyeFoveation`, `FoveateAxis` / `UnfoveateAxis`).
+`StreamConfig` gives the dense area's size and density. Since version 8 the area's
+**center is chosen per frame** (it follows the eyes when eye tracking is on) and travels
+in `VideoPacketHeader::foveaCenter` as 16-bit fractions of each eye's image. Both sides
+rebuild that frame's packing with `MakeEyeFoveation(center, size, density)` from the
+quantized numbers, so the headset always unpacks exactly what the PC packed. All-zero
+centers mean "use `StreamConfig::foveation`" (the lens centers).
+
+## Audio
+
+Raw 16-bit PCM at 48 kHz, `AudioPacketHeader` + samples (no codec: stereo is ~1.5 Mbps).
+Game sound goes PC to headset in 5 ms stereo packets; the microphone comes back in 10 ms
+mono packets. Both sides keep a small jitter buffer.
+
+## Tracking, eyes and face
+
+- Poses are in OpenXR's `LOCAL_FLOOR` (or `STAGE`) space, which uses SteamVR's axes:
+  +Y up, -Z forward, meters. Controller poses are OpenXR grip poses; the driver converts
+  them to the Touch render model's origin.
+- `sampleTimeUs` / `predictedTimeUs` are on the headset's clock; `Ping`/`Pong` estimates
+  the offset.
+- `FacePacket` (Quest Pro): per-eye gaze rotations in view space and the 70
+  `XR_FB_face_tracking2` expression weights, at the display rate. The PC forwards them to
+  VRChat's OSC (if enabled) and uses the gaze for foveation.

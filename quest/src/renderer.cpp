@@ -33,6 +33,7 @@ uniform vec2 uTexel;    // one video pixel, in texture coordinates
 uniform float uSharpen; // 0 = off
 uniform int uColorOn;   // 1 = apply uColor
 uniform vec4 uColor;    // gamma, brightness, contrast, saturation
+uniform int uShowFovea; // 1 = outline the sharp area (debug)
 in vec2 vView;
 out vec4 outColor;
 
@@ -64,6 +65,20 @@ void main() {
         c = (c - 0.5) * uColor.z + 0.5 + uColor.y;
         float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
         c = clamp(mix(vec3(luma), c, uColor.w), 0.0, 1.0);
+    }
+    if (uShowFovea == 1) {
+        // The sharp area is the rectangle [srcStart, srcEnd] on each axis of the real view.
+        vec2 lo = vec2(uFovX.x, uFovY.x);
+        vec2 hi = vec2(uFovX.y, uFovY.y);
+        vec2 px = fwidth(vView) * 3.0; // ~3 pixels
+        bool inside = all(greaterThanEqual(vView, lo)) && all(lessThanEqual(vView, hi));
+        if (inside && (any(lessThan(vView - lo, px)) || any(lessThan(hi - vView, px))))
+            c = mix(c, vec3(0.36, 0.88, 0.92), 0.85);
+        // Circle at its center, round on screen (pixels aren't square in view units).
+        vec2 d = (vView - (lo + hi) * 0.5) / px;
+        float ring = abs(length(d) - 9.0); // radius ~27 pixels
+        if (ring < 1.0)
+            c = mix(c, vec3(0.89, 0.36, 0.85), 0.9);
     }
     if (uLinearize == 1) {
         // The swapchain is sRGB, so the GPU re-encodes on write; hand it linear values.
@@ -155,6 +170,7 @@ bool Renderer::Init()
     m_uSharpen = glGetUniformLocation(m_program, "uSharpen");
     m_uColorOn = glGetUniformLocation(m_program, "uColorOn");
     m_uColor = glGetUniformLocation(m_program, "uColor");
+    m_uShowFovea = glGetUniformLocation(m_program, "uShowFovea");
     glUseProgram(m_program);
     glUniform1i(glGetUniformLocation(m_program, "uVideo"), 0);
 
@@ -288,6 +304,7 @@ void Renderer::DrawEye(GLuint target, int width, int height, int eye, bool haveV
         const bool neutral = look.gamma == 1.0f && look.brightness == 0.0f && look.contrast == 1.0f && look.saturation == 1.0f;
         glUniform1i(m_uColorOn, neutral ? 0 : 1);
         glUniform4f(m_uColor, look.gamma, look.brightness, look.contrast, look.saturation);
+        glUniform1i(m_uShowFovea, (look.debugFlags & proto::DebugShowFovea) ? 1 : 0);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_videoTexture);
         glBindVertexArray(m_vao);

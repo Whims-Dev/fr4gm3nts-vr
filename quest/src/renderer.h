@@ -58,6 +58,7 @@ private:
     GLint m_uSharpen = -1;
     GLint m_uColorOn = -1;
     GLint m_uColor = -1;
+    GLint m_uShowFovea = -1;
     GLuint m_vao = 0;
     GLuint m_videoTexture = 0;
     AHardwareBuffer* m_boundBuffer = nullptr;

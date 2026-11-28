@@ -25,6 +25,9 @@ enum class Setting : int
     FoveationCenterSize, // after SteamVR restart
     EncoderPreset,       // after SteamVR restart
     ShowPreviewWindow,   // after SteamVR restart
+    FollowEyes,          // live: sharp area follows eye tracking
+    FollowDistanceDeg,   // live: how far the gaze must move before the sharp area does
+    ShowFovea,           // live: draw the sharp area on the headset (debug)
     // Display (live, applied on the headset)
     LocalDimming,        // proto::LocalDimming: 0 auto, 1 on, 2 off
     Gamma,

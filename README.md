@@ -5,18 +5,24 @@ Steam Link and Virtual Desktop. SteamVR stays the runtime, so its dashboard and 
 Steam overlay (including in-VR store purchases) work as usual.
 
 - **PC:** a SteamVR driver (`driver/`) that renders through SteamVR's direct mode,
-  encodes HEVC on the NVIDIA GPU (NVENC) and streams over Wi-Fi.
+  encodes HEVC on the NVIDIA GPU (NVENC) and streams over Wi-Fi, plus a settings panel
+  (`tools/fvr_settings/`) in the SteamVR dashboard.
 - **Quest:** a native OpenXR app (`quest/`) that finds the PC on its own, decodes in
-  hardware, and sends head + controller tracking back.
+  hardware, and sends head, controller, eye and face tracking back.
 - **Protocol:** [`protocol/fvr_protocol.h`](protocol/fvr_protocol.h), explained in
   [`docs/protocol.md`](docs/protocol.md).
 
 ## Features
 
 - Automatic discovery (no IP to type), reconnects on its own
-- 90 Hz, ~38 ms head-pose-to-display, frames tagged with their exact render pose
-- Foveated encoding around each lens's optical center, plus sharpening
-- Quest Pro controllers as SteamVR Oculus Touch controllers, with haptics
+- 90 Hz, ~40 ms head-pose-to-display, frames tagged with their exact render pose
+- Foveated encoding whose sharp area follows your eyes (Quest Pro eye tracking), plus sharpening
+- Quest Pro controllers as SteamVR Oculus Touch controllers, with haptics and finger
+  curl (skeletal input) from the touch sensors
+- Game audio to the headset and the headset mic back to the PC, through Steam's virtual audio devices
+- Quest Pro eye and face tracking to VRChat over OSC
+- Display controls: local dimming, gamma, brightness, contrast, saturation
+- Headset battery in SteamVR and the panel
 - Exact Quest Pro field of view and IPD passed to SteamVR
 
 ## Requirements
@@ -24,34 +30,40 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Windows, SteamVR, an NVIDIA GPU (NVENC HEVC)
 - Visual Studio Build Tools (C++), CMake, Ninja, Python 3
 - For the Quest app: Android SDK + NDK r29, JDK 17, ADB
-- A Quest Pro (other Quests should work but are untested)
+- A Quest Pro (other Quests should work without eye/face tracking, untested)
 
 ## Build and run
 
 ```powershell
-.\scripts\fetch_deps.ps1     # OpenVR SDK, NVENC headers, OpenXR loader (pinned versions)
-.\scripts\build.ps1          # PC driver + fvrctl
+.\scripts\fetch_deps.ps1     # OpenVR SDK, NVENC headers, OpenXR loader, Dear ImGui (pinned versions)
+.\scripts\build.ps1          # PC driver, settings panel, fvrctl
 .\scripts\register.ps1       # register the driver with SteamVR (-Remove to undo)
 .\quest\build.ps1 -Install   # build, install and launch the Quest app over USB
 ```
 
 Start SteamVR first, then open **FragmentsVR** on the headset (Unknown Sources).
 While this driver is registered, Steam Link's driver won't activate; unregister to
-switch back.
+switch back. The PC driver and Quest app must be the same protocol version.
 
 ## Settings
 
-Open the SteamVR dashboard: the **FragmentsVR** tab has audio (mic gain, game volume),
-picture (bitrate, sharpening, foveation, encoder quality) and controller-alignment
-settings, plus live status. Most apply immediately; ones marked "restart SteamVR" apply
-on the next start. The same panel opens on the desktop with
-`driver_package\fragments\bin\win64\fvr_settings.exe --desktop`.
+Open the SteamVR dashboard: the **FragmentsVR** tab shows live stats (frame rate,
+bitrate, encode time, tracking, battery) and has pages for Picture, Display, Audio
+(with live level meters), Controllers and Face & eyes. Most settings apply immediately;
+ones marked "restart SteamVR" apply on the next start. Each changed setting has a
+reset-to-default button.
 
-Values are saved in SteamVR's `steamvr.vrsettings` under `driver_fragments`; defaults
-live in `driver_package/fragments/resources/settings/default.vrsettings`.
+- `fvr_settings.exe --desktop`: the same panel in a desktop window
+- `fvr_settings.exe --vrview`: a desktop mirror of the headset view (SteamVR's own
+  VR View stays black with direct-mode drivers); also a button on the Overview page
+- `fvr_settings.exe --screenshot out.png [--page N] [--vr] [--demo]`: render a page to a PNG
+
+(all in `driver_package\fragments\bin\win64\`). Values are saved in SteamVR's
+`steamvr.vrsettings` under `driver_fragments`.
 
 ## Debugging tools
 
 - `bin\fvrctl.exe status | devices | display | settings | set <key> <value> | keyframe | record <seconds>`
+- Picture, "Show the sharp area (debug)": outlines the foveated area in the headset
 - `python tools\quest_capture.py` saves exactly what the headset is submitting
 - `python tools\fake_headset.py` tests the PC side without a headset

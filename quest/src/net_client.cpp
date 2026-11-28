@@ -383,6 +383,7 @@ void NetClient::HandleVideoPacket(const uint8_t* data, int size)
         part.flags = h.flags;
         part.frameSize = h.frameSize;
         part.trackingTimeUs = h.trackingTimeUs;
+        std::memcpy(part.foveaCenter, h.foveaCenter, sizeof(part.foveaCenter));
         part.chunks.assign(h.packetCount, {});
     }
     auto& chunk = part.chunks[h.packetIndex];
@@ -404,6 +405,7 @@ void NetClient::HandleVideoPacket(const uint8_t* data, int size)
     frame.frameIndex = h.frameIndex;
     frame.keyframe = (part.flags & proto::VideoFlagKeyframe) != 0;
     frame.trackingTimeUs = part.trackingTimeUs;
+    std::memcpy(frame.foveaCenter, part.foveaCenter, sizeof(frame.foveaCenter));
     frame.data.reserve(part.frameSize);
     for (auto& c : part.chunks)
         frame.data.insert(frame.data.end(), c.begin(), c.end());

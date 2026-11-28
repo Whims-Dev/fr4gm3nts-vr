@@ -471,6 +471,7 @@ void NetworkServer::SendFrame(const EncodedFrame& frame)
     h.frameIndex = m_frameIndex++;
     h.frameSize = size;
     h.trackingTimeUs = frame.trackingTimeUs;
+    std::memcpy(h.foveaCenter, frame.foveaCenter, sizeof(h.foveaCenter));
 
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t offset = i * proto::kMaxVideoPayload;

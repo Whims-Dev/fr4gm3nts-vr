@@ -155,11 +155,12 @@ bool DirectModeCompositor::CreatePipeline()
     return m_vs && m_ps && m_constants && m_sampler && m_opaque && m_alphaBlend && m_raster;
 }
 
-void DirectModeCompositor::SetFoveation(const proto::EyeFoveation (&foveation)[2])
+void DirectModeCompositor::SetFoveation(float size, float density, FoveaSource source)
 {
     std::lock_guard l(m_mutex); // Present reads these under the same lock
-    m_foveation[0] = foveation[0];
-    m_foveation[1] = foveation[1];
+    m_fovSize = size;
+    m_fovDensity = density;
+    m_foveaSource = std::move(source);
 }
 
 // ---- swap texture sets (SteamVR renders into these) ----
@@ -322,6 +323,19 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
     if (sync && sync->AcquireSync(0, 100) != S_OK)
         return;
 
+    // Where this frame's sharp area goes. Quantized first: the headset rebuilds the exact
+    // same packing from the numbers in the video packets.
+    uint16_t centers[4] = {};
+    if (m_foveaSource) {
+        float c[4];
+        m_foveaSource(c);
+        for (int i = 0; i < 4; ++i)
+            centers[i] = proto::QuantizeCenter(c[i]);
+        for (int eye = 0; eye < 2; ++eye)
+            m_foveation[eye] = proto::MakeEyeFoveation(proto::DequantizeCenter(centers[eye * 2]),
+                proto::DequantizeCenter(centers[eye * 2 + 1]), m_fovSize, m_fovDensity);
+    }
+
     int slot = -1;
     ID3D11Texture2D* target = m_sink->BeginFrame(m_width, m_height, &slot);
     if (target) {
@@ -373,7 +387,7 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
         if (trackingTime == 0 && ++m_unmatchedFrames % 300 == 1)
             Log("direct mode: couldn't match a frame's render pose to a headset sample (%llu so far)",
                 static_cast<unsigned long long>(m_unmatchedFrames));
-        m_sink->EndFrame(slot, ++m_frameCounter, trackingTime);
+        m_sink->EndFrame(slot, ++m_frameCounter, trackingTime, centers);
     }
 }
 

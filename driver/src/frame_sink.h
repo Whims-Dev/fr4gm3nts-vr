@@ -69,13 +69,15 @@ public:
     // (RGBA8, width x height), then hands it over with the matching tracking timestamp.
     // BeginFrame returns nullptr if the encoder is still busy with every slot.
     ID3D11Texture2D* BeginFrame(uint32_t width, uint32_t height, int* slotIndex);
-    void EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeUs);
+    void EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeUs, const uint16_t foveaCenter[4]);
 
     ID3D11Device* Device() const { return m_device.Get(); }
     ID3D11DeviceContext* Context() const { return m_context.Get(); }
 
 private:
-    static constexpr int kSlotCount = 3;
+    // One being drawn into while the other is encoded. Encoding (~6-9 ms) fits in a frame
+    // (11 ms at 90 Hz); a third full-size frame would only cost ~23 MB of VRAM.
+    static constexpr int kSlotCount = 2;
     enum SlotState : int { SlotFree = 0, SlotQueued = 1, SlotEncoding = 2 };
 
     struct Slot
@@ -86,10 +88,11 @@ private:
         uint64_t frameId = 0;
         double presentTime = 0.0;
         uint64_t trackingTimeUs = 0;
+        uint16_t foveaCenter[4] = {};
     };
 
 
-    bool EnsureSlots(const D3D11_TEXTURE2D_DESC& sharedDesc);
+    bool EnsureSlots(const D3D11_TEXTURE2D_DESC& desc);
     void EncodeThreadMain();
     void HandleRecording(const EncodedFrame& frame);
     void LogStatsIfDue();
