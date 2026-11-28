@@ -27,6 +27,9 @@ public:
         std::function<void()> onKeyframeRequest;                    // control / stream thread
         std::function<void(const proto::TrackingPacket&)> onTracking; // stream thread
         std::function<void()> onDisconnect;                         // control thread
+        std::function<void(const proto::AudioPacketHeader&, const int16_t*)> onMic; // stream thread
+        std::function<void(const proto::FacePacket&)> onFace;                     // stream thread
+        std::function<void(const proto::HeadsetStatus&)> onStatus;                // control thread
     };
 
     bool Start(const proto::StreamConfig& config, Callbacks callbacks);
@@ -39,11 +42,19 @@ public:
     // which runs just before the reply goes out).
     void SetStreamConfig(const proto::StreamConfig& config);
 
+    // A ready-made audio packet (AudioPacketHeader + samples) to the headset (any thread).
+    void SendAudio(const uint8_t* packet, size_t size);
+
+    // Headset-side settings: remembered, sent after StreamConfig on every connect and
+    // immediately if a headset is connected (any thread).
+    void SetHeadsetSettings(const proto::HeadsetSettings& settings);
+
     // Vibrate a controller on the headset (any thread).
     void SendHaptic(int hand, float durationSeconds, float frequency, float amplitude);
 
     bool HasClient() const { return m_hasClient.load(); }
     std::string StatusLine();
+    std::string StatsLines(); // key=value lines for the settings panel
 
 private:
     void DiscoveryThread();
@@ -58,6 +69,7 @@ private:
 
     std::mutex m_configMutex;
     proto::StreamConfig m_config{};
+    proto::HeadsetSettings m_headsetSettings{};
     Callbacks m_cb;
     std::atomic<bool> m_running{ false };
     bool m_wsaStarted = false;
@@ -81,6 +93,7 @@ private:
     sockaddr_in m_videoPeer{};
     bool m_haveVideoPeer = false;
     std::string m_clientName;
+    proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f } }; // under m_peerMutex
 
     std::atomic<uint32_t> m_frameIndex{ 0 };
     std::vector<uint8_t> m_packet;

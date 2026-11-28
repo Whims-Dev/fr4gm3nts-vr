@@ -3,6 +3,10 @@ add_library(driver_fragments SHARED
     src/device_provider.cpp
     src/hmd_device.cpp
     src/controller_device.cpp
+    src/hand_skeleton.cpp
+    src/audio_bridge.cpp
+    src/live_settings.cpp
+    src/vrchat_osc.cpp
     src/frame_sink.cpp
     src/direct_mode.cpp
     src/network_server.cpp
@@ -29,7 +33,7 @@ if(MSVC)
     target_compile_options(driver_fragments PRIVATE /W4 /permissive- /utf-8)
 endif()
 
-target_link_libraries(driver_fragments PRIVATE d3d11 dxgi d3dcompiler winmm ws2_32)
+target_link_libraries(driver_fragments PRIVATE d3d11 dxgi d3dcompiler winmm ws2_32 ole32)
 
 # SteamVR loads drivers from <driver>/bin/win64/driver_<name>.dll
 set_target_properties(driver_fragments PROPERTIES

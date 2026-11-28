@@ -39,11 +39,19 @@ Start SteamVR first, then open **FragmentsVR** on the headset (Unknown Sources).
 While this driver is registered, Steam Link's driver won't activate; unregister to
 switch back.
 
-Settings live in `driver_package/fragments/resources/settings/default.vrsettings`
-(override in SteamVR's `steamvr.vrsettings` under `driver_fragments`).
+## Settings
+
+Open the SteamVR dashboard: the **FragmentsVR** tab has audio (mic gain, game volume),
+picture (bitrate, sharpening, foveation, encoder quality) and controller-alignment
+settings, plus live status. Most apply immediately; ones marked "restart SteamVR" apply
+on the next start. The same panel opens on the desktop with
+`driver_package\fragments\bin\win64\fvr_settings.exe --desktop`.
+
+Values are saved in SteamVR's `steamvr.vrsettings` under `driver_fragments`; defaults
+live in `driver_package/fragments/resources/settings/default.vrsettings`.
 
 ## Debugging tools
 
-- `bin\fvrctl.exe status | devices | display | keyframe | record <seconds>`
+- `bin\fvrctl.exe status | devices | display | settings | set <key> <value> | keyframe | record <seconds>`
 - `python tools\quest_capture.py` saves exactly what the headset is submitting
 - `python tools\fake_headset.py` tests the PC side without a headset

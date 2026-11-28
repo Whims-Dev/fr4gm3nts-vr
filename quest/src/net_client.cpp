@@ -1,5 +1,7 @@
 #include "net_client.h"
 
+#include <algorithm>
+
 #include "common.h"
 
 #include <arpa/inet.h>
@@ -173,6 +175,50 @@ void NetClient::SendTracking(const proto::TrackingPacket& packet)
     sendto(m_udp, &packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
 }
 
+void NetClient::SendFace(const proto::FacePacket& packet)
+{
+    // Same path as the microphone: one datagram to the PC's stream port.
+    SendMic(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+}
+
+void NetClient::SendMic(const uint8_t* packet, size_t size)
+{
+    std::lock_guard l(m_mutex);
+    if (m_udp < 0 || m_pcIp == 0 || m_state.load() != State::Connected)
+        return;
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = m_pcIp;
+    to.sin_port = htons(m_pcStreamPort);
+    sendto(m_udp, packet, size, MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+}
+
+void NetClient::HandleAudioPacket(const uint8_t* data, int size)
+{
+    if (size < static_cast<int>(sizeof(proto::AudioPacketHeader)) || !m_onAudio)
+        return;
+    proto::AudioPacketHeader h;
+    std::memcpy(&h, data, sizeof(h));
+    const size_t bytes = static_cast<size_t>(h.frames) * h.channels * sizeof(int16_t);
+    if (h.channels == 0 || h.channels > 2 || sizeof(h) + bytes > static_cast<size_t>(size) || bytes > proto::kMaxAudioBytes)
+        return;
+    int16_t samples[proto::kMaxAudioBytes / sizeof(int16_t)];
+    std::memcpy(samples, data + sizeof(h), bytes); // aligned copy
+    m_onAudio(h, samples);
+}
+
+proto::HeadsetSettings NetClient::Settings()
+{
+    std::lock_guard l(m_settingsMutex);
+    return m_settings;
+}
+
+void NetClient::SendStatus(const proto::HeadsetStatus& status)
+{
+    if (m_state.load() != State::Searching)
+        SendControl(proto::ControlType::HeadsetStatus, &status, sizeof(status));
+}
+
 void NetClient::RequestKeyframe()
 {
     const uint64_t now = NowUs();
@@ -260,6 +306,23 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
                     LOGI("stream: %ux%u @ %.0f fps, %.0f Mbps", m_config.width, m_config.height, m_config.fps,
                         m_config.bitrateBps / 1e6);
                     m_state = State::Connected;
+                } else if (type == proto::ControlType::HeadsetSettings && h.size >= sizeof(proto::HeadsetSettings)) {
+                    proto::HeadsetSettings hs;
+                    std::memcpy(&hs, p, sizeof(hs));
+                    // Clamp to sane ranges: a bad value must not black out the view.
+                    hs.sharpening = std::clamp(hs.sharpening, 0.0f, 1.0f);
+                    hs.gamma = std::clamp(hs.gamma, 0.25f, 4.0f);
+                    hs.brightness = std::clamp(hs.brightness, -0.5f, 0.5f);
+                    hs.contrast = std::clamp(hs.contrast, 0.25f, 2.0f);
+                    hs.saturation = std::clamp(hs.saturation, 0.0f, 3.0f);
+                    if (hs.localDimming > 2)
+                        hs.localDimming = 0;
+                    {
+                        std::lock_guard l(m_settingsMutex);
+                        m_settings = hs;
+                    }
+                    LOGI("settings: sharpening %.2f, gamma %.2f, brightness %.2f, contrast %.2f, saturation %.2f, local dimming %u",
+                        hs.sharpening, hs.gamma, hs.brightness, hs.contrast, hs.saturation, hs.localDimming);
                 } else if (type == proto::ControlType::Haptic && h.size >= sizeof(proto::HapticPayload)) {
                     proto::HapticPayload hp;
                     std::memcpy(&hp, p, sizeof(hp));
@@ -281,7 +344,10 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
                 const ssize_t n = recv(udp, dgram.data(), dgram.size(), MSG_DONTWAIT);
                 if (n <= 0)
                     break;
-                HandleVideoPacket(dgram.data(), static_cast<int>(n));
+                if (dgram[0] == static_cast<uint8_t>(proto::StreamType::Audio))
+                    HandleAudioPacket(dgram.data(), static_cast<int>(n));
+                else
+                    HandleVideoPacket(dgram.data(), static_cast<int>(n));
             }
         }
 

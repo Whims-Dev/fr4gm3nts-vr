@@ -12,7 +12,7 @@
         "refreshRate": 90,
         "ipdMeters": 0.064,
 
-        "showPreviewWindow": true,
+        "showPreviewWindow": false,
 
         "bitrateMbps": 150,
         "encoderPreset": 1,

@@ -8,6 +8,12 @@
 
 namespace fvr {
 
+struct NvencEncoder::SessionParams
+{
+    NV_ENC_INITIALIZE_PARAMS init{};
+    NV_ENC_CONFIG config{};
+};
+
 namespace {
 
 using PfnCreateInstance = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
@@ -111,7 +117,9 @@ bool NvencEncoder::Init(ID3D11Device* device, const EncoderSettings& settings)
         return false;
     }
 
-    NV_ENC_CONFIG cfg = presetConfig.presetCfg;
+    m_params = std::make_unique<SessionParams>();
+    NV_ENC_CONFIG& cfg = m_params->config;
+    cfg = presetConfig.presetCfg;
     cfg.version = NV_ENC_CONFIG_VER;
     cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
     cfg.gopLength = NVENC_INFINITE_GOPLENGTH; // keyframes only when requested
@@ -121,9 +129,10 @@ bool NvencEncoder::Init(ID3D11Device* device, const EncoderSettings& settings)
     rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     rc.averageBitRate = settings.bitrateBps;
     rc.maxBitRate = settings.bitrateBps;
-    // One frame's worth of VBV: each frame fits the network budget for one refresh,
-    // so a frame never has to wait behind a big earlier one.
-    rc.vbvBufferSize = settings.bitrateBps / settings.fps;
+    // Two frames' worth of VBV. One frame (the strictest) starves slowly-changing dark
+    // areas: the encoder skips their blocks, stale colour lingers and smears outward.
+    // Two frames gives it room for those small changes at ~one frame of extra burst.
+    rc.vbvBufferSize = 2 * settings.bitrateBps / settings.fps;
     rc.vbvInitialDelay = rc.vbvBufferSize;
     rc.zeroReorderDelay = 1;
     rc.enableAQ = 1; // spend bits where the eye notices (flat areas, text)
@@ -131,6 +140,12 @@ bool NvencEncoder::Init(ID3D11Device* device, const EncoderSettings& settings)
     NV_ENC_CONFIG_HEVC& hevc = cfg.encodeCodecConfig.hevcConfig;
     hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
     hevc.repeatSPSPPS = 1; // every keyframe is self-contained, so a receiver can join at any keyframe
+    // Intra refresh: each frame re-encodes a band of the picture from scratch, sweeping the
+    // whole image once a second. Without it, P-frame-only video never fully refreshes, and
+    // small errors (skipped blocks in dark gradients) accumulate and spread indefinitely.
+    hevc.enableIntraRefresh = 1;
+    hevc.intraRefreshPeriod = settings.fps;          // one full sweep per second
+    hevc.intraRefreshCnt = settings.fps / 3;         // spread over a third of a second
     hevc.chromaFormatIDC = 1; // 4:2:0
     // Tag the stream so the Quest's decoder converts colors back the same way NVENC
     // converted them: BT.709 primaries/matrix, sRGB transfer, limited range.
@@ -143,7 +158,8 @@ bool NvencEncoder::Init(ID3D11Device* device, const EncoderSettings& settings)
     vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
     vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
 
-    NV_ENC_INITIALIZE_PARAMS init{};
+    NV_ENC_INITIALIZE_PARAMS& init = m_params->init;
+    init = {};
     init.version = NV_ENC_INITIALIZE_PARAMS_VER;
     init.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
     init.presetGUID = preset;
@@ -284,6 +300,29 @@ bool NvencEncoder::Encode(ID3D11Texture2D* texture, uint64_t frameId, bool force
     return ok;
 }
 
+void NvencEncoder::SetBitrate(uint32_t bitsPerSecond)
+{
+    if (!m_encoder || !m_params || bitsPerSecond == m_settings.bitrateBps)
+        return;
+    NV_ENC_RC_PARAMS& rc = m_params->config.rcParams;
+    rc.averageBitRate = bitsPerSecond;
+    rc.maxBitRate = bitsPerSecond;
+    rc.vbvBufferSize = 2 * bitsPerSecond / m_settings.fps;
+    rc.vbvInitialDelay = rc.vbvBufferSize;
+
+    NV_ENC_RECONFIGURE_PARAMS re{};
+    re.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    re.reInitEncodeParams = m_params->init;
+    re.reInitEncodeParams.encodeConfig = &m_params->config;
+    const NVENCSTATUS st = m_api->nvEncReconfigureEncoder(m_encoder, &re);
+    if (st == NV_ENC_SUCCESS) {
+        Log("NVENC: bitrate now %.0f Mbps", bitsPerSecond / 1e6);
+        m_settings.bitrateBps = bitsPerSecond;
+    } else {
+        Log("NVENC: bitrate change failed (%d): %s", st, LastError());
+    }
+}
+
 void NvencEncoder::Shutdown()
 {
     if (m_api && m_encoder) {
@@ -294,6 +333,7 @@ void NvencEncoder::Shutdown()
         m_api->nvEncDestroyEncoder(m_encoder);
     }
     m_registered.clear();
+    m_params.reset();
     m_bitstream = nullptr;
     m_encoder = nullptr;
 

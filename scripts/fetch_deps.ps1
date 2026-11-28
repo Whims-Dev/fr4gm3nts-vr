@@ -3,6 +3,7 @@
 #
 #   OpenVR SDK          Valve, BSD-3       driver + fvrctl headers, openvr_api
 #   nv-codec-headers    FFmpeg, MIT        NVENC API header (encoder ships with the GPU driver)
+#   Dear ImGui          Omar Cornut, MIT   settings panel UI (SteamVR dashboard tab)
 #   OpenXR loader AAR   Khronos, Apache-2  Quest app: OpenXR headers + libopenxr_loader.so
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -20,6 +21,7 @@ function Get-GitPinned($name, $url, $commit) {
 
 Get-GitPinned 'openvr' 'https://github.com/ValveSoftware/openvr.git' '0924064316de3effbcd1acf1e309182a2deb1c05' # v2.15.6
 Get-GitPinned 'nv-codec-headers' 'https://github.com/FFmpeg/nv-codec-headers.git' 'f2053071ea93137255b6dcf42e9b4c9e0965a44e' # NVENC API 13.1
+Get-GitPinned 'imgui' 'https://github.com/ocornut/imgui.git' '1ddd7ee13d12cf2663ca175141e38398fab39711' # v1.93.1 (settings panel)
 
 $xr = Join-Path $tp 'openxr'
 if (-not (Test-Path (Join-Path $xr 'aar\prefab'))) {

@@ -11,7 +11,11 @@
 namespace fvr {
 
 class FrameSink;
+class AudioBridge;
+class VrchatOsc;
 class ControllerDevice;
+class LiveSettings;
+enum class Setting : int;
 class DirectModeCompositor;
 class HmdDevice;
 class NetworkServer;
@@ -34,6 +38,8 @@ public:
 
 private:
     proto::StreamConfig BuildStreamConfig();
+    void ApplySetting(Setting s, float value);
+    void LaunchSettingsApp();
 
     Config m_config;
     std::unique_ptr<FrameSink> m_sink;
@@ -42,6 +48,10 @@ private:
     std::unique_ptr<HmdDevice> m_hmd;
     std::unique_ptr<ControllerDevice> m_controllers[2];
     std::unique_ptr<NetworkServer> m_network;
+    std::unique_ptr<AudioBridge> m_audio;
+    std::unique_ptr<VrchatOsc> m_osc;
+    std::unique_ptr<LiveSettings> m_settings;
+    void* m_settingsApp = nullptr; // process handle
 };
 
 } // namespace fvr

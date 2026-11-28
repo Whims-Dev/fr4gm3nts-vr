@@ -7,8 +7,10 @@
 //   3. submit it at the head pose the PC rendered it with, so the Quest compositor
 //      re-projects it to where the head actually is now (hides network latency)
 
+#include "audio.h"
 #include "common.h"
 #include "controllers.h"
+#include "face_tracking.h"
 #include "net_client.h"
 #include "renderer.h"
 #include "video_decoder.h"
@@ -37,7 +39,6 @@ namespace {
 
 constexpr int64_t kGlSrgb8Alpha8 = 0x8C43;
 constexpr int64_t kGlRgba8 = 0x8058;
-constexpr float kSharpening = 0.25f; // Steam Link's default is 0.2
 
 #define XR_CHECK(call)                                                       \
     do {                                                                     \
@@ -114,6 +115,10 @@ private:
     VideoDecoder m_decoder;
     NetClient m_net;
     ControllerInput m_controllers;
+    AudioPlayer m_audioOut;
+    MicRecorder m_mic;
+    FaceTracking m_face;
+    bool m_askedPermissions = false;
 
     // Vibration requests arrive on the network thread; played on the render thread.
     std::mutex m_hapticMutex;
@@ -131,6 +136,11 @@ private:
     bool m_hasLocalFloor = false;
     bool m_hasRefreshRate = false;
     bool m_hasLayerSettings = false;
+    bool m_hasEyeTracking = false;
+    bool m_hasFaceTracking = false;
+    bool m_hasLocalDimming = false;
+    double m_lastStatusTime = -1e9;
+    void SendStatusIfDue();
     float m_refreshRate = 90.0f;
 
     std::array<XrViewConfigurationView, 2> m_viewConfig{};
@@ -177,6 +187,23 @@ private:
     uint64_t m_lastVideoTrackingUs = 0;
     bool m_lastPoseFound = false;
 };
+
+// Battery to the PC every 30 s (SteamVR and the settings panel show it).
+void App::SendStatusIfDue()
+{
+    const double now = NowUs() / 1e6;
+    if (now - m_lastStatusTime < 30.0 || m_net.GetState() == NetClient::State::Searching)
+        return;
+    m_lastStatusTime = now;
+    proto::HeadsetStatus status{ -1.0f, 0, {}, { -1.0f, -1.0f } };
+    float level = 0.0f;
+    bool charging = false;
+    if (ReadBattery(m_app, &level, &charging)) {
+        status.headsetBattery = level;
+        status.headsetCharging = charging ? 1 : 0;
+    }
+    m_net.SendStatus(status);
+}
 
 void App::CheckCaptureRequest()
 {
@@ -274,8 +301,17 @@ bool App::InitOpenXr()
     m_hasLayerSettings = has(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
     if (m_hasLayerSettings)
         enabled.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
-    LOGI("extensions: local floor %d, refresh rate %d, layer sharpening %d", m_hasLocalFloor, m_hasRefreshRate,
-        m_hasLayerSettings);
+    m_hasEyeTracking = has(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME);
+    if (m_hasEyeTracking)
+        enabled.push_back(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME);
+    m_hasLocalDimming = has(XR_META_LOCAL_DIMMING_EXTENSION_NAME);
+    if (m_hasLocalDimming)
+        enabled.push_back(XR_META_LOCAL_DIMMING_EXTENSION_NAME);
+    m_hasFaceTracking = has(XR_FB_FACE_TRACKING2_EXTENSION_NAME);
+    if (m_hasFaceTracking)
+        enabled.push_back(XR_FB_FACE_TRACKING2_EXTENSION_NAME);
+    LOGI("extensions: local floor %d, refresh rate %d, layer sharpening %d, eye tracking %d, face tracking %d",
+        m_hasLocalFloor, m_hasRefreshRate, m_hasLayerSettings, m_hasEyeTracking, m_hasFaceTracking);
 
     XrInstanceCreateInfoAndroidKHR androidInfo{ XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR };
     androidInfo.applicationVM = m_app->activity->vm;
@@ -347,6 +383,7 @@ bool App::CreateSession()
     m_swapchainFormat = std::find(formats.begin(), formats.end(), kGlSrgb8Alpha8) != formats.end() ? kGlSrgb8Alpha8 : kGlRgba8;
     LOGI("session created (swapchain format 0x%llx)", static_cast<long long>(m_swapchainFormat));
     m_controllers.Init(m_instance, m_session); // without controllers we still stream; logged inside
+    m_face.Init(m_instance, m_session, m_hasEyeTracking, m_hasFaceTracking);
     return true;
 }
 
@@ -466,6 +503,9 @@ void App::RenderFrame()
     if (!m_netStarted && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
         for (int i = 0; i < 2; ++i)
             m_helloFov[i] = views[i].fov;
+        m_net.SetAudioHandler([this](const proto::AudioPacketHeader& h, const int16_t* samples) {
+            m_audioOut.Push(h, samples);
+        });
         m_net.Start(
             BuildHello(), [this](ReceivedFrame&& f) { m_decoder.Submit(std::move(f)); },
             [this](const proto::HapticPayload& h) {
@@ -518,6 +558,9 @@ void App::RenderFrame()
             { vel.angularVelocity.x, vel.angularVelocity.y, vel.angularVelocity.z } };
         m_controllers.Read(m_baseSpace, sendTime, tp.controllers);
         m_net.SendTracking(tp);
+        proto::FacePacket face;
+        if (m_face.Read(m_viewSpace, sendTime, &face))
+            m_net.SendFace(face);
         m_sentPoses[m_sentPoseNext] = { tp.sampleTimeUs, p };
         m_sentPoseNext = (m_sentPoseNext + 1) % kPoseHistory;
     }
@@ -571,7 +614,29 @@ void App::RenderFrame()
             ++m_ageCount;
         }
     }
+    if (m_frameCount % 90 == 0) {
+        // Ask once, in a single prompt, for everything not granted yet.
+        const char* kMic = "android.permission.RECORD_AUDIO";
+        const char* kEye = "com.oculus.permission.EYE_TRACKING";
+        const char* kFace = "com.oculus.permission.FACE_TRACKING";
+        if (!m_askedPermissions) {
+            std::vector<const char*> missing;
+            for (const char* p : { kMic, kEye, kFace }) {
+                if (!HasPermission(m_app, p))
+                    missing.push_back(p);
+            }
+            RequestPermissions(m_app, missing);
+            m_askedPermissions = true;
+        }
+        if (!m_mic.IsRunning() && HasPermission(m_app, kMic))
+            m_mic.Start([this](const uint8_t* packet, size_t size) { m_net.SendMic(packet, size); });
+        if ((m_hasEyeTracking && !m_face.EyesActive() && HasPermission(m_app, kEye)) ||
+            (m_hasFaceTracking && !m_face.FaceActive() && HasPermission(m_app, kFace)))
+            m_face.TryCreateTrackers();
+    }
     if (NowUs() - m_latencyLogUs > 5000000) {
+        m_audioOut.LogStats();
+        m_mic.LogLevels();
         if (m_ageCount > 0)
             LOGI("latency: pose age at display %.1f ms avg / %.1f ms max, predicting +%.1f ms", m_ageSumUs / m_ageCount / 1000.0,
                 m_ageMaxUs / 1000.0, std::clamp(m_frameAgeEmaUs, 0.0, kMaxExtraPredictionUs) / 1000.0);
@@ -594,6 +659,7 @@ void App::RenderFrame()
         const float waiting[3] = { 0.0f, 0.02f, 0.015f };
         const bool connected = m_net.GetState() == NetClient::State::Connected;
 
+        const proto::HeadsetSettings look = m_net.Settings(); // sharpening + color from the PC
         for (int eye = 0; eye < 2; ++eye) {
             Swapchain& sc = m_swapchains[eye];
             uint32_t index = 0;
@@ -604,7 +670,7 @@ void App::RenderFrame()
             m_renderer.DrawEye(sc.images[index].image, sc.width, sc.height, eye, m_haveVideo,
                 connected ? waiting : searching, m_swapchainFormat == kGlSrgb8Alpha8,
                 haveCfg ? cfg.foveation[eye] : kNoFoveation, static_cast<int>(m_decoder.Width()),
-                static_cast<int>(m_decoder.Height()), kSharpening);
+                static_cast<int>(m_decoder.Height()), look);
             if (m_capturing) {
                 std::vector<uint8_t> rgba;
                 if (m_renderer.ReadTarget(sc.images[index].image, sc.width, sc.height, &rgba)) {
@@ -657,8 +723,17 @@ void App::RenderFrame()
     }
     ++m_frameCount;
     CheckCaptureRequest();
+    SendStatusIfDue();
 
     XrFrameEndInfo ei{ XR_TYPE_FRAME_END_INFO };
+    // Local dimming is decided per frame. Auto asks for nothing and leaves it to the headset.
+    XrLocalDimmingFrameEndInfoMETA dimming{ XR_TYPE_LOCAL_DIMMING_FRAME_END_INFO_META };
+    const uint32_t dimMode = m_net.Settings().localDimming;
+    if (m_hasLocalDimming && dimMode != static_cast<uint32_t>(proto::LocalDimming::Auto)) {
+        dimming.localDimmingMode = dimMode == static_cast<uint32_t>(proto::LocalDimming::On) ? XR_LOCAL_DIMMING_MODE_ON_META
+                                                                                              : XR_LOCAL_DIMMING_MODE_OFF_META;
+        ei.next = &dimming;
+    }
     ei.displayTime = fs.predictedDisplayTime;
     ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     ei.layerCount = static_cast<uint32_t>(layers.size());
@@ -695,7 +770,10 @@ void App::Run()
 
 void App::Shutdown()
 {
+    m_face.Shutdown();
+    m_mic.Stop();
     m_net.Stop();
+    m_audioOut.Stop();
     m_controllers.Shutdown();
     m_decoder.Stop();
     DestroySwapchains();

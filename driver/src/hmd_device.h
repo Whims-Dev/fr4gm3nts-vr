@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "live_settings.h"
 #include "vsync_clock.h"
 
 #include <fvr_protocol.h>
@@ -45,8 +46,24 @@ public:
     void OnHeadsetTracking(const proto::TrackingPacket& packet);
     void OnHeadsetDisconnected();
 
+    // Windows audio endpoint IDs SteamVR should use while this headset is active
+    // (call before SteamVR activates the device).
+    // Battery etc. from the headset: shown by SteamVR, the dashboard and overlays.
+    void OnHeadsetStatus(const proto::HeadsetStatus& status);
+
+    void SetAudioDevices(std::string playback, std::string recording)
+    {
+        m_audioPlayback = std::move(playback);
+        m_audioRecording = std::move(recording);
+    }
+
+    // Backs the "settings" / "set <key> <value>" debug requests used by the settings panel.
+    void SetLiveSettings(LiveSettings* settings) { m_liveSettings = settings; }
+
     // Extra lines for the "status" debug request (network state).
     void SetStatusProvider(std::function<std::string()> provider) { m_statusProvider = std::move(provider); }
+    void SetStatsProvider(std::function<std::string()> provider) { m_statsProvider = std::move(provider); }
+    void SetLevelsProvider(std::function<std::string()> provider) { m_levelsProvider = std::move(provider); }
 
     // ITrackedDeviceServerDriver
     vr::EVRInitError Activate(uint32_t objectId) override;
@@ -119,6 +136,11 @@ private:
     bool m_haveHeadsetDisplay = false;
 
     std::function<std::string()> m_statusProvider;
+    std::function<std::string()> m_statsProvider;
+    std::function<std::string()> m_levelsProvider;
+    LiveSettings* m_liveSettings = nullptr;
+    std::string m_audioPlayback;
+    std::string m_audioRecording;
 };
 
 } // namespace fvr

@@ -7,7 +7,8 @@
 
 namespace fvr::proto {
 
-inline constexpr uint16_t kVersion = 3; // 2: foveated-encoding parameters, 3: controllers + haptics
+inline constexpr uint16_t kVersion = 7; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
+                                         // 7: color + local dimming settings, headset status (battery)
 
 inline constexpr uint16_t kDiscoveryPort = 9943; // UDP: headset broadcasts a probe, PC answers
 inline constexpr uint16_t kControlPort = 9944;   // TCP: session setup and control messages
@@ -48,6 +49,38 @@ enum class ControlType : uint16_t
     Ping = 4,            // either way
     Pong = 5,            // reply to Ping
     Haptic = 6,          // PC -> headset, HapticPayload
+    HeadsetSettings = 7, // PC -> headset, HeadsetSettings: after StreamConfig and whenever changed
+    HeadsetStatus = 8,   // headset -> PC, HeadsetStatus: on connect and every ~30 s
+};
+
+enum class LocalDimming : uint32_t
+{
+    Auto = 0, // leave it to the headset (don't request anything)
+    On = 1,
+    Off = 2,
+};
+
+// Settings the headset applies itself. The PC owns them (settings panel) and sends the
+// current values on connect and on every change; the headset just follows.
+struct HeadsetSettings
+{
+    float sharpening; // 0 = off .. 1 = strong
+    // Color, applied to the sRGB-encoded image on the headset. Neutral: 1, 0, 1, 1.
+    float gamma;      // > 1 lifts shadows
+    float brightness; // added, -0.5 .. 0.5
+    float contrast;   // around mid-grey
+    float saturation; // 0 = greyscale
+    uint32_t localDimming; // LocalDimming (Quest Pro's per-zone backlight)
+    float reserved[2];
+};
+
+// Battery and similar slow-changing headset state.
+struct HeadsetStatus
+{
+    float headsetBattery;       // 0..1, < 0 = unknown
+    uint8_t headsetCharging;    // 1 = plugged in
+    uint8_t reserved[3];
+    float controllerBattery[2]; // 0..1, < 0 = unknown ([0] left, [1] right)
 };
 
 struct ControlHeader
@@ -182,6 +215,9 @@ enum class StreamType : uint8_t
 {
     Video = 1,    // PC -> headset
     Tracking = 2, // headset -> PC
+    Audio = 3,    // PC -> headset: game sound (AudioPacketHeader + samples)
+    Mic = 4,      // headset -> PC: microphone (AudioPacketHeader + samples)
+    Face = 5,     // headset -> PC: eye gaze + face expressions (FacePacket)
 };
 
 enum VideoFlags : uint8_t
@@ -263,6 +299,47 @@ struct TrackingPacket
     ControllerState controllers[2]; // [0] left, [1] right
 };
 
+// Uncompressed audio: 16-bit signed little-endian samples, channels interleaved,
+// following the header. Stereo game audio is ~1.5 Mbps, so no codec is needed.
+// Packets carry 5 ms (stereo) or 10 ms (mono) so each fits in one datagram.
+inline constexpr uint32_t kAudioRate = 48000;
+inline constexpr uint32_t kMaxAudioBytes = 1024;
+
+struct AudioPacketHeader
+{
+    uint8_t type;      // StreamType::Audio or StreamType::Mic
+    uint8_t channels;  // 1 or 2
+    uint16_t frames;   // samples per channel in this packet
+    uint32_t sequence; // +1 per packet, to spot losses
+    uint32_t sampleRate;
+};
+
+// Eye and face tracking (Quest Pro). Sent alongside tracking, at the display rate.
+inline constexpr uint32_t kFaceExpressionCount = 70; // XR_FB_face_tracking2's expression set, same order
+
+enum FaceFlags : uint8_t
+{
+    FaceGazeLeftValid = 1 << 0,
+    FaceGazeRightValid = 1 << 1,
+    FaceExpressionsValid = 1 << 2,
+};
+
+struct FacePacket
+{
+    uint8_t type;  // StreamType::Face
+    uint8_t flags; // FaceFlags
+    uint8_t upperFaceConfidence; // 0..255
+    uint8_t lowerFaceConfidence; // 0..255
+    uint32_t reserved;
+    uint64_t sampleTimeUs;
+    // Gaze direction of each eye relative to the head, as a quaternion (x, y, z, w) in
+    // OpenXR view space (+Y up, -Z forward): rotating (0, 0, -1) gives the look direction.
+    float gaze[2][4]; // [0] left, [1] right
+    // XrFaceExpression2FB weights, 0..1 encoded as 0..255.
+    uint8_t expressions[kFaceExpressionCount];
+    uint8_t reserved2[2];
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(DiscoveryProbe) == 6);
@@ -274,6 +351,10 @@ static_assert(sizeof(StreamConfig) == 92);
 static_assert(sizeof(VideoPacketHeader) == 24);
 static_assert(sizeof(Pose) == 52);
 static_assert(sizeof(HapticPayload) == 16);
+static_assert(sizeof(HeadsetSettings) == 32);
+static_assert(sizeof(HeadsetStatus) == 16);
+static_assert(sizeof(FacePacket) == 120);
+static_assert(sizeof(AudioPacketHeader) == 12);
 static_assert(sizeof(ControllerState) == 76);
 static_assert(sizeof(TrackingPacket) == 228);
 

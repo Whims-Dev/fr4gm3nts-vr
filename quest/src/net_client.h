@@ -30,12 +30,24 @@ public:
     using FrameHandler = std::function<void(ReceivedFrame&&)>;
 
     using HapticHandler = std::function<void(const proto::HapticPayload&)>;
+    using AudioHandler = std::function<void(const proto::AudioPacketHeader&, const int16_t*)>;
+
+    // Game sound from the PC (network thread). Set before Start.
+    void SetAudioHandler(AudioHandler handler) { m_onAudio = std::move(handler); }
+
+    // Eye + face tracking for this frame (any thread).
+    void SendFace(const proto::FacePacket& packet);
+
+    // A ready-made microphone packet to the PC (any thread).
+    void SendMic(const uint8_t* packet, size_t size);
 
     void Start(const proto::Hello& hello, FrameHandler onFrame, HapticHandler onHaptic);
     void Stop();
 
     State GetState() const { return m_state.load(); }
     bool GetStreamConfig(proto::StreamConfig* out);
+    proto::HeadsetSettings Settings(); // from the PC's settings panel (neutral until it sends some)
+    void SendStatus(const proto::HeadsetStatus& status); // battery etc.; dropped when not connected
     std::string PcName();
 
     // Any thread.
@@ -48,14 +60,18 @@ private:
     void RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamPort);
     bool SendControl(proto::ControlType type, const void* payload, uint32_t size);
     void HandleVideoPacket(const uint8_t* data, int size);
+    void HandleAudioPacket(const uint8_t* data, int size);
     void CloseSockets();
 
     proto::Hello m_hello{};
     FrameHandler m_onFrame;
     HapticHandler m_onHaptic;
+    AudioHandler m_onAudio;
     std::thread m_thread;
     std::atomic<bool> m_running{ false };
     std::atomic<State> m_state{ State::Searching };
+    std::mutex m_settingsMutex;
+    proto::HeadsetSettings m_settings{ 0.25f, 1.0f, 0.0f, 1.0f, 1.0f, 0, {} };
 
     std::mutex m_mutex; // guards the fields below that other threads read
     int m_tcp = -1;

@@ -17,7 +17,9 @@ set_target_properties(openxr_loader PROPERTIES
 
 add_library(fragments SHARED
     src/main.cpp
+    src/audio.cpp
     src/controllers.cpp
+    src/face_tracking.cpp
     src/net_client.cpp
     src/video_decoder.cpp
     src/renderer.cpp
@@ -26,6 +28,6 @@ target_include_directories(fragments PRIVATE src ${REPO_ROOT}/protocol)
 target_compile_options(fragments PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 target_link_libraries(fragments PRIVATE
     native_app_glue openxr_loader
-    android log EGL GLESv3 mediandk nativewindow)
+    android log EGL GLESv3 mediandk nativewindow aaudio)
 # NativeActivity looks this symbol up by name; keep the linker from dropping it.
 target_link_options(fragments PRIVATE -u ANativeActivity_onCreate)

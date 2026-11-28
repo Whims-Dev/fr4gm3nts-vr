@@ -10,3 +10,34 @@ add_custom_command(TARGET fvrctl POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${FRAGMENTS_THIRD_PARTY}/openvr/bin/win64/openvr_api.dll
         ${FRAGMENTS_TOOLS_DIR}/openvr_api.dll)
+
+# Settings panel: SteamVR dashboard tab (and --desktop window). Built next to the driver
+# DLL, which starts it whenever SteamVR starts.
+set(IMGUI_DIR ${FRAGMENTS_THIRD_PARTY}/imgui)
+add_executable(fvr_settings WIN32
+    fvr_settings/main.cpp
+    ${IMGUI_DIR}/imgui.cpp
+    ${IMGUI_DIR}/imgui_draw.cpp
+    ${IMGUI_DIR}/imgui_tables.cpp
+    ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+)
+target_include_directories(fvr_settings SYSTEM PRIVATE
+    ${FRAGMENTS_THIRD_PARTY}/openvr/headers ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(fvr_settings PRIVATE d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32
+    ${FRAGMENTS_THIRD_PARTY}/openvr/lib/win64/openvr_api.lib)
+set(FVR_SETTINGS_DIR ${FRAGMENTS_DRIVER_PACKAGE}/bin/win64)
+set_target_properties(fvr_settings PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${FVR_SETTINGS_DIR}
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG ${FVR_SETTINGS_DIR}
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${FVR_SETTINGS_DIR}
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${FVR_SETTINGS_DIR})
+add_custom_command(TARGET fvr_settings POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${FRAGMENTS_THIRD_PARTY}/openvr/bin/win64/openvr_api.dll ${FVR_SETTINGS_DIR}/openvr_api.dll
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/icon.png ${FVR_SETTINGS_DIR}/fvr_settings_icon.png
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/logo.png ${FVR_SETTINGS_DIR}/fvr_settings_logo.png)

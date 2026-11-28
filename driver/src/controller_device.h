@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "live_settings.h"
 
 #include <fvr_protocol.h>
 #include <openvr_driver.h>
@@ -16,7 +17,7 @@ namespace fvr {
 class ControllerDevice final : public vr::ITrackedDeviceServerDriver
 {
 public:
-    ControllerDevice(int hand, const Config& config); // 0 left, 1 right
+    ControllerDevice(int hand, const Config& config, const LiveSettings* settings); // 0 left, 1 right
 
     const char* Serial() const { return m_serial.c_str(); }
     int Hand() const { return m_hand; }
@@ -46,11 +47,16 @@ private:
 
     int m_hand;
     Config m_config;
+    const LiveSettings* m_settings;
     std::string m_serial;
     uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
     vr::VRInputComponentHandle_t m_bools[BoolCount] = {};
     vr::VRInputComponentHandle_t m_scalars[ScalarCount] = {};
     vr::VRInputComponentHandle_t m_haptic = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_skeleton = vr::k_ulInvalidInputComponentHandle;
+    float m_curl[5] = {}; // smoothed finger curls (thumb, index, middle, ring, pinky)
+
+    void UpdateSkeleton(const proto::ControllerState& s);
     vr::DriverPose_t m_lastPose{};
     std::atomic<bool> m_connected{ false };
 };

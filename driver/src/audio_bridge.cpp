@@ -1,0 +1,433 @@
+#include "audio_bridge.h"
+
+#include "log.h"
+
+#include <windows.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <mmreg.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+using Microsoft::WRL::ComPtr;
+
+namespace fvr {
+
+namespace {
+
+// PKEY_Device_FriendlyName, spelled out so this file doesn't need INITGUID tricks.
+const PROPERTYKEY kFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+
+constexpr uint32_t kGameFramesPerPacket = 240; // 5 ms stereo at 48 kHz = 960 bytes
+constexpr double kMicTargetSeconds = 0.03;     // jitter buffer before playing
+constexpr double kMicMaxSeconds = 0.15;        // trim back to target above this
+
+std::string Utf8(const std::wstring& w)
+{
+    if (w.empty())
+        return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Finds an active endpoint whose friendly name contains `needle`; returns its ID.
+std::wstring FindEndpoint(EDataFlow flow, const wchar_t* needle, std::wstring* nameOut = nullptr)
+{
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))))
+        return {};
+    ComPtr<IMMDeviceCollection> list;
+    if (FAILED(en->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &list)))
+        return {};
+    UINT count = 0;
+    list->GetCount(&count);
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> dev;
+        ComPtr<IPropertyStore> props;
+        if (FAILED(list->Item(i, &dev)) || FAILED(dev->OpenPropertyStore(STGM_READ, &props)))
+            continue;
+        PROPVARIANT name;
+        PropVariantInit(&name);
+        std::wstring friendly;
+        if (SUCCEEDED(props->GetValue(kFriendlyName, &name)) && name.vt == VT_LPWSTR)
+            friendly = name.pwszVal;
+        PropVariantClear(&name);
+        if (friendly.find(needle) == std::wstring::npos)
+            continue;
+        LPWSTR id = nullptr;
+        if (FAILED(dev->GetId(&id)))
+            continue;
+        std::wstring result = id;
+        CoTaskMemFree(id);
+        if (nameOut)
+            *nameOut = friendly;
+        return result;
+    }
+    return {};
+}
+
+ComPtr<IMMDevice> OpenEndpoint(const std::wstring& id)
+{
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDevice> dev;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))))
+        en->GetDevice(id.c_str(), &dev);
+    return dev;
+}
+
+// The shared-mode mix format: float32 almost always, PCM16/32 handled too.
+struct SampleFormat
+{
+    bool isFloat = true;
+    uint32_t bits = 32;
+    uint32_t channels = 2;
+    uint32_t rate = 48000;
+    uint32_t blockAlign = 8;
+};
+
+SampleFormat Describe(const WAVEFORMATEX* f)
+{
+    SampleFormat s;
+    s.channels = f->nChannels;
+    s.rate = f->nSamplesPerSec;
+    s.bits = f->wBitsPerSample;
+    s.blockAlign = f->nBlockAlign;
+    s.isFloat = f->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+    if (f->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(f);
+        s.isFloat = ext->SubFormat.Data1 == 3; // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    }
+    return s;
+}
+
+float ReadSample(const BYTE* frame, const SampleFormat& f, uint32_t ch)
+{
+    if (f.isFloat)
+        return reinterpret_cast<const float*>(frame)[ch];
+    if (f.bits == 16)
+        return reinterpret_cast<const int16_t*>(frame)[ch] / 32768.0f;
+    if (f.bits == 32)
+        return static_cast<float>(reinterpret_cast<const int32_t*>(frame)[ch] / 2147483648.0);
+    return 0.0f;
+}
+
+void WriteSample(BYTE* frame, const SampleFormat& f, uint32_t ch, float v)
+{
+    v = std::clamp(v, -1.0f, 1.0f);
+    if (f.isFloat)
+        reinterpret_cast<float*>(frame)[ch] = v;
+    else if (f.bits == 16)
+        reinterpret_cast<int16_t*>(frame)[ch] = static_cast<int16_t>(v * 32767.0f);
+    else if (f.bits == 32)
+        reinterpret_cast<int32_t*>(frame)[ch] = static_cast<int32_t>(v * 2147483647.0);
+}
+
+int16_t ToInt16(float v)
+{
+    return static_cast<int16_t>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+}
+
+std::string FormatName(const SampleFormat& f)
+{
+    char b[64];
+    snprintf(b, sizeof(b), "%u Hz %u ch %s%u", f.rate, f.channels, f.isFloat ? "float" : "int", f.bits);
+    return b;
+}
+
+} // namespace
+
+bool AudioBridge::Start(PacketSender sendAudio)
+{
+    m_send = std::move(sendAudio);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    std::wstring gameName, micName, recName;
+    m_gameRenderId = FindEndpoint(eRender, L"Steam Streaming Speakers", &gameName);
+    m_micRenderId = FindEndpoint(eRender, L"Steam Streaming Microphone", &micName);
+    const std::wstring recordingId = FindEndpoint(eCapture, L"Steam Streaming Microphone", &recName);
+    m_playbackId = Utf8(m_gameRenderId);
+    m_recordingId = Utf8(recordingId);
+
+    if (m_gameRenderId.empty())
+        Log("audio: 'Steam Streaming Speakers' not found - no game sound to the headset");
+    else
+        Log("audio: game sound from '%s'", Utf8(gameName).c_str());
+    if (m_micRenderId.empty() || recordingId.empty())
+        Log("audio: Steam's virtual microphone not found - headset mic unavailable");
+    else
+        Log("audio: headset mic into '%s' (apps hear '%s')", Utf8(micName).c_str(), Utf8(recName).c_str());
+
+    m_micRing.assign(proto::kAudioRate, 0); // 1 s of mono
+    m_running = true;
+    if (!m_gameRenderId.empty())
+        m_captureThread = std::thread(&AudioBridge::CaptureThread, this);
+    if (!m_micRenderId.empty())
+        m_micThread = std::thread(&AudioBridge::MicThread, this);
+    return true;
+}
+
+void AudioBridge::Stop()
+{
+    m_running = false;
+    if (m_captureThread.joinable())
+        m_captureThread.join();
+    if (m_micThread.joinable())
+        m_micThread.join();
+}
+
+// ---- game audio: loopback-capture Steam Streaming Speakers, send to the headset ----
+
+void AudioBridge::CaptureThread()
+{
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComPtr<IMMDevice> dev = OpenEndpoint(m_gameRenderId);
+    ComPtr<IAudioClient> client;
+    WAVEFORMATEX* mix = nullptr;
+    if (!dev || FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) ||
+        FAILED(client->GetMixFormat(&mix))) {
+        Log("audio: can't open game audio device");
+        CoUninitialize();
+        return;
+    }
+    const SampleFormat fmt = Describe(mix);
+    m_captureFormat = FormatName(fmt);
+    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000 /* 20 ms */, 0, mix, nullptr);
+    CoTaskMemFree(mix);
+    ComPtr<IAudioCaptureClient> capture;
+    if (FAILED(hr) || FAILED(client->GetService(IID_PPV_ARGS(&capture))) || FAILED(client->Start())) {
+        Log("audio: loopback capture failed (0x%08lx)", static_cast<unsigned long>(hr));
+        CoUninitialize();
+        return;
+    }
+    Log("audio: capturing game sound (%s)", m_captureFormat.c_str());
+
+    std::vector<int16_t> pending; // interleaved stereo
+    std::vector<uint8_t> packet(sizeof(proto::AudioPacketHeader) + kGameFramesPerPacket * 4);
+    while (m_running) {
+        Sleep(2);
+        UINT32 next = 0;
+        while (SUCCEEDED(capture->GetNextPacketSize(&next)) && next > 0) {
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr)))
+                break;
+            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+            const float volume = m_gameVolume.load();
+            float blockPeak = 0.0f;
+            double blockSquares = 0.0;
+            for (UINT32 i = 0; i < frames; ++i) {
+                const BYTE* frame = data + static_cast<size_t>(i) * fmt.blockAlign;
+                float l = 0, r = 0;
+                if (!silent) {
+                    l = ReadSample(frame, fmt, 0) * volume;
+                    r = (fmt.channels > 1 ? ReadSample(frame, fmt, 1) : ReadSample(frame, fmt, 0)) * volume;
+                }
+                blockPeak = std::max({ blockPeak, std::fabs(l), std::fabs(r) });
+                blockSquares += 0.5 * (static_cast<double>(l) * l + static_cast<double>(r) * r);
+                pending.push_back(ToInt16(l));
+                pending.push_back(ToInt16(r));
+            }
+            m_gameLevel.Add(blockPeak, blockSquares, frames);
+            capture->ReleaseBuffer(frames);
+        }
+
+        size_t offset = 0;
+        while (pending.size() - offset >= kGameFramesPerPacket * 2) {
+            proto::AudioPacketHeader h{};
+            h.type = static_cast<uint8_t>(proto::StreamType::Audio);
+            h.channels = 2;
+            h.frames = kGameFramesPerPacket;
+            h.sequence = m_sequence++;
+            h.sampleRate = fmt.rate;
+            std::memcpy(packet.data(), &h, sizeof(h));
+            std::memcpy(packet.data() + sizeof(h), pending.data() + offset, kGameFramesPerPacket * 4);
+            if (m_send)
+                m_send(packet.data(), packet.size());
+            ++m_packetsSent;
+            offset += kGameFramesPerPacket * 2;
+        }
+        pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(offset));
+    }
+    client->Stop();
+    CoUninitialize();
+}
+
+// ---- microphone: play the headset mic into Steam's virtual microphone ----
+
+void AudioBridge::OnMicPacket(const proto::AudioPacketHeader& h, const int16_t* samples)
+{
+    if (h.channels == 0 || h.frames == 0 || h.sampleRate < 8000)
+        return;
+    std::lock_guard l(m_micMutex);
+    if (h.sampleRate != m_micRate) {
+        m_micRate = h.sampleRate;
+        m_micRead = m_micFill = 0;
+        m_micPrimed = false;
+    }
+    const size_t cap = m_micRing.size();
+    for (uint32_t i = 0; i < h.frames; ++i) {
+        if (m_micFill == cap) { // full: drop the oldest
+            m_micRead = (m_micRead + 1) % cap;
+            --m_micFill;
+        }
+        m_micRing[(m_micRead + m_micFill) % cap] = samples[static_cast<size_t>(i) * h.channels];
+        ++m_micFill;
+    }
+    // Keep latency bounded if the PC device drains slower than the headset records.
+    const size_t maxFill = static_cast<size_t>(kMicMaxSeconds * m_micRate);
+    if (m_micFill > maxFill) {
+        const size_t target = static_cast<size_t>(kMicTargetSeconds * m_micRate);
+        m_micRead = (m_micRead + (m_micFill - target)) % cap;
+        m_micFill = target;
+    }
+    ++m_micPackets;
+    {
+        // Level as others will hear it: after the gain the mic thread applies.
+        const float gain = m_micGain.load();
+        float peak = 0.0f;
+        double squares = 0.0;
+        const size_t count = static_cast<size_t>(h.frames) * h.channels;
+        for (size_t i = 0; i < count; ++i) {
+            const float v = std::min(std::fabs(samples[i] / 32768.0f * gain), 1.0f);
+            peak = std::max(peak, v);
+            squares += static_cast<double>(v) * v;
+        }
+        m_micLevel.Add(peak, squares, count);
+    }
+}
+
+void AudioBridge::MicThread()
+{
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComPtr<IMMDevice> dev = OpenEndpoint(m_micRenderId);
+    ComPtr<IAudioClient> client;
+    WAVEFORMATEX* mix = nullptr;
+    if (!dev || FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) ||
+        FAILED(client->GetMixFormat(&mix))) {
+        Log("audio: can't open the virtual microphone");
+        CoUninitialize();
+        return;
+    }
+    const SampleFormat fmt = Describe(mix);
+    m_micFormat = FormatName(fmt);
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, mix, nullptr);
+    CoTaskMemFree(mix);
+    ComPtr<IAudioRenderClient> render;
+    UINT32 bufferFrames = 0;
+    if (FAILED(hr) || FAILED(client->SetEventHandle(event)) || FAILED(client->GetBufferSize(&bufferFrames)) ||
+        FAILED(client->GetService(IID_PPV_ARGS(&render))) || FAILED(client->Start())) {
+        Log("audio: virtual microphone playback failed (0x%08lx)", static_cast<unsigned long>(hr));
+        CloseHandle(event);
+        CoUninitialize();
+        return;
+    }
+    Log("audio: virtual microphone ready (%s)", m_micFormat.c_str());
+
+    double phase = 0.0; // fractional position between ring samples (resampling)
+    while (m_running) {
+        WaitForSingleObject(event, 100);
+        UINT32 padding = 0;
+        if (FAILED(client->GetCurrentPadding(&padding)))
+            continue;
+        const UINT32 frames = bufferFrames - padding;
+        if (frames == 0)
+            continue;
+        BYTE* out = nullptr;
+        if (FAILED(render->GetBuffer(frames, &out)))
+            continue;
+
+        bool wroteAny = false;
+        {
+            std::lock_guard l(m_micMutex);
+            const size_t cap = m_micRing.size();
+            const double step = static_cast<double>(m_micRate) / fmt.rate;
+            const float gain = m_micGain.load();
+            if (!m_micPrimed && m_micFill >= static_cast<size_t>(kMicTargetSeconds * m_micRate))
+                m_micPrimed = true;
+            for (UINT32 i = 0; i < frames; ++i) {
+                float v = 0.0f;
+                if (m_micPrimed) {
+                    if (m_micFill < 2) {
+                        m_micPrimed = false; // ran dry: wait to refill before playing again
+                        ++m_micUnderruns;
+                    } else {
+                        const float s0 = m_micRing[m_micRead] / 32768.0f;
+                        const float s1 = m_micRing[(m_micRead + 1) % cap] / 32768.0f;
+                        v = (s0 + (s1 - s0) * static_cast<float>(phase)) * gain;
+                        phase += step;
+                        while (phase >= 1.0 && m_micFill > 1) {
+                            phase -= 1.0;
+                            m_micRead = (m_micRead + 1) % cap;
+                            --m_micFill;
+                        }
+                        wroteAny = true;
+                    }
+                }
+                BYTE* frame = out + static_cast<size_t>(i) * fmt.blockAlign;
+                for (uint32_t ch = 0; ch < fmt.channels; ++ch)
+                    WriteSample(frame, fmt, ch, v);
+            }
+        }
+        render->ReleaseBuffer(frames, wroteAny ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+    client->Stop();
+    CloseHandle(event);
+    CoUninitialize();
+}
+
+std::string AudioBridge::LevelLines()
+{
+    auto take = [](LevelMeter& m, float* rmsDb, float* peakDb) {
+        float peak;
+        double squares;
+        uint64_t n;
+        {
+            std::lock_guard l(m.mutex);
+            peak = m.peak;
+            squares = m.sumSquares;
+            n = m.samples;
+            m.peak = 0.0f;
+            m.sumSquares = 0.0;
+            m.samples = 0;
+        }
+        const double rms = n ? std::sqrt(squares / n) : 0.0;
+        *rmsDb = rms > 1e-5 ? static_cast<float>(20.0 * std::log10(rms)) : -100.0f;
+        *peakDb = peak > 1e-5f ? 20.0f * std::log10(peak) : -100.0f;
+    };
+    float micRms, micPeak, gameRms, gamePeak;
+    take(m_micLevel, &micRms, &micPeak);
+    take(m_gameLevel, &gameRms, &gamePeak);
+    char b[160];
+    snprintf(b, sizeof(b), "micRms=%.1f\nmicPeak=%.1f\ngameRms=%.1f\ngamePeak=%.1f\n", micRms, micPeak, gameRms, gamePeak);
+    return b;
+}
+
+std::string AudioBridge::StatsLines()
+{
+    // "Active" = data moved since the panel last asked (it asks every ~0.5 s).
+    const uint64_t game = m_packetsSent.load(), mic = m_micPackets.load();
+    char b[160];
+    snprintf(b, sizeof(b), "gameAudio=%d\nmic=%d\n", game != m_statsGame ? 1 : 0, mic != m_statsMic ? 1 : 0);
+    m_statsGame = game;
+    m_statsMic = mic;
+    return b;
+}
+
+std::string AudioBridge::StatusLine()
+{
+    char line[256];
+    snprintf(line, sizeof(line), "audio: game %s, %llu packets sent; mic %s, %llu packets in, %llu underruns",
+        m_captureFormat.empty() ? "off" : m_captureFormat.c_str(), static_cast<unsigned long long>(m_packetsSent.load()),
+        m_micFormat.empty() ? "off" : m_micFormat.c_str(), static_cast<unsigned long long>(m_micPackets.load()),
+        static_cast<unsigned long long>(m_micUnderruns.load()));
+    return line;
+}
+
+} // namespace fvr

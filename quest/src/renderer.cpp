@@ -31,6 +31,8 @@ uniform vec4 uFovX; // foveation (fvr::proto::FoveateAxis): srcStart, srcEnd, en
 uniform vec4 uFovY;
 uniform vec2 uTexel;    // one video pixel, in texture coordinates
 uniform float uSharpen; // 0 = off
+uniform int uColorOn;   // 1 = apply uColor
+uniform vec4 uColor;    // gamma, brightness, contrast, saturation
 in vec2 vView;
 out vec4 outColor;
 
@@ -55,6 +57,13 @@ void main() {
         vec3 lo = min(c, min(min(n, s), min(w, e)));
         vec3 hi = max(c, max(max(n, s), max(w, e)));
         c = clamp(c + uSharpen * (4.0 * c - n - s - w - e), lo, hi);
+    }
+    if (uColorOn == 1) {
+        // On the sRGB-encoded values, so the sliders feel even across dark and light.
+        c = pow(max(c, vec3(0.0)), vec3(1.0 / uColor.x));
+        c = (c - 0.5) * uColor.z + 0.5 + uColor.y;
+        float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = clamp(mix(vec3(luma), c, uColor.w), 0.0, 1.0);
     }
     if (uLinearize == 1) {
         // The swapchain is sRGB, so the GPU re-encodes on write; hand it linear values.
@@ -144,6 +153,8 @@ bool Renderer::Init()
     m_uFovY = glGetUniformLocation(m_program, "uFovY");
     m_uTexel = glGetUniformLocation(m_program, "uTexel");
     m_uSharpen = glGetUniformLocation(m_program, "uSharpen");
+    m_uColorOn = glGetUniformLocation(m_program, "uColorOn");
+    m_uColor = glGetUniformLocation(m_program, "uColor");
     glUseProgram(m_program);
     glUniform1i(glGetUniformLocation(m_program, "uVideo"), 0);
 
@@ -255,7 +266,7 @@ GLuint Renderer::FramebufferFor(GLuint texture)
 }
 
 void Renderer::DrawEye(GLuint target, int width, int height, int eye, bool haveVideo, const float clearColor[3],
-    bool targetIsSrgb, const proto::EyeFoveation& fov, int videoWidth, int videoHeight, float sharpen)
+    bool targetIsSrgb, const proto::EyeFoveation& fov, int videoWidth, int videoHeight, const proto::HeadsetSettings& look)
 {
     glBindFramebuffer(GL_FRAMEBUFFER, FramebufferFor(target));
     glViewport(0, 0, width, height);
@@ -273,7 +284,10 @@ void Renderer::DrawEye(GLuint target, int width, int height, int eye, bool haveV
         glUniform4f(m_uFovX, fov.srcStartX, fov.srcEndX, fov.encStartX, fov.encEndX);
         glUniform4f(m_uFovY, fov.srcStartY, fov.srcEndY, fov.encStartY, fov.encEndY);
         glUniform2f(m_uTexel, videoWidth > 0 ? 1.0f / videoWidth : 0.0f, videoHeight > 0 ? 1.0f / videoHeight : 0.0f);
-        glUniform1f(m_uSharpen, sharpen);
+        glUniform1f(m_uSharpen, look.sharpening);
+        const bool neutral = look.gamma == 1.0f && look.brightness == 0.0f && look.contrast == 1.0f && look.saturation == 1.0f;
+        glUniform1i(m_uColorOn, neutral ? 0 : 1);
+        glUniform4f(m_uColor, look.gamma, look.brightness, look.contrast, look.saturation);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_videoTexture);
         glBindVertexArray(m_vao);

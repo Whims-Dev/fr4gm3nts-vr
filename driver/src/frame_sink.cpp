@@ -308,6 +308,8 @@ void FrameSink::EncodeThreadMain()
             while (m_context->GetData(slot.copyDone.Get(), nullptr, 0, 0) == S_FALSE && m_running)
                 YieldProcessor();
 
+            if (const uint32_t bitrate = m_pendingBitrate.exchange(0))
+                m_encoder.SetBitrate(bitrate);
             const bool keyframe = m_keyframeRequested.exchange(false);
             const double t0 = VsyncClock::Now();
             const bool ok = m_encoder.Encode(slot.texture.Get(), slot.frameId, keyframe, frame);
@@ -410,7 +412,7 @@ void FrameSink::LogStatsIfDue()
 {
     const double now = VsyncClock::Now();
     const double elapsed = now - m_statsStart;
-    if (elapsed < 10.0)
+    if (elapsed < 2.0)
         return;
 
     const uint64_t encoded = m_encoded.exchange(0);
@@ -438,9 +440,25 @@ void FrameSink::LogStatsIfDue()
             static_cast<unsigned long long>(keyframes), static_cast<unsigned long long>(dropBusy),
             static_cast<unsigned long long>(dropStale), static_cast<unsigned long long>(dropMutex));
     }
-    Log("%s", line);
+    if (++m_windowsSinceLog >= 5) { // log every ~10 s, update the panel every ~2 s
+        Log("%s", line);
+        m_windowsSinceLog = 0;
+    }
     std::lock_guard l(m_statsMutex);
     m_lastStatus = line;
+    m_lastEncodeMs = encoded ? encodeUs / 1000.0 / encoded : 0.0;
+    m_lastEncodeFps = encoded / elapsed;
+    m_lastPresentFps = presented / elapsed;
+    m_lastKeyframes = keyframes;
+}
+
+std::string FrameSink::StatsLines()
+{
+    std::lock_guard l(m_statsMutex);
+    char b[256];
+    snprintf(b, sizeof(b), "renderFps=%.1f\nencodeFps=%.1f\nencodeMs=%.2f\nkeyframes=%llu\nencoder=%d\n", m_lastPresentFps,
+        m_lastEncodeFps, m_lastEncodeMs, static_cast<unsigned long long>(m_lastKeyframes), m_encoderFailed ? 0 : 1);
+    return b;
 }
 
 } // namespace fvr

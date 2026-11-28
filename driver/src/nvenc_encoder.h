@@ -9,6 +9,8 @@
 // Forward declarations so users of this header don't need the NVENC SDK headers.
 struct _NV_ENCODE_API_FUNCTION_LIST;
 
+#include <memory>
+
 namespace fvr {
 
 struct EncoderSettings
@@ -52,6 +54,9 @@ public:
     // Format must be R8G8B8A8_UNORM or B8G8R8A8_UNORM, size must match the settings.
     bool RegisterTexture(ID3D11Texture2D* texture);
 
+    // Changes the target bitrate in place (no new keyframe, no restart). Call between frames.
+    void SetBitrate(uint32_t bitsPerSecond);
+
     // Encodes synchronously; returns false on error. `out` is reused to avoid allocations.
     bool Encode(ID3D11Texture2D* texture, uint64_t frameId, bool forceKeyframe, EncodedFrame& out);
 
@@ -65,6 +70,9 @@ private:
 
     bool LoadLibraryAndApi();
     const char* LastError() const;
+
+    struct SessionParams; // NVENC init + config, kept for reconfiguring
+    std::unique_ptr<SessionParams> m_params;
 
     HMODULE m_dll = nullptr;
     _NV_ENCODE_API_FUNCTION_LIST* m_api = nullptr;

@@ -29,7 +29,7 @@ struct Config
     float refreshRate = 90.0f;
     float ipdMeters = 0.064f;
 
-    bool showPreviewWindow = true;
+    bool showPreviewWindow = false; // debug mirror; costs ~45 MB of VRAM
 
     // Video encoding (NVENC HEVC).
     uint32_t bitrateMbps = 100;
@@ -43,13 +43,6 @@ struct Config
 
     // Where debug recordings (.h265) go. Empty = <project>/recordings next to driver_package.
     std::string recordDir;
-
-    // Fine-tuning for where SteamVR's controller model sits relative to the controller,
-    // in the right controller's own frame (meters / degrees pitch, yaw, roll); the left
-    // controller mirrors it. Settings: "controllerPositionOffset": "x y z",
-    // "controllerRotationOffset": "pitch yaw roll".
-    float controllerPositionOffset[3] = { 0, 0, 0 };
-    float controllerRotationOffset[3] = { 0, 0, 0 };
 
     // Last display a headset reported (written by the driver itself):
     // "renderW renderH ipd  L R T B (left eye)  L R T B (right eye)".
@@ -107,20 +100,6 @@ inline Config LoadConfig()
     s->GetString(kSettingsSection, "recordDir", dir, sizeof(dir), &err);
     if (err == vr::VRSettingsError_None)
         c.recordDir = dir;
-
-    auto readTriple = [&](const char* key, float out[3]) {
-        char buf[128]{};
-        vr::EVRSettingsError e = vr::VRSettingsError_None;
-        s->GetString(kSettingsSection, key, buf, sizeof(buf), &e);
-        float v[3];
-        if (e == vr::VRSettingsError_None && sscanf_s(buf, "%f %f %f", &v[0], &v[1], &v[2]) == 3) {
-            out[0] = v[0];
-            out[1] = v[1];
-            out[2] = v[2];
-        }
-    };
-    readTriple("controllerPositionOffset", c.controllerPositionOffset);
-    readTriple("controllerRotationOffset", c.controllerRotationOffset);
 
     char display[256]{};
     err = vr::VRSettingsError_None;

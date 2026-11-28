@@ -130,6 +130,19 @@ void NetworkServer::Stop()
     }
 }
 
+void NetworkServer::SendAudio(const uint8_t* packet, size_t size)
+{
+    sockaddr_in peer;
+    {
+        std::lock_guard l(m_peerMutex);
+        if (!m_haveVideoPeer || m_streamSocket == INVALID_SOCKET)
+            return;
+        peer = m_videoPeer;
+    }
+    sendto(m_streamSocket, reinterpret_cast<const char*>(packet), static_cast<int>(size), 0,
+        reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+}
+
 void NetworkServer::SendHaptic(int hand, float durationSeconds, float frequency, float amplitude)
 {
     if (!m_hasClient)
@@ -140,6 +153,16 @@ void NetworkServer::SendHaptic(int hand, float durationSeconds, float frequency,
     h.frequency = frequency;
     h.amplitude = amplitude;
     SendControl(proto::ControlType::Haptic, &h, sizeof(h));
+}
+
+void NetworkServer::SetHeadsetSettings(const proto::HeadsetSettings& settings)
+{
+    {
+        std::lock_guard l(m_configMutex);
+        m_headsetSettings = settings;
+    }
+    if (m_hasClient)
+        SendControl(proto::ControlType::HeadsetSettings, &settings, sizeof(settings));
 }
 
 void NetworkServer::SetStreamConfig(const proto::StreamConfig& config)
@@ -223,6 +246,7 @@ void NetworkServer::AcceptClient()
         m_clientIp = from.sin_addr.s_addr;
         m_haveVideoPeer = false;
         m_clientName.clear();
+        m_status = { -1.0f, 0, {}, { -1.0f, -1.0f } };
     }
     Log("network: headset connected from %s", IpToString(from.sin_addr.s_addr).c_str());
 }
@@ -294,12 +318,28 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
         if (m_cb.onHello)
             m_cb.onHello(hello);
         proto::StreamConfig config;
+        proto::HeadsetSettings headset;
         {
             std::lock_guard l(m_configMutex);
             config = m_config;
+            headset = m_headsetSettings;
         }
         SendControl(proto::ControlType::StreamConfig, &config, sizeof(config));
+        SendControl(proto::ControlType::HeadsetSettings, &headset, sizeof(headset));
         m_hasClient = true;
+        break;
+    }
+    case proto::ControlType::HeadsetStatus: {
+        if (size < sizeof(proto::HeadsetStatus))
+            return;
+        proto::HeadsetStatus status;
+        std::memcpy(&status, payload, sizeof(status));
+        {
+            std::lock_guard l(m_peerMutex);
+            m_status = status;
+        }
+        if (m_cb.onStatus)
+            m_cb.onStatus(status);
         break;
     }
     case proto::ControlType::RequestKeyframe:
@@ -338,12 +378,48 @@ bool NetworkServer::SendControl(proto::ControlType type, const void* payload, ui
 
 void NetworkServer::StreamThread()
 {
-    uint8_t buf[512];
+    uint8_t buf[2048];
     while (m_running) {
         sockaddr_in from{};
         int fromLen = sizeof(from);
         const int n = recvfrom(m_streamSocket, reinterpret_cast<char*>(buf), sizeof(buf), 0,
             reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n <= 0)
+            continue;
+
+        if (buf[0] == static_cast<uint8_t>(proto::StreamType::Mic) && n >= static_cast<int>(sizeof(proto::AudioPacketHeader))) {
+            {
+                std::lock_guard l(m_peerMutex);
+                if (m_clientIp == 0 || from.sin_addr.s_addr != m_clientIp)
+                    continue;
+            }
+            proto::AudioPacketHeader h;
+            std::memcpy(&h, buf, sizeof(h));
+            const size_t bytes = static_cast<size_t>(h.frames) * h.channels * sizeof(int16_t);
+            if (h.channels >= 1 && h.channels <= 2 && sizeof(h) + bytes <= static_cast<size_t>(n) && m_cb.onMic) {
+                // Copy out so the samples are properly aligned for int16 access.
+                int16_t samples[proto::kMaxAudioBytes / sizeof(int16_t)];
+                if (bytes <= sizeof(samples)) {
+                    std::memcpy(samples, buf + sizeof(h), bytes);
+                    m_cb.onMic(h, samples);
+                }
+            }
+            continue;
+        }
+
+        if (buf[0] == static_cast<uint8_t>(proto::StreamType::Face) && n >= static_cast<int>(sizeof(proto::FacePacket))) {
+            {
+                std::lock_guard l(m_peerMutex);
+                if (m_clientIp == 0 || from.sin_addr.s_addr != m_clientIp)
+                    continue;
+            }
+            proto::FacePacket face;
+            std::memcpy(&face, buf, sizeof(face));
+            if (m_cb.onFace)
+                m_cb.onFace(face);
+            continue;
+        }
+
         if (n < static_cast<int>(sizeof(proto::TrackingPacket)) ||
             buf[0] != static_cast<uint8_t>(proto::StreamType::Tracking))
             continue;
@@ -410,6 +486,36 @@ void NetworkServer::SendFrame(const EncodedFrame& frame)
     ++m_framesSent;
     m_packetsSent += count;
     m_bytesSent += size;
+}
+
+std::string NetworkServer::StatsLines()
+{
+    const double now = VsyncClock::Now();
+    const double elapsed = std::max(now - m_statsStart, 0.001);
+    m_statsStart = now;
+    const uint64_t frames = m_framesSent.exchange(0);
+    const uint64_t bytes = m_bytesSent.exchange(0);
+    const uint64_t errors = m_sendErrors.exchange(0);
+    const uint64_t tracking = m_trackingReceived.exchange(0);
+    std::string name;
+    uint32_t ip;
+    bool streaming;
+    proto::HeadsetStatus status;
+    {
+        std::lock_guard l(m_peerMutex);
+        name = m_clientName;
+        ip = m_clientIp;
+        streaming = m_haveVideoPeer;
+        status = m_status;
+    }
+    char b[640];
+    snprintf(b, sizeof(b),
+        "connected=%d\nstreaming=%d\nheadset=%s\nheadsetIp=%s\nsendFps=%.1f\nmbps=%.1f\ntrackingHz=%.0f\nsendErrors=%llu\n"
+        "headsetBattery=%.0f\nheadsetCharging=%d\n",
+        ip != 0 ? 1 : 0, streaming ? 1 : 0, name.c_str(), ip ? IpToString(ip).c_str() : "", frames / elapsed,
+        bytes * 8.0 / elapsed / 1e6, tracking / elapsed, static_cast<unsigned long long>(errors),
+        ip != 0 && status.headsetBattery >= 0 ? status.headsetBattery * 100.0f : -1.0f, status.headsetCharging ? 1 : 0);
+    return b;
 }
 
 std::string NetworkServer::StatusLine()

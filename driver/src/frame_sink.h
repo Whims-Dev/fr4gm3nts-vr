@@ -49,6 +49,9 @@ public:
     // Receives every encoded frame on the encoder thread (the network sender hooks in here).
     void SetFrameCallback(FrameCallback cb);
 
+    // Changes the encoder's bitrate before its next frame (any thread).
+    void SetBitrate(uint32_t bitsPerSecond) { m_pendingBitrate = bitsPerSecond; }
+
     // Next encoded frame will be a keyframe (a receiver joined or lost data).
     void RequestKeyframe() { m_keyframeRequested = true; }
 
@@ -58,6 +61,9 @@ public:
 
     // One-line human-readable status for logs and debug requests.
     std::string StatusLine();
+
+    // key=value lines for the settings panel (latest ~2 s window).
+    std::string StatsLines();
 
     // Direct mode: the compositor draws each frame into a free encoder slot texture
     // (RGBA8, width x height), then hands it over with the matching tracking timestamp.
@@ -109,6 +115,7 @@ private:
     std::condition_variable m_queueCv;
     std::deque<int> m_queue;
     std::atomic<bool> m_keyframeRequested{ true };
+    std::atomic<uint32_t> m_pendingBitrate{ 0 };
 
     std::mutex m_callbackMutex;
     FrameCallback m_callback;
@@ -138,6 +145,11 @@ private:
     double m_statsStart = 0.0;
     std::mutex m_statsMutex;
     std::string m_lastStatus = "no frames yet";
+    double m_lastEncodeMs = 0.0;
+    double m_lastEncodeFps = 0.0;
+    double m_lastPresentFps = 0.0;
+    uint64_t m_lastKeyframes = 0;
+    int m_windowsSinceLog = 0;
 };
 
 } // namespace fvr

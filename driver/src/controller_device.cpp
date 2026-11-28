@@ -1,5 +1,6 @@
 #include "controller_device.h"
 
+#include "hand_skeleton.h"
 #include "log.h"
 
 #include <cmath>
@@ -58,8 +59,8 @@ vr::HmdVector3_t Rotate(const vr::HmdQuaternion_t& q, const float v[3])
 
 } // namespace
 
-ControllerDevice::ControllerDevice(int hand, const Config& config)
-    : m_hand(hand), m_config(config), m_serial(hand == 0 ? "FRAGMENTS-LEFT" : "FRAGMENTS-RIGHT")
+ControllerDevice::ControllerDevice(int hand, const Config& config, const LiveSettings* settings)
+    : m_hand(hand), m_config(config), m_settings(settings), m_serial(hand == 0 ? "FRAGMENTS-LEFT" : "FRAGMENTS-RIGHT")
 {
     m_lastPose = DisconnectedPose();
 }
@@ -108,6 +109,14 @@ vr::EVRInitError ControllerDevice::Activate(uint32_t objectId)
     }
     boolean(ThumbrestTouch, "/input/thumbrest/touch");
     input->CreateHapticComponent(c, "/output/haptic", &m_haptic);
+    if (m_settings->Get(Setting::FingerCurl) > 0.5f && HandSkeleton::Get().Loaded()) {
+        const vr::EVRInputError err = input->CreateSkeletonComponent(c, left ? "/input/skeleton/left" : "/input/skeleton/right",
+            left ? "/skeleton/hand/left" : "/skeleton/hand/right", "/pose/raw", vr::VRSkeletalTracking_Partial, nullptr, 0, &m_skeleton);
+        if (err != vr::VRInputError_None) {
+            Log("%s controller: skeleton not created (%d)", left ? "left" : "right", err);
+            m_skeleton = vr::k_ulInvalidInputComponentHandle;
+        }
+    }
 
     Log("%s controller active", left ? "left" : "right");
     return vr::VRInitError_None;
@@ -147,10 +156,11 @@ void ControllerDevice::Update(const proto::ControllerState& s)
     const float mirror = m_hand == 0 ? -1.0f : 1.0f; // values below are the right hand's
     const vr::HmdQuaternion_t base = FromEulerDegrees(-20.6f, 0.0f, 0.0f);
     const float baseT[3] = { mirror * 0.007f, -0.034157f, -0.096074f }; // -(R^-1 * grip origin)
-    const vr::HmdQuaternion_t user = FromEulerDegrees(m_config.controllerRotationOffset[0],
-        mirror * m_config.controllerRotationOffset[1], mirror * m_config.controllerRotationOffset[2]);
-    const float userT[3] = { mirror * m_config.controllerPositionOffset[0], m_config.controllerPositionOffset[1],
-        m_config.controllerPositionOffset[2] };
+    const LiveSettings& ls = *m_settings; // adjustable live from the settings panel
+    const vr::HmdQuaternion_t user = FromEulerDegrees(ls.Get(Setting::ControllerPitch),
+        mirror * ls.Get(Setting::ControllerYaw), mirror * ls.Get(Setting::ControllerRoll));
+    const float userT[3] = { mirror * ls.Get(Setting::ControllerOffsetX) * 0.01f, ls.Get(Setting::ControllerOffsetY) * 0.01f,
+        ls.Get(Setting::ControllerOffsetZ) * 0.01f };
     // driverFromHead = base then user (user offset expressed in the corrected frame).
     pose.qDriverFromHeadRotation = Multiply(base, user);
     const vr::HmdVector3_t rotatedUser = Rotate(base, userT);
@@ -199,6 +209,32 @@ void ControllerDevice::Update(const proto::ControllerState& s)
     b(SystemClick, (s.buttons & proto::ButtonMenuClick) != 0);
     b(SystemTouch, (s.buttons & proto::ButtonMenuClick) != 0);
     b(ThumbrestTouch, (s.buttons & proto::ButtonThumbrestTouch) != 0);
+    UpdateSkeleton(s);
+}
+
+// Finger curls from what the controller can sense, eased so fingers move instead of
+// snapping when a touch sensor flips.
+void ControllerDevice::UpdateSkeleton(const proto::ControllerState& s)
+{
+    if (m_skeleton == vr::k_ulInvalidInputComponentHandle)
+        return;
+    const uint32_t thumbTouches = proto::ButtonATouch | proto::ButtonBTouch | proto::ButtonStickTouch | proto::ButtonThumbrestTouch;
+    const uint32_t thumbPresses = proto::ButtonAClick | proto::ButtonBClick | proto::ButtonStickClick;
+    float target[5];
+    target[HandSkeleton::Thumb] = (s.buttons & thumbPresses) ? 0.75f : (s.buttons & thumbTouches) ? 0.55f : 0.0f;
+    // Not touching the trigger = pointing. Resting on it = half curled; pulling closes it.
+    target[HandSkeleton::Index] = (s.buttons & proto::ButtonTriggerTouch) ? 0.35f + 0.65f * s.trigger : 0.0f;
+    target[HandSkeleton::Middle] = s.grip;
+    target[HandSkeleton::Ring] = s.grip;
+    target[HandSkeleton::Pinky] = s.grip;
+    for (int f = 0; f < 5; ++f)
+        m_curl[f] += (target[f] - m_curl[f]) * 0.35f; // ~90 updates a second
+
+    vr::VRBoneTransform_t bones[HandSkeleton::kBones];
+    HandSkeleton::Get().Pose(m_hand == 0, m_curl, bones);
+    vr::IVRDriverInput* input = vr::VRDriverInput();
+    input->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithController, bones, HandSkeleton::kBones);
+    input->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithoutController, bones, HandSkeleton::kBones);
 }
 
 } // namespace fvr

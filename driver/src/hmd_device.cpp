@@ -239,8 +239,12 @@ vr::EVRInitError HmdDevice::Activate(uint32_t objectId)
     props->SetBoolProperty(c, vr::Prop_HasDriverDirectModeComponent_Bool, true);
     props->SetBoolProperty(c, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, true);
     props->SetBoolProperty(c, vr::Prop_DisplayAllowNightMode_Bool, false);
-    props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+    props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, true); // values arrive with HeadsetStatus
     props->SetUint64Property(c, vr::Prop_GraphicsAdapterLuid_Uint64, m_sink->AdapterLuid());
+    if (!m_audioPlayback.empty())
+        props->SetStringProperty(c, vr::Prop_Audio_DefaultPlaybackDeviceId_String, m_audioPlayback.c_str());
+    if (!m_audioRecording.empty())
+        props->SetStringProperty(c, vr::Prop_Audio_DefaultRecordingDeviceId_String, m_audioRecording.c_str());
 
     m_vsync.Start(m_config.refreshRate);
     ApplyDisplayToSteamVR(); // in case the headset connected before SteamVR activated us
@@ -286,6 +290,21 @@ void HmdDevice::DebugRequest(const char* request, char* response, uint32_t respo
         reply = m_sink->StatusLine();
         if (m_statusProvider)
             reply += "\n" + m_statusProvider();
+    } else if (req == "levels") { // audio meters, polled ~20x a second while the Audio page is open
+        reply = m_levelsProvider ? m_levelsProvider() : std::string();
+    } else if (req == "stats") {
+        reply = m_sink->StatsLines() + (m_statsProvider ? m_statsProvider() : std::string());
+    } else if (req == "settings" && m_liveSettings) {
+        reply = m_liveSettings->Describe();
+    } else if (req.rfind("set ", 0) == 0 && m_liveSettings) {
+        // set <key> <value>
+        const size_t space = req.find(' ', 4);
+        if (space == std::string::npos) {
+            reply = "error: usage: set <key> <value>";
+        } else {
+            const std::string err = m_liveSettings->Set(req.substr(4, space - 4), std::strtof(req.c_str() + space + 1, nullptr));
+            reply = err.empty() ? "ok" : "error: " + err;
+        }
     } else if (req == "keyframe") {
         m_sink->RequestKeyframe();
         reply = "ok";
@@ -501,6 +520,16 @@ uint64_t HmdDevice::MatchRenderPose(const vr::HmdMatrix34_t& m)
             newest = m_history[i].sampleTimeUs;
     }
     return newest;
+}
+
+void HmdDevice::OnHeadsetStatus(const proto::HeadsetStatus& status)
+{
+    if (m_objectId == vr::k_unTrackedDeviceIndexInvalid || status.headsetBattery < 0.0f)
+        return;
+    vr::CVRPropertyHelpers* props = vr::VRProperties();
+    const vr::PropertyContainerHandle_t c = props->TrackedDeviceToPropertyContainer(m_objectId);
+    props->SetFloatProperty(c, vr::Prop_DeviceBatteryPercentage_Float, std::clamp(status.headsetBattery, 0.0f, 1.0f));
+    props->SetBoolProperty(c, vr::Prop_DeviceIsCharging_Bool, status.headsetCharging != 0);
 }
 
 } // namespace fvr

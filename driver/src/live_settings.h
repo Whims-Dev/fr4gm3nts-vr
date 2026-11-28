@@ -1,0 +1,87 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace fvr {
+
+// Settings the panel can change while SteamVR runs. The driver is the single source of
+// truth: values load from SteamVR's settings (section "driver_fragments", defaults in
+// default.vrsettings), changes are clamped, saved back there, and announced to
+// whichever part of the driver uses them.
+enum class Setting : int
+{
+    // Audio (live)
+    MicGainDb,
+    GameVolume,
+    // Picture
+    BitrateMbps,     // live
+    Sharpening,      // live (headset)
+    FoveationDensity,    // after SteamVR restart
+    FoveationCenterSize, // after SteamVR restart
+    EncoderPreset,       // after SteamVR restart
+    ShowPreviewWindow,   // after SteamVR restart
+    // Display (live, applied on the headset)
+    LocalDimming,        // proto::LocalDimming: 0 auto, 1 on, 2 off
+    Gamma,
+    Brightness,
+    Contrast,
+    Saturation,
+    // Controllers (live): right-hand values, left mirrors
+    ControllerOffsetX,
+    ControllerOffsetY,
+    ControllerOffsetZ,
+    ControllerPitch,
+    ControllerYaw,
+    ControllerRoll,
+    FingerCurl, // finger poses for games (skeletal input) from the controllers' touch sensors
+    // Face & eyes (live)
+    VrchatFaceOsc,
+    VrchatOscPort,
+    Count
+};
+
+struct SettingInfo
+{
+    Setting id;
+    const char* key;   // key in steamvr.vrsettings, section driver_fragments
+    const char* group; // panel section
+    const char* label;
+    const char* unit;
+    enum Kind { Float, Int, Bool, Choice } kind; // Choice: index into unit's "A/B/C" options
+    float min, max, defaultValue;
+    bool live; // false = takes effect after SteamVR restarts
+    const char* description;
+};
+
+class LiveSettings
+{
+public:
+    using Listener = std::function<void(Setting, float)>;
+
+    void Load();
+    float Get(Setting s) const { return m_values[static_cast<int>(s)].load(std::memory_order_relaxed); }
+
+    // Returns "" on success, or an error message.
+    std::string Set(const std::string& key, float value);
+
+    // Called after every successful change (on the caller's thread).
+    void AddListener(Listener l);
+
+    // Machine-readable description for the settings panel, one setting per line:
+    // key|group|label|unit|kind|min|max|value|live|default|description
+    std::string Describe() const;
+
+    static const SettingInfo& Info(Setting s);
+
+private:
+    std::atomic<float> m_values[static_cast<int>(Setting::Count)] = {};
+    std::mutex m_listenerMutex;
+    std::vector<Listener> m_listeners;
+};
+
+} // namespace fvr

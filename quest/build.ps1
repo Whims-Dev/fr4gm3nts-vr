@@ -31,10 +31,13 @@ if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 cmake --build $cmakeBuild
 if ($LASTEXITCODE -ne 0) { throw 'Native build failed.' }
 
-# 2. APK shell from the manifest (no resources, no Java code)
+# 2. APK shell from the manifest + compiled resources (just the app icon; no Java code)
+$resZip = Join-Path $out 'res.zip'
+& "$buildTools\aapt2.exe" compile --dir (Join-Path $quest 'res') -o $resZip
+if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile failed.' }
 $unsigned = Join-Path $out 'unsigned.apk'
 & "$buildTools\aapt2.exe" link -o $unsigned --manifest (Join-Path $quest 'AndroidManifest.xml') -I $androidJar `
-    --min-sdk-version 29 --target-sdk-version 32 --debug-mode
+    --min-sdk-version 29 --target-sdk-version 32 --debug-mode -R $resZip --auto-add-overlay
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed.' }
 
 # 3. Native libraries into lib/arm64-v8a/

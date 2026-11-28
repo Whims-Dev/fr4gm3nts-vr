@@ -1,4 +1,4 @@
-"""Fake headset for testing the PC side of FragmentsVR without a Quest.
+﻿"""Fake headset for testing the PC side of FragmentsVR without a Quest.
 
 Does what the Quest app does (see docs/protocol.md): finds the PC by broadcast,
 opens the control session with a Quest Pro-like Hello, sends head tracking at the

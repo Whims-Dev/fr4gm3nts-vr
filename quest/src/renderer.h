@@ -31,7 +31,7 @@ public:
     // Draws into `target` (a swapchain GL texture). eye 0 samples the left half of
     // the video, eye 1 the right half. Without video, clears to `clearColor`.
     void DrawEye(GLuint target, int width, int height, int eye, bool haveVideo, const float clearColor[3],
-        bool targetIsSrgb, const proto::EyeFoveation& foveation, int videoWidth, int videoHeight, float sharpen);
+        bool targetIsSrgb, const proto::EyeFoveation& foveation, int videoWidth, int videoHeight, const proto::HeadsetSettings& look);
 
     // Must be called when swapchains are destroyed: GL reuses texture names, and a
     // cached framebuffer would otherwise keep drawing into the old, deleted image.
@@ -56,6 +56,8 @@ private:
     GLint m_uFovY = -1;
     GLint m_uTexel = -1;
     GLint m_uSharpen = -1;
+    GLint m_uColorOn = -1;
+    GLint m_uColor = -1;
     GLuint m_vao = 0;
     GLuint m_videoTexture = 0;
     AHardwareBuffer* m_boundBuffer = nullptr;
