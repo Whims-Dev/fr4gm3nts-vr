@@ -456,6 +456,12 @@ void FrameSink::LogStatsIfDue()
     m_lastKeyframes = keyframes;
 }
 
+double FrameSink::LastEncodeMs()
+{
+    std::lock_guard l(m_statsMutex);
+    return m_lastEncodeMs;
+}
+
 std::string FrameSink::StatsLines()
 {
     std::lock_guard l(m_statsMutex);

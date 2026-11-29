@@ -104,6 +104,9 @@ private:
     uint64_t m_statsStartUs = 0;
     uint32_t m_framesOk = 0;
     uint32_t m_framesLost = 0;
+    uint32_t m_feedbackOk = 0;   // since the last StreamFeedback
+    uint32_t m_feedbackLost = 0;
+    uint64_t m_lastFeedbackUs = 0;
     uint64_t m_bytes = 0;
     float m_lastRttMs = 0.0f;
 };

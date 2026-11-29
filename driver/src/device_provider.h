@@ -64,6 +64,35 @@ private:
     float m_fovea[4] = { 0.5f, 0.5f, 0.5f, 0.5f }; // current dense-area centers (render thread only)
     bool m_foveaInit = false;
     void UpdateFoveation();
+
+    // Automatic bitrate: back off 20% on any lost frame, creep back up after 3 s clean.
+    struct AutoRate
+    {
+        std::mutex mutex;
+        uint32_t currentMbps = 0;
+        double lastLoss = -1e9, lastRaise = -1e9;
+    } m_autoRate;
+    void OnStreamFeedback(const proto::StreamFeedback& fb);
+
+    // "Find the best settings": raise the bitrate step by step until the headset starts
+    // losing frames, to see where this Wi-Fi + PC tops out. Driven by StreamFeedback.
+    struct Tune
+    {
+        std::mutex mutex;
+        int state = 0;          // 0 idle, 1 running, 2 done, 3 failed (no headset)
+        int run = 0;            // +1 per finished test, so the panel applies each result once
+        int step = 0, period = 0;
+        uint32_t lostInStep = 0, okInStep = 0;
+        uint32_t maxOkMbps = 0, failedAtMbps = 0;
+        double encodeMsSum = 0;
+        int encodeSamples = 0;
+        float rttMs = 0;
+        uint32_t recommendedMbps = 0;
+    } m_tune;
+    bool TuneFeedback(const proto::StreamFeedback& fb); // true while a test owns the bitrate
+    std::string HandleCommand(const std::string& cmd);
+    std::string TuneLines();
+    void ResetAutoRate(); // back to the full (maximum) bitrate
     void FoveaCenters(float out[4]);
     void* m_settingsApp = nullptr; // process handle
 };

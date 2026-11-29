@@ -357,6 +357,12 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
             SendControl(proto::ControlType::Ping, &ping, sizeof(ping));
             m_lastPingUs = now;
         }
+        if (m_state.load() == State::Connected && now - m_lastFeedbackUs > 500000) {
+            proto::StreamFeedback fb{ m_feedbackOk, m_feedbackLost, m_lastRttMs, 0 };
+            SendControl(proto::ControlType::StreamFeedback, &fb, sizeof(fb));
+            m_feedbackOk = m_feedbackLost = 0;
+            m_lastFeedbackUs = now;
+        }
         if (now - m_statsStartUs > 5000000) {
             const double s = (now - m_statsStartUs) / 1e6;
             LOGI("net: %.1f fps ok, %u lost, %.1f Mbps, rtt %.1f ms", m_framesOk / s, m_framesLost,
@@ -395,9 +401,15 @@ void NetClient::HandleVideoPacket(const uint8_t* data, int size)
         return;
 
     // Complete. Anything older that is still incomplete will never finish.
-    for (auto it = m_partials.begin(); it != m_partials.end() && it->first < h.frameIndex;) {
+    for (auto it = m_partials.begin(); it != m_partials.end() && it->first < h.frameIndex;)
         it = m_partials.erase(it);
-        ++m_framesLost;
+    // The PC numbers frames consecutively, so a jump means frames went missing: partly
+    // received ones (just erased above) and also ones where *every* packet was lost, which
+    // leave no trace at all. Decoding on without them shows corrupted blocks until the
+    // encoder's intra refresh repairs the picture, so wait for a clean keyframe instead.
+    if (m_newestDone >= 0 && static_cast<int64_t>(h.frameIndex) > m_newestDone + 1) {
+        m_framesLost += static_cast<uint32_t>(h.frameIndex - m_newestDone - 1);
+        m_feedbackLost += static_cast<uint32_t>(h.frameIndex - m_newestDone - 1);
         m_waitingForKeyframe = true;
     }
 
@@ -415,6 +427,7 @@ void NetClient::HandleVideoPacket(const uint8_t* data, int size)
 
     if (!sizeOk) {
         ++m_framesLost;
+        ++m_feedbackLost;
         m_waitingForKeyframe = true;
     }
     if (m_waitingForKeyframe && !(sizeOk && frame.keyframe)) {
@@ -423,6 +436,7 @@ void NetClient::HandleVideoPacket(const uint8_t* data, int size)
     }
     m_waitingForKeyframe = false;
     ++m_framesOk;
+    ++m_feedbackOk;
     m_bytes += frame.data.size();
     if (m_onFrame)
         m_onFrame(std::move(frame));

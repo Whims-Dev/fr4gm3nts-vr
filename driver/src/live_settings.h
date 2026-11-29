@@ -19,7 +19,8 @@ enum class Setting : int
     MicGainDb,
     GameVolume,
     // Picture
-    BitrateMbps,     // live
+    BitrateMbps,     // live; the maximum when AutoBitrate is on
+    AutoBitrate,     // live: lower the bitrate while Wi-Fi is losing frames
     Sharpening,      // live (headset)
     FoveationDensity,    // after SteamVR restart
     FoveationCenterSize, // after SteamVR restart
@@ -76,13 +77,15 @@ public:
     void AddListener(Listener l);
 
     // Machine-readable description for the settings panel, one setting per line:
-    // key|group|label|unit|kind|min|max|value|live|default|description
+    // key|group|label|unit|kind|min|max|value|live|default|description|pending
+    // (pending = 1: a restart-only setting changed since SteamVR started)
     std::string Describe() const;
 
     static const SettingInfo& Info(Setting s);
 
 private:
     std::atomic<float> m_values[static_cast<int>(Setting::Count)] = {};
+    float m_startup[static_cast<int>(Setting::Count)] = {}; // as loaded when SteamVR started
     std::mutex m_listenerMutex;
     std::vector<Listener> m_listeners;
 };

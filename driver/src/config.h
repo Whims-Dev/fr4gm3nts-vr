@@ -10,6 +10,12 @@ namespace fvr {
 
 inline constexpr const char* kSettingsSection = "driver_fragments";
 
+// SteamVR keys play-space calibration (standing pose, play area) to a "universe" ID that
+// tracked devices report. Without one there's no play space: no Room Setup, no space drag
+// (OVR Advanced Settings), and tools like SlimeVR can't line their trackers up. All our
+// poses live in the Quest's floor-level space, so they share one fixed ID ("FRAG").
+inline constexpr uint64_t kUniverseId = 0x46524147ull;
+
 // Values come from resources/settings/default.vrsettings, and can be overridden
 // per-user in Steam/config/steamvr.vrsettings under "driver_fragments".
 struct Config

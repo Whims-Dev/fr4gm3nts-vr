@@ -246,7 +246,7 @@ void NetworkServer::AcceptClient()
         m_clientIp = from.sin_addr.s_addr;
         m_haveVideoPeer = false;
         m_clientName.clear();
-        m_status = { -1.0f, 0, {}, { -1.0f, -1.0f } };
+        m_status = { -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f };
     }
     Log("network: headset connected from %s", IpToString(from.sin_addr.s_addr).c_str());
 }
@@ -340,6 +340,15 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
         }
         if (m_cb.onStatus)
             m_cb.onStatus(status);
+        break;
+    }
+    case proto::ControlType::StreamFeedback: {
+        if (size < sizeof(proto::StreamFeedback))
+            return;
+        proto::StreamFeedback fb;
+        std::memcpy(&fb, payload, sizeof(fb));
+        if (m_cb.onFeedback)
+            m_cb.onFeedback(fb);
         break;
     }
     case proto::ControlType::RequestKeyframe:
@@ -512,10 +521,11 @@ std::string NetworkServer::StatsLines()
     char b[640];
     snprintf(b, sizeof(b),
         "connected=%d\nstreaming=%d\nheadset=%s\nheadsetIp=%s\nsendFps=%.1f\nmbps=%.1f\ntrackingHz=%.0f\nsendErrors=%llu\n"
-        "headsetBattery=%.0f\nheadsetCharging=%d\n",
+        "headsetBattery=%.0f\nheadsetCharging=%d\nwifiLinkMbps=%.0f\nwifiMhz=%.0f\nwifiRssi=%.0f\n",
         ip != 0 ? 1 : 0, streaming ? 1 : 0, name.c_str(), ip ? IpToString(ip).c_str() : "", frames / elapsed,
         bytes * 8.0 / elapsed / 1e6, tracking / elapsed, static_cast<unsigned long long>(errors),
-        ip != 0 && status.headsetBattery >= 0 ? status.headsetBattery * 100.0f : -1.0f, status.headsetCharging ? 1 : 0);
+        ip != 0 && status.headsetBattery >= 0 ? status.headsetBattery * 100.0f : -1.0f, status.headsetCharging ? 1 : 0,
+        ip != 0 ? status.wifiLinkMbps : 0.0f, ip != 0 ? status.wifiFrequencyMhz : 0.0f, ip != 0 ? status.wifiRssiDbm : 0.0f);
     return b;
 }
 

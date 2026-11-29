@@ -23,6 +23,11 @@
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi1_4.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 #include <wincodec.h>
 #include <windows.h>
 #include <wrl/client.h>
@@ -34,6 +39,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -163,6 +169,204 @@ void SetupStyle(float baseSize)
     s.Colors[ImGuiCol_ScrollbarGrab] = col::Line;
 }
 
+// ---------------------------------------------------------------- system usage
+
+// What the PC is busy with, per process, for the Overview's CPU / RAM / GPU / VRAM chips
+// and their breakdowns: process times and working sets, Windows' "GPU Engine" counters,
+// and "GPU Process Memory\Local Usage" for VRAM. (Not "Dedicated Usage": that counts all
+// video memory a process can address, shared surfaces included, and wildly overstates;
+// "Local Usage" adds up to what nvidia-smi reports.)
+struct ProcInfo
+{
+    std::string name; // exe name, UTF-8
+    DWORD pid = 0;
+    float cpu = 0;    // % of all cores
+    float ramMb = 0;  // working set
+    float gpu = 0;    // % of the busiest GPU engine
+    float vramMb = 0; // video memory resident on the GPU
+};
+
+struct SystemSnapshot
+{
+    bool valid = false;
+    std::string gpuName;
+    float cpu = -1, ramUsedMb = 0, ramTotalMb = 0, gpu = -1, vramUsedMb = 0, vramTotalMb = 0;
+    std::vector<ProcInfo> procs;
+};
+
+class SystemProbe
+{
+public:
+    ~SystemProbe()
+    {
+        if (m_query)
+            PdhCloseQuery(m_query);
+    }
+
+    SystemSnapshot Read()
+    {
+        SystemSnapshot snap;
+        const ULONGLONG nowTicks = GetTickCount64();
+        const double elapsed100ns = m_lastTicks ? (nowTicks - m_lastTicks) * 10000.0 : 0.0;
+        m_lastTicks = nowTicks;
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const double cores = si.dwNumberOfProcessors;
+
+        // Whole-machine CPU from idle vs busy time since the last read.
+        FILETIME idleF, kernelF, userF;
+        if (GetSystemTimes(&idleF, &kernelF, &userF)) {
+            const uint64_t idle = ToU64(idleF), total = ToU64(kernelF) + ToU64(userF); // kernel includes idle
+            if (m_lastSysTotal && total > m_lastSysTotal)
+                snap.cpu = static_cast<float>(100.0 * (1.0 - double(idle - m_lastSysIdle) / double(total - m_lastSysTotal)));
+            m_lastSysIdle = idle;
+            m_lastSysTotal = total;
+        }
+        MEMORYSTATUSEX mem{ sizeof(mem) };
+        if (GlobalMemoryStatusEx(&mem)) {
+            snap.ramTotalMb = static_cast<float>(mem.ullTotalPhys / 1048576.0);
+            snap.ramUsedMb = static_cast<float>((mem.ullTotalPhys - mem.ullAvailPhys) / 1048576.0);
+        }
+
+        // Every process: name, CPU time and memory.
+        std::map<DWORD, uint64_t> cpuNow;
+        std::map<DWORD, size_t> index;
+        HANDLE snapH = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapH != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W e{ sizeof(e) };
+            for (BOOL ok = Process32FirstW(snapH, &e); ok; ok = Process32NextW(snapH, &e)) {
+                ProcInfo pi;
+                pi.pid = e.th32ProcessID;
+                pi.name = Utf8(e.szExeFile);
+                if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID)) {
+                    FILETIME c, x, k, u;
+                    if (GetProcessTimes(h, &c, &x, &k, &u)) {
+                        const uint64_t t = ToU64(k) + ToU64(u);
+                        cpuNow[pi.pid] = t;
+                        auto prev = m_lastCpu.find(pi.pid);
+                        if (prev != m_lastCpu.end() && elapsed100ns > 0 && t >= prev->second)
+                            pi.cpu = static_cast<float>(100.0 * (t - prev->second) / (elapsed100ns * cores));
+                    }
+                    PROCESS_MEMORY_COUNTERS pmc{ sizeof(pmc) };
+                    if (K32GetProcessMemoryInfo(h, &pmc, sizeof(pmc)))
+                        pi.ramMb = static_cast<float>(pmc.WorkingSetSize / 1048576.0);
+                    CloseHandle(h);
+                }
+                index[pi.pid] = snap.procs.size();
+                snap.procs.push_back(std::move(pi));
+            }
+            CloseHandle(snapH);
+        }
+        m_lastCpu = std::move(cpuNow);
+
+        // GPU: engine utilization and dedicated memory per process.
+        if (m_query || Open()) {
+            if (PdhCollectQueryData(m_query) == ERROR_SUCCESS) {
+                std::map<DWORD, std::map<std::string, double>> engine; // pid -> engine type -> %
+                std::map<std::string, double> engineTotal;
+                for (const auto& [name, value] : Items(m_engine, PDH_FMT_DOUBLE)) {
+                    const DWORD pid = PidOf(name);
+                    const size_t et = name.find("engtype_");
+                    const std::string type = et == std::string::npos ? "?" : name.substr(et + 8);
+                    engine[pid][type] += value;
+                    engineTotal[type] += value;
+                }
+                double gpu = 0;
+                for (const auto& [_, v] : engineTotal)
+                    gpu = std::max(gpu, v);
+                snap.gpu = static_cast<float>(std::min(gpu, 100.0));
+                for (const auto& [pid, types] : engine) {
+                    double busiest = 0;
+                    for (const auto& [_, v] : types)
+                        busiest = std::max(busiest, v);
+                    auto it = index.find(pid);
+                    if (it != index.end())
+                        snap.procs[it->second].gpu = static_cast<float>(std::min(busiest, 100.0));
+                }
+                for (const auto& [name, value] : Items(m_vram, PDH_FMT_LARGE)) {
+                    auto it = index.find(PidOf(name));
+                    if (it != index.end())
+                        snap.procs[it->second].vramMb += static_cast<float>(value / 1048576.0);
+                }
+                double used = 0;
+                for (const auto& [_, value] : Items(m_adapterVram, PDH_FMT_LARGE))
+                    used = std::max(used, value); // one per GPU; ours is the big one
+                snap.vramUsedMb = static_cast<float>(used / 1048576.0);
+            }
+            snap.vramTotalMb = m_vramTotalMb;
+            snap.gpuName = m_gpuName;
+        }
+        snap.valid = true;
+        return snap;
+    }
+
+private:
+    static uint64_t ToU64(const FILETIME& f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
+
+    static std::string Utf8(const wchar_t* w)
+    {
+        char buf[MAX_PATH * 2];
+        const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), nullptr, nullptr);
+        return n > 0 ? std::string(buf) : std::string();
+    }
+
+    // Counter instance names look like "pid_1234_luid_0x..._phys_0[_eng_0_engtype_3D]".
+    static DWORD PidOf(const std::string& name)
+    {
+        return name.rfind("pid_", 0) == 0 ? static_cast<DWORD>(std::strtoul(name.c_str() + 4, nullptr, 10)) : 0;
+    }
+
+    bool Open()
+    {
+        if (PdhOpenQueryW(nullptr, 0, &m_query) != ERROR_SUCCESS)
+            return false;
+        if (PdhAddEnglishCounterW(m_query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &m_engine) != ERROR_SUCCESS ||
+            PdhAddEnglishCounterW(m_query, L"\\GPU Process Memory(*)\\Local Usage", 0, &m_vram) != ERROR_SUCCESS ||
+            PdhAddEnglishCounterW(m_query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &m_adapterVram) != ERROR_SUCCESS) {
+            PdhCloseQuery(m_query);
+            m_query = nullptr;
+            return false;
+        }
+        PdhCollectQueryData(m_query); // utilization is a rate: needs a first sample
+        ComPtr<IDXGIFactory1> factory;
+        ComPtr<IDXGIAdapter1> adapter;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter))) {
+            DXGI_ADAPTER_DESC1 d;
+            adapter->GetDesc1(&d);
+            m_vramTotalMb = static_cast<float>(d.DedicatedVideoMemory / 1048576.0);
+            m_gpuName = Utf8(d.Description);
+        }
+        return true;
+    }
+
+    static std::vector<std::pair<std::string, double>> Items(PDH_HCOUNTER counter, DWORD format)
+    {
+        std::vector<std::pair<std::string, double>> out;
+        DWORD bytes = 0, count = 0;
+        if (PdhGetFormattedCounterArrayW(counter, format, &bytes, &count, nullptr) != PDH_MORE_DATA)
+            return out;
+        std::vector<uint8_t> buf(bytes);
+        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
+        if (PdhGetFormattedCounterArrayW(counter, format, &bytes, &count, items) != ERROR_SUCCESS)
+            return out;
+        for (DWORD i = 0; i < count; ++i) {
+            if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA)
+                continue;
+            const double v = format == PDH_FMT_LARGE ? static_cast<double>(items[i].FmtValue.largeValue) : items[i].FmtValue.doubleValue;
+            out.emplace_back(Utf8(items[i].szName), v);
+        }
+        return out;
+    }
+
+    PDH_HQUERY m_query = nullptr;
+    PDH_HCOUNTER m_engine = nullptr, m_vram = nullptr, m_adapterVram = nullptr;
+    float m_vramTotalMb = 0;
+    std::string m_gpuName;
+    std::map<DWORD, uint64_t> m_lastCpu;
+    uint64_t m_lastSysIdle = 0, m_lastSysTotal = 0;
+    ULONGLONG m_lastTicks = 0;
+};
+
 // ---------------------------------------------------------------- driver link
 
 struct SettingRow
@@ -170,6 +374,7 @@ struct SettingRow
     std::string key, group, label, unit, kind, description;
     float min = 0, max = 1, value = 0, defaultValue = 0;
     bool live = true;
+    bool pending = false; // restart-only and changed since SteamVR started
 };
 
 // Talks to the driver on its own thread, so the panel's drawing never waits on SteamVR.
@@ -202,6 +407,7 @@ public:
         connected = m_connected;
         stats = m_stats;
         statsVersion = m_statsVersion;
+        system = m_system;
         levels = m_levels;
         if (!m_lastError.empty())
             lastError = m_lastError;
@@ -215,6 +421,13 @@ public:
         }
         settings = std::move(rows);
         return true;
+    }
+
+    // Sends a driver command ("restart", "tune start") on the worker thread.
+    void Command(const std::string& cmd)
+    {
+        std::lock_guard l(m_mutex);
+        m_commands.push_back(cmd);
     }
 
     void Set(const SettingRow& r)
@@ -240,6 +453,7 @@ public:
     std::vector<SettingRow> settings;
     std::map<std::string, std::string> stats;
     std::map<std::string, std::string> levels;
+    SystemSnapshot system; // CPU / RAM / GPU / VRAM, refreshed every 2 s
     std::string lastError;
     bool connected = false;
     std::string editing;
@@ -280,6 +494,8 @@ private:
             r.defaultValue = std::strtof(f[9].c_str(), nullptr);
             if (f.size() > 10)
                 r.description = f[10];
+            if (f.size() > 11)
+                r.pending = f[11] == "1";
             rows.push_back(r);
         }
         return rows;
@@ -302,11 +518,23 @@ private:
     {
         auto lastRefresh = std::chrono::steady_clock::now() - std::chrono::seconds(10);
         auto lastLevels = lastRefresh;
+        auto lastSystem = lastRefresh;
+        SystemProbe probe;
         while (m_running) {
             std::map<std::string, float> pending;
+            std::vector<std::string> commands;
             {
                 std::lock_guard l(m_mutex);
                 pending.swap(m_pending);
+                commands.swap(m_commands);
+            }
+            for (const std::string& c : commands) {
+                std::string reply;
+                Request(c, &reply);
+                if (reply.rfind("error", 0) == 0) {
+                    std::lock_guard l(m_mutex);
+                    m_lastError = reply;
+                }
             }
             std::string error;
             for (const auto& [key, value] : pending) {
@@ -318,7 +546,7 @@ private:
                     error = reply;
             }
             const auto now = std::chrono::steady_clock::now();
-            if (!pending.empty() || (m_wanted && now - lastRefresh > std::chrono::milliseconds(500))) {
+            if (!pending.empty() || !commands.empty() || (m_wanted && now - lastRefresh > std::chrono::milliseconds(500))) {
                 lastRefresh = now;
                 std::string text, stats;
                 const bool ok = Request("settings", &text) && text.find('|') != std::string::npos;
@@ -332,6 +560,13 @@ private:
                 ++m_statsVersion;
                 if (!error.empty())
                     m_lastError = error;
+                ++m_version;
+            }
+            if (m_wanted && now - lastSystem > std::chrono::seconds(2)) {
+                lastSystem = now;
+                SystemSnapshot snap = probe.Read(); // tens of ms, on this thread only
+                std::lock_guard l(m_mutex);
+                m_system = std::move(snap);
                 ++m_version;
             }
             if (m_wanted && m_levelsWanted && now - lastLevels > std::chrono::milliseconds(50)) {
@@ -355,6 +590,8 @@ private:
     std::vector<SettingRow> m_settings;
     std::map<std::string, std::string> m_stats;
     std::map<std::string, std::string> m_levels;
+    SystemSnapshot m_system;
+    std::vector<std::string> m_commands;
     uint64_t m_statsVersion = 0;
     std::string m_lastError;
     bool m_connected = false;
@@ -460,6 +697,30 @@ struct Ui
     ImTextureID logo = 0;
     ImVec2 logoSize{};
     int page = 0; // index into kPages
+    int breakdown = -1; // open resource breakdown: 0 CPU, 1 RAM, 2 GPU, 3 VRAM
+    bool restarting = false; // the Restart SteamVR button was pressed
+    double confirmUntil = -1;  // "this also closes <game>": waiting for a second press until then
+    std::string confirmGame;
+
+    // "Changed X · Undo" for a few seconds after any change.
+    struct Toast
+    {
+        std::string text;
+        std::vector<std::pair<std::string, float>> undo; // setting key -> value before
+        double shownAt = -100.0;
+    } toast;
+    void Changed(std::string text, std::vector<std::pair<std::string, float>> undo)
+    {
+        toast = { std::move(text), std::move(undo), ImGui::GetTime() };
+    }
+    std::map<std::string, float> dragStart; // a slider's value when the drag began
+    int tuneApplied = -1;                   // last connection-test run whose result was applied
+    const SystemSnapshot* sys = nullptr; // set each frame from the driver link
+    const SystemSnapshot& system() const
+    {
+        static const SystemSnapshot none;
+        return sys ? *sys : none;
+    }
     uint64_t recorded = 0;
     std::map<std::string, std::vector<float>> history; // recent stats for the sparklines
     // Audio meters, as displayed: fast rise, slow fall. [0] mic, [1] game.
@@ -591,7 +852,6 @@ bool Switch(const char* id, bool* on)
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const bool hovered = ImGui::IsItemHovered();
     if (*on) {
-        dl->AddCircleFilled(ImVec2(p.x + w - h * 0.5f, p.y + h * 0.5f), h * 0.9f, U32(col::Accent, 0.10f), 32);
         GradientBar(dl, p, ImVec2(p.x + w, p.y + h), col::Accent, Mix(col::Accent, col::Accent2, 0.6f));
     } else {
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(hovered ? col::Line : ImVec4(0.16f, 0.18f, 0.23f, 1)), h * 0.5f);
@@ -821,6 +1081,19 @@ void DualCard(const char* id, const char* label, const char* a, bool aOn, const 
     EndCard();
 }
 
+// Hover hint with proper padding (the panel's global window padding is zero for layout,
+// and ImGui tooltips would inherit that and hug their text).
+void Hint(const char* text)
+{
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * S(), 9 * S()));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8 * S());
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.10f, 0.11f, 0.15f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.12f));
+    ImGui::SetTooltip("%s", text);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+}
 // Small circular-arrow button. Returns true when clicked.
 bool ResetButton(const char* id)
 {
@@ -844,7 +1117,7 @@ bool ResetButton(const char* id)
     dl->AddTriangleFilled(ImVec2(tip.x + dir.x * h, tip.y + dir.y * h), ImVec2(tip.x + nrm.x * h, tip.y + nrm.y * h),
         ImVec2(tip.x - nrm.x * h, tip.y - nrm.y * h), color);
     if (hovered)
-        ImGui::SetTooltip("Reset to default");
+        Hint("Reset to default");
     return clicked;
 }
 
@@ -954,6 +1227,205 @@ void LevelsCard(DriverLink& link, Ui& ui, float width)
     EndCard();
 }
 
+// A small clickable usage chip: label, value, and a thin fill bar along the bottom.
+bool ResourceChip(const char* label, const char* value, float fill, ImVec2 size)
+{
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(label);
+    const bool clicked = ImGui::InvisibleButton("chip", size);
+    const bool hovered = ImGui::IsItemHovered();
+    ImGui::PopID();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float r = 10 * S();
+    dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), hovered ? U32(col::CardHover) : U32(col::Card), r);
+    dl->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(hovered ? col::Accent : ImVec4(1, 1, 1, 0.08f), hovered ? 0.6f : 1.0f), r, 0, 1.0f);
+    const ImVec4 c = fill > 0.9f ? col::Bad : fill > 0.75f ? col::Warn : col::Accent;
+    const float barY = p.y + size.y - 5 * S();
+    dl->AddRectFilled(ImVec2(p.x + 12 * S(), barY), ImVec2(p.x + size.x - 12 * S(), barY + 2 * S()), U32(ImVec4(1, 1, 1, 0.08f)));
+    dl->AddRectFilled(ImVec2(p.x + 12 * S(), barY), ImVec2(p.x + 12 * S() + (size.x - 24 * S()) * fill, barY + 2 * S()), U32(c));
+    ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.68f);
+    const ImVec2 ls = ImGui::CalcTextSize(label);
+    dl->AddText(ImVec2(p.x + 12 * S(), p.y + (size.y - ls.y) * 0.5f - 2 * S()), U32(col::Dim), label);
+    ImGui::PopFont();
+    ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.85f);
+    const ImVec2 vs = ImGui::CalcTextSize(value);
+    dl->AddText(ImVec2(p.x + 12 * S() + ls.x + 12 * S(), p.y + (size.y - vs.y) * 0.5f - 2 * S()), U32(col::Text), value);
+    ImGui::PopFont();
+    if (hovered)
+        Hint("Show what's using it");
+    return clicked;
+}
+
+// Which of our own pieces a process is, for labels in the breakdowns.
+const char* ProcessRole(const std::string& exe)
+{
+    std::string e = exe;
+    for (char& ch : e)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (e == "vrserver.exe")
+        return "SteamVR + FragmentsVR driver";
+    if (e == "fvr_settings.exe")
+        return "FragmentsVR panel / VR View";
+    if (e.rfind("vr", 0) == 0 && (e == "vrcompositor.exe" || e == "vrmonitor.exe" || e == "vrdashboard.exe" || e == "vrwebhelper.exe" ||
+                                    e == "vrstartup.exe"))
+        return "SteamVR";
+    return nullptr;
+}
+
+// Full-panel overlay listing what a chip's number is made of, grouped by app.
+void DrawBreakdown(DriverLink& link, Ui& ui)
+{
+    if (ui.breakdown < 0)
+        return;
+    const SystemSnapshot& sys = link.system;
+    const int kind = ui.breakdown;
+    const char* titles[4] = { "CPU", "RAM", "GPU", "VRAM" };
+    const char* notes[4] = {
+        "Share of all CPU cores, averaged over the last 2 seconds.",
+        "Memory each app is using right now (its working set).",
+        "How busy each app keeps the GPU's busiest engine, like Task Manager.",
+        "Video memory each app has on the graphics card right now.",
+    };
+    auto metric = [&](const ProcInfo& p) { return kind == 0 ? p.cpu : kind == 1 ? p.ramMb : kind == 2 ? p.gpu : p.vramMb; };
+    const bool percent = kind == 0 || kind == 2;
+    auto fmt = [&](float v, char* out, size_t n) {
+        if (percent)
+            snprintf(out, n, "%.1f%%", v);
+        else if (v >= 1024.0f)
+            snprintf(out, n, "%.2f GB", v / 1024.0f);
+        else
+            snprintf(out, n, "%.0f MB", v);
+    };
+
+    // Group by app name: Discord's five processes are one row "Discord.exe x5".
+    struct Group
+    {
+        std::string name;
+        int count = 0;
+        float value = 0;
+    };
+    std::map<std::string, Group> groups;
+    for (const ProcInfo& p : sys.procs) {
+        Group& g = groups[p.name];
+        g.name = p.name;
+        ++g.count;
+        g.value += metric(p);
+    }
+    std::vector<Group> rows;
+    for (auto& [_, g] : groups)
+        if (g.value > (percent ? 0.05f : 1.0f))
+            rows.push_back(g);
+    std::sort(rows.begin(), rows.end(), [](const Group& a, const Group& b) { return a.value > b.value; });
+    // What the listed processes don't account for: Windows' own protected processes
+    // (which apps can't measure one by one), the kernel and the graphics driver.
+    {
+        float listed = 0;
+        for (const ProcInfo& p : sys.procs)
+            listed += metric(p);
+        const float total = kind == 0 ? sys.cpu : kind == 1 ? sys.ramUsedMb : kind == 2 ? sys.gpu : sys.vramUsedMb;
+        const float rest = total - listed;
+        if (rest > (percent ? 0.5f : 64.0f))
+            rows.push_back({ "Windows + protected processes", 0, rest });
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.55f));
+    ImGui::Begin("##breakdown", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleColor();
+    const float w = std::min(io.DisplaySize.x - 120 * S(), 960 * S()), h = io.DisplaySize.y - 110 * S();
+    const ImVec2 cardPos((io.DisplaySize.x - w) * 0.5f, (io.DisplaySize.y - h) * 0.5f);
+    ImGui::SetCursorScreenPos(cardPos);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.07f, 0.08f, 0.11f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.35f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * S(), 22 * S()));
+    ImGui::BeginChild("card", ImVec2(w, h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+    const bool cardHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+
+    GlitchText(g_fonts.semibold, g_fonts.base * 1.6f, titles[kind]);
+    {
+        char total[64];
+        if (kind == 0)
+            snprintf(total, sizeof(total), "%.0f%% of all cores", sys.cpu);
+        else if (kind == 1)
+            snprintf(total, sizeof(total), "%.1f of %.0f GB in use", sys.ramUsedMb / 1024.0f, sys.ramTotalMb / 1024.0f);
+        else if (kind == 2)
+            snprintf(total, sizeof(total), "%.0f%% busy", sys.gpu);
+        else
+            snprintf(total, sizeof(total), "%.1f of %.0f GB in use", sys.vramUsedMb / 1024.0f, std::round(sys.vramTotalMb / 1024.0f));
+        ImGui::SameLine(0, 18 * S());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g_fonts.base * 0.45f);
+        Text(g_fonts.semibold, g_fonts.base, col::Accent, total);
+    }
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, notes[kind]);
+    ImGui::Dummy(ImVec2(0, 8 * S()));
+
+    const float inner = ImGui::GetContentRegionAvail().x;
+    const float listH = ImGui::GetContentRegionAvail().y - 60 * S();
+    ImGui::BeginChild("rows", ImVec2(inner, listH), ImGuiChildFlags_None);
+    const float top = rows.empty() ? 1.0f : std::max(rows.front().value, 0.001f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float rowH = g_fonts.base * 1.9f;
+    if (rows.empty())
+        Text(g_fonts.regular, g_fonts.base, col::Dim, "Collecting... (give it a couple of seconds)");
+    for (const Group& g : rows) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const char* role = ProcessRole(g.name);
+        const ImVec4 c = role ? col::Accent : col::Text;
+        if (role)
+            dl->AddRectFilled(p, ImVec2(p.x + inner - 14 * S(), p.y + rowH - 4 * S()), U32(col::Accent, 0.07f), 8 * S());
+        // name (+ how many processes), role tag, bar, value
+        char name[160];
+        if (g.count > 1)
+            snprintf(name, sizeof(name), "%s  x%d", g.name.c_str(), g.count);
+        else
+            snprintf(name, sizeof(name), "%s", g.name.c_str());
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.92f);
+        const float th = ImGui::GetTextLineHeight();
+        dl->AddText(ImVec2(p.x + 12 * S(), p.y + (rowH - 4 * S() - th) * 0.5f), U32(c), name);
+        const float nameW = ImGui::CalcTextSize(name).x;
+        ImGui::PopFont();
+        if (role) {
+            ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.75f);
+            const float rh = ImGui::GetTextLineHeight();
+            dl->AddText(ImVec2(p.x + 12 * S() + nameW + 12 * S(), p.y + (rowH - 4 * S() - rh) * 0.5f), U32(col::Accent2), role);
+            ImGui::PopFont();
+        }
+        char v[32];
+        fmt(g.value, v, sizeof(v));
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.92f);
+        const float vw = ImGui::CalcTextSize(v).x;
+        const float columnW = ImGui::CalcTextSize("0000.00 MB").x; // fixed, so the bars line up
+        const float valueRight = p.x + inner - 30 * S();
+        dl->AddText(ImVec2(valueRight - vw, p.y + (rowH - 4 * S() - th) * 0.5f), U32(col::Text), v);
+        ImGui::PopFont();
+        const float barL = p.x + inner * 0.55f, barR = valueRight - columnW - 18 * S(), barY = p.y + (rowH - 4 * S()) * 0.5f;
+        if (barR > barL) {
+            dl->AddRectFilled(ImVec2(barL, barY - 3 * S()), ImVec2(barR, barY + 3 * S()), U32(ImVec4(1, 1, 1, 0.06f)), 3 * S());
+            GradientBar(dl, ImVec2(barL, barY - 3 * S()), ImVec2(barL + (barR - barL) * std::clamp(g.value / top, 0.02f, 1.0f), barY + 3 * S()),
+                role ? col::Accent2 : col::Accent, role ? col::Accent2 : Mix(col::Accent, col::Accent2, 0.4f));
+        }
+        ImGui::Dummy(ImVec2(inner, rowH));
+    }
+    ImGui::EndChild();
+
+    ImGui::Dummy(ImVec2(0, 6 * S()));
+    if (GhostButton("Close"))
+        ui.breakdown = -1;
+    ImGui::SameLine(0, 16 * S());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10 * S());
+    Text(g_fonts.regular, g_fonts.base * 0.8f, col::Dim, "Updates every 2 seconds. Highlighted rows are SteamVR and FragmentsVR.");
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    // Clicking outside the card closes it.
+    if (!cardHovered && ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered())
+        ui.breakdown = -1;
+    ImGui::End();
+}
+
 // ---------------------------------------------------------------- pages
 
 void HeroCard(DriverLink& link, float width)
@@ -1020,7 +1492,11 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
         &ui.history["sendFps"]);
     ImGui::SameLine(0, gap);
     snprintf(v, sizeof(v), "%.0f", streaming ? link.StatF("mbps") : 0.0f);
-    StatCard("mbps", "BITRATE", v, "Mbps", streaming ? col::Accent : col::Line, cardW, &ui.history["mbps"]);
+    const bool autoLowered = link.StatB("autoBitrate") && link.StatF("bitrateTargetMbps") > 0 &&
+                             link.StatF("bitrateTargetMbps") + 0.5f < link.StatF("bitrateMaxMbps");
+    char rateLabel[48];
+    snprintf(rateLabel, sizeof(rateLabel), autoLowered ? "BITRATE  \xc2\xb7  AUTO %.0f" : "BITRATE", link.StatF("bitrateTargetMbps"));
+    StatCard("mbps", rateLabel, v, "Mbps", streaming ? (autoLowered ? col::Warn : col::Accent) : col::Line, cardW, &ui.history["mbps"]);
     ImGui::SameLine(0, gap);
     const float enc = link.StatF("encodeMs");
     snprintf(v, sizeof(v), "%.1f", enc);
@@ -1036,7 +1512,7 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
     DualCard("face", "FACE & EYES", "Eyes", link.StatB("eyes"), "Face", link.StatB("face"), "tracking", "off", cardW);
 
     ImGui::Dummy(ImVec2(0, 8 * S()));
-    if (GhostButton("Open VR View on the desktop")) {
+    if (GhostButton("Open VR View")) {
         // Same exe in VR View mode (SteamVR's own VR View stays black with our headset).
         wchar_t exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -1048,9 +1524,40 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
             CloseHandle(pi.hProcess);
         }
     }
-    ImGui::SameLine(0, 14 * S());
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10 * S());
-    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "A desktop window showing what you see, for recording or for people watching.");
+    if (ImGui::IsItemHovered())
+        Hint("A desktop window showing what you see, for recording or for people watching.");
+    // CPU / RAM / GPU / VRAM chips, right-aligned on the same row. Click one for what it's made of.
+    if (ui.system().valid) {
+        const SystemSnapshot& sys = ui.system();
+        const ImVec2 bMin = ImGui::GetItemRectMin(), bMax = ImGui::GetItemRectMax();
+        const float rightX = ImGui::GetWindowPos().x + ImGui::GetCursorStartPos().x + width;
+        char vals[4][32];
+        snprintf(vals[0], 32, sys.cpu >= 0 ? "%.0f%%" : "...", sys.cpu);
+        snprintf(vals[1], 32, "%.1f / %.0f GB", sys.ramUsedMb / 1024.0f, sys.ramTotalMb / 1024.0f);
+        snprintf(vals[2], 32, sys.gpu >= 0 ? "%.0f%%" : "...", sys.gpu);
+        snprintf(vals[3], 32, "%.1f / %.0f GB", sys.vramUsedMb / 1024.0f, std::round(sys.vramTotalMb / 1024.0f));
+        const float fill[4] = { sys.cpu / 100.0f, sys.ramTotalMb > 0 ? sys.ramUsedMb / sys.ramTotalMb : 0,
+            sys.gpu / 100.0f, sys.vramTotalMb > 0 ? sys.vramUsedMb / sys.vramTotalMb : 0 };
+        const char* labels[4] = { "CPU", "RAM", "GPU", "VRAM" };
+        const float gap = 10 * S(), h = bMax.y - bMin.y;
+        float widths[4], total = 0;
+        for (int i = 0; i < 4; ++i) {
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.85f);
+            widths[i] = ImGui::CalcTextSize(vals[i]).x;
+            ImGui::PopFont();
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.68f);
+            widths[i] += ImGui::CalcTextSize(labels[i]).x + 3 * 12 * S();
+            ImGui::PopFont();
+            total += widths[i] + (i ? gap : 0);
+        }
+        float x = rightX - total;
+        for (int i = 0; i < 4; ++i) {
+            ImGui::SetCursorScreenPos(ImVec2(x, bMin.y));
+            if (ResourceChip(labels[i], vals[i], std::clamp(fill[i], 0.0f, 1.0f), ImVec2(widths[i], h)))
+                ui.breakdown = i;
+            x += widths[i] + gap;
+        }
+    }
 
     if (link.StatF("sendErrors") > 0) {
         ImGui::Dummy(ImVec2(0, 6 * S()));
@@ -1058,8 +1565,9 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
     }
 }
 
-void DrawSettingCard(DriverLink& link, SettingRow& r, float width)
+void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width)
 {
+    const float before = r.value; // for Undo
     ImGui::PushID(r.key.c_str());
     BeginCard("card", width);
     const float inner = ImGui::GetContentRegionAvail().x;
@@ -1080,6 +1588,7 @@ void DrawSettingCard(DriverLink& link, SettingRow& r, float width)
         if (ResetButton("##reset")) {
             r.value = r.defaultValue;
             link.Set(r);
+            ui.Changed("Reset " + r.label, { { r.key, before } });
         }
     }
     if (r.kind == "choice") {
@@ -1156,11 +1665,14 @@ void DrawSettingCard(DriverLink& link, SettingRow& r, float width)
                 const float dx = x0 + (x1 - x0) * (r.defaultValue - r.min) / (r.max - r.min);
                 dl->AddRectFilled(ImVec2(dx - 1 * S(), cy + th + 5 * S()), ImVec2(dx + 1 * S(), cy + th + 10 * S()), U32(col::Dim, 0.6f));
             }
-            dl->AddCircleFilled(ImVec2(kx, cy), knob + (hot ? 10 : 6) * S(), U32(end, hot ? 0.22f : 0.12f), 32);
+            if (hot) // glow only while pointed at or dragged: "you're grabbing this"
+                dl->AddCircleFilled(ImVec2(kx, cy), knob + 8 * S(), U32(end, 0.25f), 32);
             dl->AddCircleFilled(ImVec2(kx, cy + 1 * S()), knob, U32(ImVec4(0, 0, 0, 0.4f)), 32);
             dl->AddCircleFilled(ImVec2(kx, cy), knob, U32(col::Text), 32);
             dl->AddCircleFilled(ImVec2(kx, cy), knob - 4.5f * S(), U32(end), 32);
         }
+        if (ImGui::IsItemActivated())
+            ui.dragStart[r.key] = before;
         if (ImGui::IsItemActive())
             link.editing = r.key;
         if (ImGui::IsItemDeactivated())
@@ -1177,44 +1689,364 @@ void DrawSettingCard(DriverLink& link, SettingRow& r, float width)
         r.value = r.defaultValue;
     if ((changed && (followDrag || instant)) || released)
         link.Set(r);
+    if (changed && instant)
+        ui.Changed("Changed " + r.label, { { r.key, before } });
+    if (released) {
+        auto it = ui.dragStart.find(r.key);
+        if (it != ui.dragStart.end() && it->second != r.value)
+            ui.Changed("Changed " + r.label, { { r.key, it->second } });
+    }
     EndCard();
     ImGui::PopID();
 }
 
+SettingRow* FindSetting(DriverLink& link, const char* key)
+{
+    for (SettingRow& r : link.settings)
+        if (r.key == key)
+            return &r;
+    return nullptr;
+}
+
+// Sets several settings at once, as one undoable change.
+void ApplyValues(DriverLink& link, Ui& ui, const std::vector<std::pair<const char*, float>>& values, std::string what)
+{
+    std::vector<std::pair<std::string, float>> undo;
+    for (const auto& [key, v] : values) {
+        if (SettingRow* r = FindSetting(link, key)) {
+            if (std::fabs(r->value - v) < 1e-4f)
+                continue;
+            undo.emplace_back(r->key, r->value);
+            r->value = v;
+            link.Set(*r);
+        }
+    }
+    if (!undo.empty())
+        ui.Changed(std::move(what), std::move(undo));
+}
+
+struct Preset
+{
+    const char* name;
+    const char* blurb;
+    std::vector<std::pair<const char*, float>> values;
+};
+const std::vector<Preset>& Presets()
+{
+    static const std::vector<Preset> presets = {
+        { "Sharpest", "Strong Wi-Fi, router nearby",
+            { { "bitrateMbps", 200.0f }, { "sharpening", 0.3f }, { "foveationDensity", 1.4f }, { "foveationCenterSize", 0.5f }, { "autoBitrate", 1.0f } } },
+        { "Balanced", "Good for most setups",
+            { { "bitrateMbps", 150.0f }, { "sharpening", 0.25f }, { "foveationDensity", 1.3f }, { "foveationCenterSize", 0.5f }, { "autoBitrate", 1.0f } } },
+        { "Smoothest", "Busy or far-away Wi-Fi",
+            { { "bitrateMbps", 90.0f }, { "sharpening", 0.2f }, { "foveationDensity", 1.2f }, { "foveationCenterSize", 0.55f }, { "autoBitrate", 1.0f } } },
+    };
+    return presets;
+}
+
+// Plain-words result of the connection test, line by line.
+std::vector<std::pair<std::string, ImVec4>> TuneExplanation(DriverLink& link)
+{
+    std::vector<std::pair<std::string, ImVec4>> lines;
+    char b[256];
+    const float mhz = link.StatF("wifiMhz"), linkMbps = link.StatF("wifiLinkMbps"), rssi = link.StatF("wifiRssi");
+    if (linkMbps > 0) {
+        const char* band = mhz < 3000 ? "2.4 GHz" : mhz < 5900 ? "5 GHz" : "6 GHz";
+        const char* signal = rssi > -55 ? "excellent" : rssi > -67 ? "good" : rssi > -75 ? "fair" : "weak";
+        snprintf(b, sizeof(b), "Wi-Fi: %s band, %.0f Mbps link, signal %.0f dBm (%s), round trip %.0f ms.", band, linkMbps, rssi, signal,
+            link.StatF("tuneRttMs"));
+        lines.emplace_back(b, col::Text);
+    }
+    const float ok = link.StatF("tuneMaxOkMbps"), failed = link.StatF("tuneFailedAtMbps");
+    if (ok > 0 && failed > 0)
+        snprintf(b, sizeof(b), "The stream held up to %.0f Mbps with no lost frames and started losing them at %.0f.", ok, failed);
+    else if (ok > 0)
+        snprintf(b, sizeof(b), "The stream held up all the way to %.0f Mbps, the most it tests.", ok);
+    else
+        snprintf(b, sizeof(b), "Frames were lost even at %.0f Mbps: the Wi-Fi is struggling right now.", failed);
+    lines.emplace_back(b, col::Text);
+    const float enc = link.StatF("tuneEncodeMs");
+    if (enc > 0) {
+        const std::string gpu = link.system.gpuName.empty() ? "your GPU" : link.system.gpuName;
+        snprintf(b, sizeof(b), enc < 9.5f ? "Encoder: %.1f ms per frame on %s, fine for 90 Hz." : "Encoder: %.1f ms per frame on %s, near its limit for 90 Hz.",
+            enc, gpu.c_str());
+        lines.emplace_back(b, enc < 9.5f ? col::Text : col::Warn);
+    }
+    snprintf(b, sizeof(b), "Set the bitrate to %.0f Mbps, with auto bitrate on to ride out busy moments.", link.StatF("tuneRecommendedMbps"));
+    lines.emplace_back(b, col::Accent);
+    if (linkMbps > 0 && mhz < 3000)
+        lines.emplace_back("Tip: 2.4 GHz is slow and crowded. If your router has 5 or 6 GHz, connect the headset to that.", col::Warn);
+    else if (linkMbps > 0 && rssi <= -67)
+        lines.emplace_back("Tip: the signal is on the weak side. Being closer to the router helps most.", col::Warn);
+    if (enc >= 9.5f)
+        lines.emplace_back("Tip: lower Encoder quality, or set a lower Foveation center detail, to give the encoder room.", col::Warn);
+    return lines;
+}
+
+void QuickSetupCard(DriverLink& link, Ui& ui, float width)
+{
+    BeginCard("quick", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "QUICK SETUP");
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+
+    // The connection test.
+    const int state = static_cast<int>(link.StatF("tuneState"));
+    const bool streaming = link.StatB("streaming");
+    const int run = static_cast<int>(link.StatF("tuneRun"));
+    if (state == 2 && run > 0 && ui.tuneApplied < run && ui.tuneApplied != -1) {
+        ApplyValues(link, ui, { { "bitrateMbps", link.StatF("tuneRecommendedMbps") }, { "autoBitrate", 1.0f } }, "Applied the best settings");
+        ui.tuneApplied = run;
+    }
+    if (state == 1) {
+        char b[96];
+        snprintf(b, sizeof(b), "Testing your connection at %.0f Mbps...", link.StatF("tuneStepMbps"));
+        Text(g_fonts.semibold, g_fonts.base, col::Text, b);
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float h = 8 * S();
+        dl->AddRectFilled(p, ImVec2(p.x + inner, p.y + h), U32(ImVec4(1, 1, 1, 0.08f)), h * 0.5f);
+        GradientBar(dl, p, ImVec2(p.x + std::max(h, inner * std::clamp(link.StatF("tuneProgress"), 0.0f, 1.0f)), p.y + h), col::Accent,
+            col::Accent2);
+        ImGui::Dummy(ImVec2(inner, h + 4 * S()));
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "About 12 seconds. The picture may soften or hiccup for a moment while it finds the limit.");
+    } else {
+        ImGui::BeginDisabled(!streaming);
+        if (GhostButton("Find the best settings for my setup")) {
+            link.Command("tune start");
+            ui.tuneApplied = run; // apply the next result, not an old one
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, 14 * S());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10 * S());
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim,
+            streaming ? "Checks your Wi-Fi, PC and a live test, then sets the bitrate." : "Connect your headset first: it needs a live stream.");
+        if (state == 2 && ui.tuneApplied == run && run > 0) {
+            ImGui::Dummy(ImVec2(0, 4 * S()));
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+            for (const auto& [line, c] : TuneExplanation(link))
+                Text(g_fonts.regular, g_fonts.base * 0.9f, c, line.c_str());
+            ImGui::PopTextWrapPos();
+        }
+    }
+
+    // Presets.
+    ImGui::Dummy(ImVec2(0, 10 * S()));
+    const float gap = 12 * S();
+    const float bw = (inner - gap * 2) / 3;
+    for (size_t i = 0; i < Presets().size(); ++i) {
+        const Preset& pr = Presets()[i];
+        bool active = true;
+        for (const auto& [key, v] : pr.values) {
+            const SettingRow* r = FindSetting(link, key);
+            if (!r || std::fabs(r->value - v) > 1e-3f)
+                active = false;
+        }
+        if (i)
+            ImGui::SameLine(0, gap);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const ImVec2 size(bw, g_fonts.base * 3.2f);
+        ImGui::PushID(static_cast<int>(i));
+        const bool clicked = ImGui::InvisibleButton("preset", size);
+        const bool hovered = ImGui::IsItemHovered();
+        ImGui::PopID();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), active ? U32(col::Accent, 0.14f) : U32(ImVec4(1, 1, 1, hovered ? 0.07f : 0.03f)), 12 * S());
+        dl->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), active ? U32(col::Accent, 0.7f) : U32(ImVec4(1, 1, 1, hovered ? 0.25f : 0.1f)), 12 * S(), 0,
+            active ? 2.0f : 1.0f);
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        dl->AddText(ImVec2(p.x + 16 * S(), p.y + 10 * S()), active ? U32(col::Accent) : U32(col::Text), pr.name);
+        ImGui::PopFont();
+        ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.8f);
+        dl->AddText(ImVec2(p.x + 16 * S(), p.y + 10 * S() + g_fonts.base * 1.35f), U32(col::Dim), pr.blurb);
+        ImGui::PopFont();
+        if (clicked && !active)
+            ApplyValues(link, ui, pr.values, std::string("Applied the ") + pr.name + " preset");
+    }
+    EndCard();
+}
+
 void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
 {
+    if (std::strcmp(group, "Picture") == 0) {
+        QuickSetupCard(link, ui, width);
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+    }
     if (std::strcmp(group, "Audio") == 0) {
         LevelsCard(link, ui, width);
         ImGui::Dummy(ImVec2(0, 4 * S()));
     }
     for (SettingRow& r : link.settings) {
         if (r.group == group) {
-            DrawSettingCard(link, r, width);
+            DrawSettingCard(link, ui, r, width);
             ImGui::Dummy(ImVec2(0, 4 * S()));
         }
     }
     ImGui::Dummy(ImVec2(0, 4 * S()));
     if (GhostButton("Reset this page to defaults")) {
+        std::vector<std::pair<std::string, float>> undo;
         for (SettingRow& r : link.settings) {
             if (r.group == group && r.value != r.defaultValue) {
+                undo.emplace_back(r.key, r.value);
                 r.value = r.defaultValue;
                 link.Set(r);
             }
         }
+        if (!undo.empty())
+            ui.Changed(std::string("Reset the ") + group + " page", std::move(undo));
     }
     ImGui::Dummy(ImVec2(0, 10 * S()));
+}
+
+bool StartRestartHelper(DWORD gamePid); // below: restarts SteamVR from a separate process
+
+// The game SteamVR is running right now (pid + exe name), if any.
+DWORD RunningGame(std::string* name)
+{
+    vr::IVRApplications* apps = vr::VRApplications();
+    const uint32_t pid = apps ? apps->GetCurrentSceneProcessId() : 0;
+    if (!pid)
+        return 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W e{ sizeof(e) };
+        for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+            if (e.th32ProcessID == pid) {
+                char buf[MAX_PATH * 2];
+                WideCharToMultiByte(CP_UTF8, 0, e.szExeFile, -1, buf, sizeof(buf), nullptr, nullptr);
+                *name = buf;
+                if (name->size() > 4 && _stricmp(name->c_str() + name->size() - 4, ".exe") == 0)
+                    name->resize(name->size() - 4);
+                break;
+            }
+        }
+        CloseHandle(snap);
+    }
+    // SteamVR's own home / dashboard don't count as a game to warn about.
+    if (name->empty() || _stricmp(name->c_str(), "steamtours") == 0 || _stricmp(name->c_str(), "vrdashboard") == 0)
+        return 0;
+    return pid;
+}
+
+// Floating bars along the bottom of the page: "N changes need a restart" and the Undo toast.
+// They live in their own top-level window, above the page (child windows of the main window
+// can end up drawn under the page's cards).
+void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float contentW)
+{
+    ImGuiIO& io = ImGui::GetIO();
+    const float barH = g_fonts.base * 3.0f, gap = 10 * S();
+    const bool showToast = ImGui::GetTime() - ui.toast.shownAt < 6.0 && !ui.toast.undo.empty();
+    int pending = 0;
+    for (const SettingRow& r : link.settings)
+        pending += r.pending ? 1 : 0;
+    const int bars = (showToast ? 1 : 0) + (pending > 0 ? 1 : 0);
+    if (bars == 0)
+        return;
+    const float total = bars * barH + (bars - 1) * gap;
+    ImGui::SetNextWindowPos(ImVec2(contentX, io.DisplaySize.y - 18 * S() - total));
+    ImGui::SetNextWindowSize(ImVec2(contentW, total));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::Begin("##bars", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+            ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::PopStyleVar();
+    float bottom = total;
+    auto bar = [&](const char* id, const ImVec4& accent, float w) {
+        ImGui::SetCursorPos(ImVec2((contentW - w) * 0.5f, bottom - barH));
+        bottom -= barH + gap;
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.14f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(accent.x, accent.y, accent.z, 0.55f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, barH * 0.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::BeginChild(id, ImVec2(w, barH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    };
+    auto endBar = [] {
+        ImGui::EndChild();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
+    };
+    // Text on the left, one compact button on the right, both centered on the bar.
+    auto row = [&](const char* text, const ImVec4& c, const char* button) {
+        const float w = ImGui::GetWindowWidth();
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.95f);
+        const float th = ImGui::GetTextLineHeight();
+        ImGui::PopFont();
+        ImGui::SetCursorPos(ImVec2(26 * S(), (barH - th) * 0.5f));
+        Text(g_fonts.semibold, g_fonts.base * 0.95f, c, text);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(18 * S(), 6 * S()));
+        const float bw = ImGui::CalcTextSize(button).x + 36 * S();
+        const float bh = ImGui::GetFontSize() + 12 * S();
+        ImGui::SetCursorPos(ImVec2(w - bw - 14 * S(), (barH - bh) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.14f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.28f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.40f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, bh * 0.5f);
+        const bool clicked = ImGui::Button(button);
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(3);
+        return clicked;
+    };
+
+    // Undo toast, for 6 seconds after a change.
+    if (showToast) {
+        bar("##toast", col::Accent, std::min(contentW, 760 * S()));
+        if (row(ui.toast.text.c_str(), col::Text, "Undo")) {
+            for (const auto& [key, old] : ui.toast.undo) {
+                if (SettingRow* r = FindSetting(link, key.c_str())) {
+                    r->value = old;
+                    link.Set(*r);
+                }
+            }
+            ui.toast.undo.clear();
+        }
+        endBar();
+    }
+
+    // Restart-only settings changed since SteamVR started.
+    if (pending > 0) {
+        bar("##restart", col::Accent2, std::min(contentW, 760 * S()));
+        char t[96];
+        snprintf(t, sizeof(t), pending == 1 ? "1 change needs a SteamVR restart" : "%d changes need a SteamVR restart", pending);
+        const bool confirming = ImGui::GetTime() < ui.confirmUntil;
+        if (ui.restarting) {
+            row("Restarting SteamVR... your headset reconnects by itself", col::Accent, "...");
+        } else if (confirming) {
+            const std::string q = "This also closes " + ui.confirmGame + ".";
+            if (row(q.c_str(), col::Warn, "Restart anyway")) {
+                std::string name;
+                ui.restarting = StartRestartHelper(RunningGame(&name));
+                if (!ui.restarting)
+                    link.Command("restart"); // fallback: SteamVR's own restart prompt (on the desktop)
+            }
+        } else if (row(t, col::Text, "Restart SteamVR")) {
+            std::string game;
+            if (RunningGame(&game)) {
+                ui.confirmGame = game; // ask first, here in VR, instead of SteamVR asking on the desktop
+                ui.confirmUntil = ImGui::GetTime() + 8.0;
+            } else {
+                ui.restarting = StartRestartHelper(0);
+                if (!ui.restarting)
+                    link.Command("restart");
+            }
+        }
+        endBar();
+    }
+    ImGui::End();
 }
 
 void DrawPanel(DriverLink& link, Ui& ui)
 {
     ui.Record(link);
+    ui.sys = &link.system;
     link.SetLevelsWanted(std::strcmp(kPages[ui.page], "Audio") == 0); // meters poll fast; only when looked at
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(io.DisplaySize);
     ImGui::Begin("FragmentsVR", nullptr,
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBringToFrontOnFocus);
     const float k = S();
     const ImVec2 D = io.DisplaySize;
     ImDrawList* bg = ImGui::GetWindowDrawList();
@@ -1319,9 +2151,12 @@ void DrawPanel(DriverLink& link, Ui& ui)
         ImGui::Dummy(ImVec2(0, 6 * k));
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Bad, link.lastError.c_str());
     }
-    ImGui::Dummy(ImVec2(0, 24 * k)); // breathing room so the last item's outline never touches the edge
+    // Breathing room at the end; settings pages leave space for the floating Undo / restart bars.
+    ImGui::Dummy(ImVec2(0, (ui.page == 0 ? 24 : 150) * k));
     ImGui::EndChild();
     ImGui::End();
+    DrawBottomBars(link, ui, contentX, contentW);
+    DrawBreakdown(link, ui);
 }
 
 // ---------------------------------------------------------------- shared setup
@@ -1387,6 +2222,47 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
     context->Flush();
 }
 
+// ---------------------------------------------------------------- play space
+
+// SteamVR needs a calibrated play space for our universe (see kUniverseId in the driver):
+// without one it keeps asking for Room Setup and space drag (OVR Advanced Settings) has
+// nothing to move. The Quest already tracks the floor and Guardian, so set up the same
+// thing SteamVR's "Standing only" room setup makes: standing origin = the Quest's own
+// floor origin. SteamVR refuses a space with no boundary at all, so the boundary is a
+// 20 x 20 m square: its walls are always far away and never fade in on top of Guardian,
+// which does the real safety work. Only when no calibration exists; never overwrites one.
+void EnsurePlaySpace()
+{
+    vr::IVRChaperoneSetup* setup = vr::VRChaperoneSetup();
+    if (!setup)
+        return;
+    setup->RevertWorkingCopy(); // load what's saved for the current universe
+    vr::HmdMatrix34_t standing{};
+    if (setup->GetWorkingStandingZeroPoseToRawTrackingPose(&standing)) {
+        Log("play space: already calibrated");
+        return;
+    }
+    const vr::HmdMatrix34_t identity = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
+    vr::HmdMatrix34_t seated = identity;
+    seated.m[1][3] = 1.2f; // seated apps' origin: roughly a seated head height above the floor
+    setup->SetWorkingStandingZeroPoseToRawTrackingPose(&identity);
+    setup->SetWorkingSeatedZeroPoseToRawTrackingPose(&seated);
+    setup->SetWorkingPlayAreaSize(2.0f, 2.0f);
+    const float half = 10.0f, top = 2.4f;
+    const float xs[4] = { -half, half, half, -half }, zs[4] = { -half, -half, half, half };
+    vr::HmdQuad_t walls[4];
+    for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) % 4;
+        walls[i].vCorners[0] = { { xs[i], 0, zs[i] } };
+        walls[i].vCorners[1] = { { xs[i], top, zs[i] } };
+        walls[i].vCorners[2] = { { xs[j], top, zs[j] } };
+        walls[i].vCorners[3] = { { xs[j], 0, zs[j] } };
+    }
+    setup->SetWorkingCollisionBoundsInfo(walls, 4);
+    const bool ok = setup->CommitWorkingCopy(vr::EChaperoneConfigFile_Live);
+    Log("play space: created a standing space with far-away walls (%s)", ok ? "saved" : "commit failed");
+}
+
 // ---------------------------------------------------------------- SteamVR dashboard tab
 
 int RunOverlay()
@@ -1405,6 +2281,7 @@ int RunOverlay()
     vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid, thumbnail = vr::k_ulOverlayHandleInvalid;
     const vr::EVROverlayError created = vr::VROverlay()->CreateDashboardOverlay(kOverlayKey, "FragmentsVR", &overlay, &thumbnail);
     Log("dashboard overlay: %s", vr::VROverlay()->GetOverlayErrorNameFromEnum(created));
+    EnsurePlaySpace();
     if (created != vr::VROverlayError_None)
         return 1;
     vr::VROverlay()->SetOverlayWidthInMeters(overlay, 2.6f);
@@ -1514,14 +2391,43 @@ void FillDemo(DriverLink& link, int step)
         { "headsetIp", "192.168.68.116" }, { "sendFps", std::to_string(89.5f + wobble * 0.6f) },
         { "mbps", std::to_string(144.0f + wobble * 9.0f) }, { "encodeMs", std::to_string(7.6f + wobble * 0.5f) },
         { "trackingHz", std::to_string(90.0f + wobble) }, { "gameAudio", "1" }, { "mic", "1" }, { "eyes", "1" }, { "face", "1" },
-        { "headsetBattery", "73" }, { "headsetCharging", "0" } };
+        { "headsetBattery", "73" }, { "headsetCharging", "0" }, { "wifiLinkMbps", "1201" }, { "wifiMhz", "5220" },
+        { "wifiRssi", "-49" }, { "tuneState", "2" }, { "tuneRun", "1" }, { "tuneMaxOkMbps", "180" }, { "tuneFailedAtMbps", "200" },
+        { "tuneRecommendedMbps", "155" }, { "tuneEncodeMs", "7.9" }, { "tuneRttMs", "4" } };
+    link.system.valid = true;
+    link.system.gpuName = "NVIDIA GeForce RTX 2060 SUPER";
+    // A few fake settings so pages, the restart bar and Undo can be checked without touching real ones.
+    if (link.settings.empty()) {
+        auto row = [](const char* key, const char* group, const char* label, const char* unit, const char* kind, float mn, float mx,
+                       float v, bool live, float def, const char* desc, bool pending) {
+            SettingRow r;
+            r.key = key; r.group = group; r.label = label; r.unit = unit; r.kind = kind;
+            r.min = mn; r.max = mx; r.value = v; r.live = live; r.defaultValue = def; r.description = desc; r.pending = pending;
+            return r;
+        };
+        link.settings = {
+            row("bitrateMbps", "Picture", "Bitrate", "Mbps", "int", 30, 200, 155, true, 150, "More bits = sharper image in motion.", false),
+            row("autoBitrate", "Picture", "Auto bitrate", "", "bool", 0, 1, 1, true, 1, "Drops the bitrate for a moment when Wi-Fi starts losing video.", false),
+            row("foveationDensity", "Picture", "Foveation: center detail", "x", "float", 1, 2, 1.4f, false, 1.3f,
+                "How much extra detail the center of each lens gets compared to the edges.", true),
+        };
+    }
+    link.system.cpu = 23;
+    link.system.ramUsedMb = 14600;
+    link.system.ramTotalMb = 32700;
+    link.system.gpu = 88;
+    link.system.vramUsedMb = 6240;
+    link.system.vramTotalMb = 8192;
+    link.system.procs = { { "VRChat.exe", 1, 9.5f, 4200, 61, 3100 }, { "Discord.exe", 2, 1.2f, 380, 2, 2700 },
+        { "Discord.exe", 3, 0.4f, 210, 0, 2700 }, { "vrserver.exe", 4, 3.1f, 290, 8, 318 }, { "vrcompositor.exe", 5, 2.2f, 180, 14, 260 },
+        { "fvr_settings.exe", 6, 0.3f, 45, 0.5f, 9 }, { "dwm.exe", 7, 0.8f, 120, 4, 640 }, { "chrome.exe", 8, 0.6f, 900, 1, 180 } };
     link.levels = { { "micRms", std::to_string(-22.0f + wobble * 4) }, { "micPeak", std::to_string(-9.0f + wobble * 3) },
         { "gameRms", std::to_string(-16.0f - wobble * 2) }, { "gamePeak", std::to_string(-4.0f - wobble) } };
     ++link.syncs;
     ++link.statsVersion;
 }
 
-int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bool demo)
+int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bool demo, int breakdown)
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -1538,17 +2444,20 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     io.DisplaySize = ImVec2(static_cast<float>(kPanelWidth), static_cast<float>(kPanelHeight));
     Ui ui;
     ui.page = page;
+    ui.breakdown = breakdown;
     LoadLogo(device.Get(), ui);
 
     const bool vr = !demo && InitVr(vr::VRApplication_Background, 1);
     DriverLink link;
     if (demo) {
+        ui.tuneApplied = 1;                                      // show the finder's result
+        ui.Changed("Applied the best settings", { { "bitrateMbps", 150.0f } }); // and an Undo toast
         for (int i = 0; i < 40; ++i) {
             FillDemo(link, i);
             io.DeltaTime = 1.0f / 60.0f;
             RenderTo(context.Get(), panel.rtv.Get(), link, ui);
         }
-    } else if (vr) {
+    } else {
         link.SetWanted(true);
         link.Start();
         // Collect ~5 s of stats so the sparklines have something to show.
@@ -1876,11 +2785,142 @@ int RunVrView(HINSTANCE inst)
     return 0;
 }
 
+// ---------------------------------------------------------------- restart helper
+
+// `fvr_settings.exe --restart-steamvr "<SteamVR folder>"`, started by the panel's Restart
+// button: closes SteamVR the way a user does (closing its status window: a normal shutdown,
+// so SteamVR saves settings), waits for it to exit, then starts it again. The headset app
+// reconnects by itself. Only force-closes if SteamVR is still running after 20 s.
+std::vector<DWORD> FindProcesses(const wchar_t* exe)
+{
+    std::vector<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return pids;
+    PROCESSENTRY32W e{ sizeof(e) };
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
+        if (_wcsicmp(e.szExeFile, exe) == 0)
+            pids.push_back(e.th32ProcessID);
+    CloseHandle(snap);
+    return pids;
+}
+
+// Asks a process to close the way clicking its window's X does, and waits for it to exit.
+bool CloseProcessNormally(DWORD pid, int timeoutMs)
+{
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h)
+        return true; // already gone
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(hwnd, &owner);
+            if (owner == static_cast<DWORD>(lp) && IsWindowVisible(hwnd))
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return TRUE;
+        },
+        static_cast<LPARAM>(pid));
+    const bool exited = WaitForSingleObject(h, timeoutMs) == WAIT_OBJECT_0;
+    CloseHandle(h);
+    return exited;
+}
+
+int RunRestartSteamVr(const std::wstring& steamVrDir, DWORD gamePid)
+{
+    // A running game makes SteamVR ask "this will also quit <game>" on the desktop, where a
+    // headset user can't see it. The user already confirmed in the panel, so close the game
+    // first, normally, and SteamVR then shuts down without asking.
+    if (gamePid) {
+        Log("restart: closing the running game (pid %lu)", gamePid);
+        if (!CloseProcessNormally(gamePid, 15000))
+            Log("restart: the game didn't close in 15 s; SteamVR may ask on the desktop");
+    }
+    Log("restart: closing SteamVR");
+    // Close vrmonitor's visible windows (the SteamVR status window), like the user would.
+    const std::vector<DWORD> monitors = FindProcesses(L"vrmonitor.exe");
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            const auto* pids = reinterpret_cast<const std::vector<DWORD>*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (IsWindowVisible(hwnd) && std::find(pids->begin(), pids->end(), pid) != pids->end())
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&monitors));
+    // Wait for a normal shutdown.
+    for (int i = 0; i < 200 && !FindProcesses(L"vrserver.exe").empty(); ++i)
+        Sleep(100);
+    if (!FindProcesses(L"vrserver.exe").empty()) {
+        Log("restart: SteamVR didn't close in 20 s; closing it forcibly");
+        for (const wchar_t* exe : { L"vrmonitor.exe", L"vrserver.exe", L"vrcompositor.exe", L"vrdashboard.exe", L"vrwebhelper.exe" }) {
+            for (DWORD pid : FindProcesses(exe)) {
+                if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
+                    TerminateProcess(h, 1);
+                    CloseHandle(h);
+                }
+            }
+        }
+        Sleep(1500);
+    }
+    Sleep(1000); // let SteamVR's helpers finish exiting
+    std::wstring exe = steamVrDir + L"\\bin\\win64\\vrstartup.exe";
+    std::wstring cmd = L"\"" + exe + L"\"";
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        Log("restart: couldn't start %ls (%lu)", exe.c_str(), GetLastError());
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    Log("restart: SteamVR started again");
+    return 0;
+}
+
+// Starts the restart helper as its own process (it has to outlive SteamVR and this panel).
+bool StartRestartHelper(DWORD gamePid)
+{
+    char runtime[MAX_PATH * 2] = {};
+    uint32_t needed = 0;
+    if (!vr::VR_GetRuntimePath(runtime, sizeof(runtime), &needed))
+        return false;
+    wchar_t wruntime[MAX_PATH * 2] = {};
+    MultiByteToWideChar(CP_UTF8, 0, runtime, -1, wruntime, MAX_PATH * 2);
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --restart-steamvr \"" + wruntime + L"\"";
+    if (gamePid)
+        cmd += L" --close-pid " + std::to_wstring(gamePid);
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
 {
     const std::wstring a = args ? args : L"";
+    const size_t restart = a.find(L"--restart-steamvr");
+    if (restart != std::wstring::npos) {
+        OpenLog(L"fvr_restart.log");
+        // --restart-steamvr "<SteamVR folder>" [--close-pid N]
+        DWORD gamePid = 0;
+        std::wstring rest = a.substr(restart + 17);
+        const size_t cp = rest.find(L"--close-pid");
+        if (cp != std::wstring::npos) {
+            gamePid = static_cast<DWORD>(_wtoi(rest.c_str() + cp + 11));
+            rest = rest.substr(0, cp);
+        }
+        rest.erase(0, rest.find_first_not_of(L" \""));
+        rest.erase(rest.find_last_not_of(L" \"") + 1);
+        return RunRestartSteamVr(rest, gamePid);
+    }
     if (a.find(L"--vrview") != std::wstring::npos) {
         OpenLog(L"fvr_vrview.log");
         return RunVrView(inst);
@@ -1899,7 +2939,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         if (pp != std::wstring::npos)
             page = std::clamp(_wtoi(a.c_str() + pp + 6), 0, IM_ARRAYSIZE(kPages) - 1);
         const float size = a.find(L"--vr") != std::wstring::npos ? 26.0f : 18.0f;
-        return RunScreenshot(path, page, size, a.find(L"--demo") != std::wstring::npos);
+        const size_t bd = a.find(L"--breakdown");
+        const int breakdown = bd == std::wstring::npos ? -1 : std::clamp(_wtoi(a.c_str() + bd + 11), 0, 3);
+        return RunScreenshot(path, page, size, a.find(L"--demo") != std::wstring::npos, breakdown);
     }
     return RunOverlay();
 }

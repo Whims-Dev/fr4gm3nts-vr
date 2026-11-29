@@ -76,4 +76,7 @@ void RequestPermissions(android_app* app, const std::vector<const char*>& permis
 // Headset battery, 0..1 (false if unknown). No permission needed.
 bool ReadBattery(android_app* app, float* level, bool* charging);
 
+// The current Wi-Fi link: speed (Mbps), frequency (MHz), signal (dBm). False if unknown.
+bool ReadWifi(android_app* app, float* linkMbps, float* frequencyMhz, float* rssiDbm);
+
 } // namespace fvr

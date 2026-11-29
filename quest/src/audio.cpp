@@ -312,6 +312,42 @@ bool ReadBattery(android_app* app, float* level, bool* charging)
     return ok;
 }
 
+bool ReadWifi(android_app* app, float* linkMbps, float* frequencyMhz, float* rssiDbm)
+{
+    JNIEnv* env = Env(app);
+    jobject activity = app->activity->clazz;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID getService = env->GetMethodID(cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    jstring name = env->NewStringUTF("wifi");
+    jobject wifi = env->CallObjectMethod(activity, getService, name);
+    bool ok = false;
+    if (!env->ExceptionCheck() && wifi) {
+        jclass wifiCls = env->GetObjectClass(wifi);
+        jmethodID getInfo = env->GetMethodID(wifiCls, "getConnectionInfo", "()Landroid/net/wifi/WifiInfo;");
+        jobject info = env->CallObjectMethod(wifi, getInfo);
+        if (!env->ExceptionCheck() && info) {
+            jclass infoCls = env->GetObjectClass(info);
+            auto call = [&](const char* method) {
+                jmethodID m = env->GetMethodID(infoCls, method, "()I");
+                return m ? env->CallIntMethod(info, m) : 0;
+            };
+            *linkMbps = static_cast<float>(call("getLinkSpeed"));
+            *frequencyMhz = static_cast<float>(call("getFrequency"));
+            *rssiDbm = static_cast<float>(call("getRssi"));
+            ok = !env->ExceptionCheck() && *linkMbps > 0;
+            env->DeleteLocalRef(infoCls);
+            env->DeleteLocalRef(info);
+        }
+        env->DeleteLocalRef(wifiCls);
+        env->DeleteLocalRef(wifi);
+    }
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    env->DeleteLocalRef(name);
+    env->DeleteLocalRef(cls);
+    return ok;
+}
+
 void RequestPermissions(android_app* app, const std::vector<const char*>& permissions)
 {
     if (permissions.empty())

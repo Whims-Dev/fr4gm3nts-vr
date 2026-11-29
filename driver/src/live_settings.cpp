@@ -21,7 +21,9 @@ const SettingInfo kSettings[] = {
 
     // 200 Mbps is about the most the Quest Pro decodes at 3264x1728@90 without falling behind.
     { Setting::BitrateMbps, "bitrateMbps", "Picture", "Bitrate", "Mbps", SettingInfo::Int, 30.0f, 200.0f, 150.0f, true,
-      "More bits = sharper image in motion. Above ~150 the Quest Pro decoder and Wi-Fi start to struggle." },
+      "More bits = sharper image in motion. Above ~150 the Quest Pro decoder and Wi-Fi start to struggle. With auto bitrate on, this is the most it uses." },
+    { Setting::AutoBitrate, "autoBitrate", "Picture", "Auto bitrate", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, true,
+      "Drops the bitrate for a moment when Wi-Fi starts losing video, instead of stuttering or showing broken blocks, then climbs back." },
     { Setting::Sharpening, "sharpening", "Picture", "Sharpening", "", SettingInfo::Float, 0.0f, 1.0f, 0.25f, true,
       "Crispness added on the headset, like Steam Link's sharpening. Too high looks grainy." },
     { Setting::FoveationDensity, "foveationDensity", "Picture", "Foveation: center detail", "x", SettingInfo::Float, 1.0f, 2.0f, 1.3f, false,
@@ -62,7 +64,7 @@ const SettingInfo kSettings[] = {
       "Turn the controller models left or right (mirrored for the left hand)." },
     { Setting::ControllerRoll, "controllerRoll", "Controllers", "Roll", "deg", SettingInfo::Float, -30.0f, 30.0f, 0.0f, true,
       "Roll the controller models (mirrored for the left hand)." },
-    { Setting::FingerCurl, "fingerCurl", "Controllers", "Finger tracking from touch", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, false,
+    { Setting::FingerCurl, "fingerCurl", "Controllers", "Finger tracking", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, false,
       "Curls your avatar's fingers as you rest them on the buttons and squeeze (VRChat hand poses)." },
 
     { Setting::VrchatFaceOsc, "vrchatFaceOsc", "Face & eyes", "Send eye + face tracking to VRChat", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, true,
@@ -124,8 +126,10 @@ const SettingInfo& LiveSettings::Info(Setting s)
 
 void LiveSettings::Load()
 {
-    for (const SettingInfo& s : kSettings)
+    for (const SettingInfo& s : kSettings) {
         m_values[static_cast<int>(s.id)] = ReadStored(s);
+        m_startup[static_cast<int>(s.id)] = m_values[static_cast<int>(s.id)];
+    }
 }
 
 void LiveSettings::AddListener(Listener l)
@@ -170,10 +174,11 @@ std::string LiveSettings::Describe() const
     std::string out;
     char line[512];
     for (const SettingInfo& s : kSettings) {
-        snprintf(line, sizeof(line), "%s|%s|%s|%s|%s|%g|%g|%g|%d|%g|%s\n", s.key, s.group, s.label, s.unit,
+        const bool pending = !s.live && Get(s.id) != m_startup[static_cast<int>(s.id)];
+        snprintf(line, sizeof(line), "%s|%s|%s|%s|%s|%g|%g|%g|%d|%g|%s|%d\n", s.key, s.group, s.label, s.unit,
             s.kind == SettingInfo::Float ? "float" : s.kind == SettingInfo::Int ? "int" : s.kind == SettingInfo::Bool ? "bool" : "choice",
             s.min, s.max,
-            Get(s.id), s.live ? 1 : 0, s.defaultValue, s.description);
+            Get(s.id), s.live ? 1 : 0, s.defaultValue, s.description, pending ? 1 : 0);
         out += line;
     }
     return out;

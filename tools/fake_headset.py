@@ -15,7 +15,7 @@ import struct
 import threading
 import time
 
-VERSION = 8
+VERSION = 9
 DISCOVERY_PORT = 9943
 
 # struct layouts mirror protocol/fvr_protocol.h (little-endian, packed)

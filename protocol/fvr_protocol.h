@@ -7,9 +7,10 @@
 
 namespace fvr::proto {
 
-inline constexpr uint16_t kVersion = 8; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
+inline constexpr uint16_t kVersion = 9; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
                                          // 7: color + local dimming settings, headset status (battery),
-                                         // 8: per-frame foveation centers (follows the eyes)
+                                         // 8: per-frame foveation centers (follows the eyes),
+                                         // 9: stream feedback (auto bitrate)
 
 inline constexpr uint16_t kDiscoveryPort = 9943; // UDP: headset broadcasts a probe, PC answers
 inline constexpr uint16_t kControlPort = 9944;   // TCP: session setup and control messages
@@ -52,6 +53,7 @@ enum class ControlType : uint16_t
     Haptic = 6,          // PC -> headset, HapticPayload
     HeadsetSettings = 7, // PC -> headset, HeadsetSettings: after StreamConfig and whenever changed
     HeadsetStatus = 8,   // headset -> PC, HeadsetStatus: on connect and every ~30 s
+    StreamFeedback = 9,  // headset -> PC, StreamFeedback: every ~0.5 s while streaming
 };
 
 enum class LocalDimming : uint32_t
@@ -81,6 +83,15 @@ enum HeadsetDebugFlags : uint32_t
     DebugShowFovea = 1 << 0, // outline each frame's sharp (dense) area, circle at its center
 };
 
+// How the video stream is arriving, for the PC's automatic bitrate.
+struct StreamFeedback
+{
+    uint32_t framesOk;   // complete frames since the last feedback
+    uint32_t framesLost; // frames that never arrived whole (Wi-Fi loss)
+    float rttMs;         // control-channel round trip, 0 = unknown
+    uint32_t reserved;
+};
+
 // Battery and similar slow-changing headset state.
 struct HeadsetStatus
 {
@@ -88,6 +99,10 @@ struct HeadsetStatus
     uint8_t headsetCharging;    // 1 = plugged in
     uint8_t reserved[3];
     float controllerBattery[2]; // 0..1, < 0 = unknown ([0] left, [1] right)
+    // The headset's Wi-Fi link (Android WifiManager), 0 = unknown.
+    float wifiLinkMbps;
+    float wifiFrequencyMhz; // ~2400, ~5000 or ~6000
+    float wifiRssiDbm;      // signal strength, e.g. -45 (great) .. -80 (poor)
 };
 
 struct ControlHeader
@@ -386,7 +401,8 @@ static_assert(sizeof(VideoPacketHeader) == 32);
 static_assert(sizeof(Pose) == 52);
 static_assert(sizeof(HapticPayload) == 16);
 static_assert(sizeof(HeadsetSettings) == 32);
-static_assert(sizeof(HeadsetStatus) == 16);
+static_assert(sizeof(HeadsetStatus) == 28);
+static_assert(sizeof(StreamFeedback) == 16);
 static_assert(sizeof(FacePacket) == 120);
 static_assert(sizeof(AudioPacketHeader) == 12);
 static_assert(sizeof(ControllerState) == 76);

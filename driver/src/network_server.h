@@ -30,6 +30,7 @@ public:
         std::function<void(const proto::AudioPacketHeader&, const int16_t*)> onMic; // stream thread
         std::function<void(const proto::FacePacket&)> onFace;                     // stream thread
         std::function<void(const proto::HeadsetStatus&)> onStatus;                // control thread
+        std::function<void(const proto::StreamFeedback&)> onFeedback;             // control thread
     };
 
     bool Start(const proto::StreamConfig& config, Callbacks callbacks);
@@ -93,7 +94,7 @@ private:
     sockaddr_in m_videoPeer{};
     bool m_haveVideoPeer = false;
     std::string m_clientName;
-    proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f } }; // under m_peerMutex
+    proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f }; // under m_peerMutex
 
     std::atomic<uint32_t> m_frameIndex{ 0 };
     std::vector<uint8_t> m_packet;

@@ -1,4 +1,4 @@
-# FragmentsVR protocol (version 8)
+# FragmentsVR protocol (version 9)
 
 The byte layout lives in [`protocol/fvr_protocol.h`](../protocol/fvr_protocol.h), which both the
 PC driver and the Quest app compile. This page explains the flow. All values are
@@ -46,7 +46,8 @@ are ignored, so either side can add messages.
 | `Ping` / `Pong` | either way | clock offset and round trip |
 | `Haptic` | PC to headset | a game asked a controller to vibrate |
 | `HeadsetSettings` | PC to headset | after StreamConfig and on every change |
-| `HeadsetStatus` | headset to PC | battery level and charging |
+| `HeadsetStatus` | headset to PC | battery level and charging, Wi-Fi link speed / band / signal |
+| `StreamFeedback` | headset to PC | frames received / lost every ~0.5 s, for auto bitrate |
 
 **HeadsetSettings** are the settings the headset applies itself; the PC (settings panel)
 owns them and the headset just follows: sharpening, the color controls (gamma,

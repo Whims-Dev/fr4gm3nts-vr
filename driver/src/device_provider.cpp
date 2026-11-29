@@ -1,4 +1,4 @@
-﻿#include "device_provider.h"
+#include "device_provider.h"
 
 #include "audio_bridge.h"
 #include "controller_device.h"
@@ -97,6 +97,7 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
             m_osc->OnFace(f);
     };
     cb.onStatus = [hmd](const proto::HeadsetStatus& s) { hmd->OnHeadsetStatus(s); };
+    cb.onFeedback = [this](const proto::StreamFeedback& fb) { OnStreamFeedback(fb); };
     cb.onDisconnect = [hmd, left, right] {
         hmd->OnHeadsetDisconnected();
         left->MarkDisconnected();
@@ -121,7 +122,17 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
         AudioBridge* audio = m_audio.get();
         VrchatOsc* osc = m_osc.get();
         m_hmd->SetLevelsProvider([audio] { return audio->LevelLines(); });
-        m_hmd->SetStatsProvider([net, audio, osc] { return net->StatsLines() + audio->StatsLines() + osc->StatsLines(); });
+        m_hmd->SetCommandHandler([this](const std::string& cmd) { return HandleCommand(cmd); });
+        m_hmd->SetStatsProvider([this, net, audio, osc] {
+            uint32_t target;
+            {
+                std::lock_guard l(m_autoRate.mutex);
+                target = m_autoRate.currentMbps;
+            }
+            char b[96];
+            snprintf(b, sizeof(b), "autoBitrate=%d\nbitrateTargetMbps=%u\nbitrateMaxMbps=%.0f\n", m_settings->Get(Setting::AutoBitrate) > 0.5f ? 1 : 0, target, m_settings->Get(Setting::BitrateMbps));
+            return net->StatsLines() + audio->StatsLines() + osc->StatsLines() + b + TuneLines();
+        });
         m_hmd->SetStatusProvider([net, audio, osc] {
             return net->StatusLine() + "\n" + audio->StatusLine() + "\n" + osc->StatusLine();
         });
@@ -161,7 +172,8 @@ void DeviceProvider::ApplySetting(Setting s, float v)
             m_audio->SetGameVolume(v / 100.0f);
         break;
     case Setting::BitrateMbps:
-        m_sink->SetBitrate(static_cast<uint32_t>(v) * 1'000'000u);
+    case Setting::AutoBitrate:
+        ResetAutoRate(); // a new maximum, or auto switched: start from the full bitrate
         break;
     case Setting::Sharpening:
     case Setting::LocalDimming:
@@ -261,6 +273,148 @@ proto::StreamConfig DeviceProvider::BuildStreamConfig()
         s.foveation[0].encStartX, s.foveation[0].encEndX, s.foveation[0].srcStartY, s.foveation[0].srcEndY,
         s.foveation[0].encStartY, s.foveation[0].encEndY);
     return s;
+}
+
+void DeviceProvider::ResetAutoRate()
+{
+    const uint32_t max = static_cast<uint32_t>(m_settings->Get(Setting::BitrateMbps));
+    {
+        std::lock_guard l(m_autoRate.mutex);
+        m_autoRate.currentMbps = max;
+        m_autoRate.lastLoss = m_autoRate.lastRaise = -1e9;
+    }
+    m_sink->SetBitrate(max * 1'000'000u);
+}
+
+namespace {
+const uint32_t kTuneSteps[] = { 60, 90, 120, 150, 180, 200 }; // Mbps, ~2 s each
+constexpr int kTunePeriodsPerStep = 4; // feedback arrives every 0.5 s; the first one settles
+}
+
+std::string DeviceProvider::HandleCommand(const std::string& cmd)
+{
+    if (cmd == "restart") {
+        // SteamVR's own restart flow (it asks the user and restarts cleanly).
+        vr::VRServerDriverHost()->RequestRestart("FragmentsVR settings changed: restart SteamVR to apply them.", "", "", "");
+        return "ok";
+    }
+    if (cmd == "tune start") {
+        std::lock_guard l(m_tune.mutex);
+        if (!m_network || !m_network->HasClient()) {
+            m_tune.state = 3;
+            return "error: no headset connected";
+        }
+        m_tune.state = 1;
+        m_tune.step = m_tune.period = 0;
+        m_tune.lostInStep = m_tune.okInStep = 0;
+        m_tune.maxOkMbps = m_tune.failedAtMbps = 0;
+        m_tune.encodeMsSum = 0;
+        m_tune.encodeSamples = 0;
+        m_tune.recommendedMbps = 0;
+        m_sink->SetBitrate(kTuneSteps[0] * 1'000'000u);
+        Log("connection test: starting at %u Mbps", kTuneSteps[0]);
+        return "ok";
+    }
+    return {};
+}
+
+bool DeviceProvider::TuneFeedback(const proto::StreamFeedback& fb)
+{
+    std::lock_guard l(m_tune.mutex);
+    if (m_tune.state != 1)
+        return false;
+    if (fb.rttMs > 0)
+        m_tune.rttMs = fb.rttMs;
+    const double enc = m_sink->LastEncodeMs();
+    if (enc > 0) {
+        m_tune.encodeMsSum += enc;
+        ++m_tune.encodeSamples;
+    }
+    if (m_tune.period++ > 0) { // the first half second after a change just settles
+        m_tune.lostInStep += fb.framesLost;
+        m_tune.okInStep += fb.framesOk;
+    }
+    if (m_tune.period < kTunePeriodsPerStep)
+        return true;
+
+    const uint32_t mbps = kTuneSteps[m_tune.step];
+    const uint32_t max = static_cast<uint32_t>(m_settings->Get(Setting::BitrateMbps)); // the slider's limit
+    // Pass = nothing lost and the headset kept decoding at ~full rate (3 x 0.5 s windows).
+    const bool pass = m_tune.lostInStep == 0 && m_tune.okInStep >= 120;
+    Log("connection test: %u Mbps %s (%u lost, %u ok)", mbps, pass ? "ok" : "failed", m_tune.lostInStep, m_tune.okInStep);
+    if (pass)
+        m_tune.maxOkMbps = mbps;
+    else
+        m_tune.failedAtMbps = mbps;
+    const bool last = m_tune.step + 1 >= static_cast<int>(std::size(kTuneSteps));
+    if (!pass || last) {
+        // Leave headroom below what held up: busy moments and other Wi-Fi users vary.
+        const uint32_t best = m_tune.maxOkMbps ? m_tune.maxOkMbps : 40;
+        uint32_t rec = pass && last ? best * 9 / 10 : best * 85 / 100;
+        rec = std::clamp<uint32_t>((rec + 2) / 5 * 5, 40, 200);
+        m_tune.recommendedMbps = rec;
+        m_tune.state = 2;
+        ++m_tune.run;
+        Log("connection test: done, recommending %u Mbps", rec);
+        m_sink->SetBitrate(std::min(rec, max) * 1'000'000u); // until the panel applies it
+        return true;
+    }
+    ++m_tune.step;
+    m_tune.period = 0;
+    m_tune.lostInStep = m_tune.okInStep = 0;
+    m_sink->SetBitrate(kTuneSteps[m_tune.step] * 1'000'000u);
+    return true;
+}
+
+std::string DeviceProvider::TuneLines()
+{
+    std::lock_guard l(m_tune.mutex);
+    const int stepsTotal = static_cast<int>(std::size(kTuneSteps));
+    const float progress = m_tune.state == 1
+        ? (m_tune.step + std::min(m_tune.period, kTunePeriodsPerStep) / float(kTunePeriodsPerStep)) / stepsTotal
+        : m_tune.state == 2 ? 1.0f : 0.0f;
+    char b[320];
+    snprintf(b, sizeof(b),
+        "tuneState=%d\ntuneRun=%d\ntuneProgress=%.2f\ntuneStepMbps=%u\ntuneMaxOkMbps=%u\ntuneFailedAtMbps=%u\n"
+        "tuneRecommendedMbps=%u\ntuneEncodeMs=%.1f\ntuneRttMs=%.1f\n",
+        m_tune.state, m_tune.run, progress, m_tune.state == 1 ? kTuneSteps[m_tune.step] : 0u, m_tune.maxOkMbps,
+        m_tune.failedAtMbps, m_tune.recommendedMbps, m_tune.encodeSamples ? m_tune.encodeMsSum / m_tune.encodeSamples : 0.0,
+        m_tune.rttMs);
+    return b;
+}
+
+void DeviceProvider::OnStreamFeedback(const proto::StreamFeedback& fb)
+{
+    if (TuneFeedback(fb))
+        return; // a connection test is steering the bitrate
+    if (m_settings->Get(Setting::AutoBitrate) < 0.5f)
+        return;
+    const uint32_t max = static_cast<uint32_t>(m_settings->Get(Setting::BitrateMbps));
+    const uint32_t floor = std::max(20u, max * 2 / 5); // never below 40% of the maximum
+    const double now = VsyncClock::Now();
+    uint32_t next;
+    {
+        std::lock_guard l(m_autoRate.mutex);
+        uint32_t& cur = m_autoRate.currentMbps;
+        if (cur == 0 || cur > max)
+            cur = max;
+        next = cur;
+        if (fb.framesLost > 0) {
+            // Losing frames: Wi-Fi can't carry this much right now. Back off quickly,
+            // at most once a second so one burst doesn't drive it to the floor.
+            if (now - m_autoRate.lastLoss > 1.0)
+                next = std::max(floor, cur * 4 / 5);
+            m_autoRate.lastLoss = now;
+        } else if (now - m_autoRate.lastLoss > 3.0 && now - m_autoRate.lastRaise > 1.0 && cur < max) {
+            next = std::min(max, cur + std::max(1u, max / 20)); // clean for 3 s: creep back up
+            m_autoRate.lastRaise = now;
+        }
+        if (next == cur)
+            return;
+        cur = next;
+    }
+    Log("auto bitrate: %u Mbps (%u lost, %u ok in the last report)", next, fb.framesLost, fb.framesOk);
+    m_sink->SetBitrate(next * 1'000'000u);
 }
 
 void DeviceProvider::UpdateFoveation()

@@ -64,6 +64,8 @@ public:
     void SetStatusProvider(std::function<std::string()> provider) { m_statusProvider = std::move(provider); }
     void SetStatsProvider(std::function<std::string()> provider) { m_statsProvider = std::move(provider); }
     void SetLevelsProvider(std::function<std::string()> provider) { m_levelsProvider = std::move(provider); }
+    // Anything else the panel sends ("restart", "tune start", ...); returns the reply.
+    void SetCommandHandler(std::function<std::string(const std::string&)> handler) { m_commandHandler = std::move(handler); }
 
     // ITrackedDeviceServerDriver
     vr::EVRInitError Activate(uint32_t objectId) override;
@@ -138,6 +140,7 @@ private:
     std::function<std::string()> m_statusProvider;
     std::function<std::string()> m_statsProvider;
     std::function<std::string()> m_levelsProvider;
+    std::function<std::string(const std::string&)> m_commandHandler;
     LiveSettings* m_liveSettings = nullptr;
     std::string m_audioPlayback;
     std::string m_audioRecording;

@@ -240,6 +240,17 @@ vr::EVRInitError HmdDevice::Activate(uint32_t objectId)
     props->SetBoolProperty(c, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, true);
     props->SetBoolProperty(c, vr::Prop_DisplayAllowNightMode_Bool, false);
     props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, true); // values arrive with HeadsetStatus
+    props->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+    // Status-window icons: SteamVR's own Quest headset pictures from its Oculus driver
+    // (without these it draws a plain "H").
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String, "{oculus}/icons/quest_headset_off.png");
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String, "{oculus}/icons/quest_headset_searching.gif");
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearchingAlert_String, "{oculus}/icons/quest_headset_alert_searching.gif");
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String, "{oculus}/icons/quest_headset_ready.png");
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReadyAlert_String, "{oculus}/icons/quest_headset_ready_alert.png");
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceNotReady_String, "{oculus}/icons/quest_headset_error.png");
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceStandby_String, "{oculus}/icons/quest_headset_standby.png");
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceAlertLow_String, "{oculus}/icons/quest_headset_ready_alert.png");
     props->SetUint64Property(c, vr::Prop_GraphicsAdapterLuid_Uint64, m_sink->AdapterLuid());
     if (!m_audioPlayback.empty())
         props->SetStringProperty(c, vr::Prop_Audio_DefaultPlaybackDeviceId_String, m_audioPlayback.c_str());
@@ -313,6 +324,8 @@ void HmdDevice::DebugRequest(const char* request, char* response, uint32_t respo
         if (req.size() > 7)
             seconds = std::atof(req.c_str() + 7);
         reply = m_sink->StartRecording(seconds > 0 ? seconds : 5.0);
+    } else if (m_commandHandler && !(reply = m_commandHandler(req)).empty()) {
+        // handled by the device provider (restart, tune, ...)
     } else {
         reply = "unknown command; try: status | keyframe | record <seconds>";
     }

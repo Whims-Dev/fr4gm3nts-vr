@@ -26,7 +26,7 @@ add_executable(fvr_settings WIN32
 target_include_directories(fvr_settings SYSTEM PRIVATE
     ${FRAGMENTS_THIRD_PARTY}/openvr/headers ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(fvr_settings PRIVATE d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32
+target_link_libraries(fvr_settings PRIVATE d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh
     ${FRAGMENTS_THIRD_PARTY}/openvr/lib/win64/openvr_api.lib)
 set(FVR_SETTINGS_DIR ${FRAGMENTS_DRIVER_PACKAGE}/bin/win64)
 set_target_properties(fvr_settings PROPERTIES

@@ -64,6 +64,7 @@ public:
 
     // key=value lines for the settings panel (latest ~2 s window).
     std::string StatsLines();
+    double LastEncodeMs(); // average over the latest ~2 s window
 
     // Direct mode: the compositor draws each frame into a free encoder slot texture
     // (RGBA8, width x height), then hands it over with the matching tracking timestamp.

@@ -1,4 +1,4 @@
-﻿// FragmentsVR for Quest: open the app, it finds the PC, and SteamVR appears.
+// FragmentsVR for Quest: open the app, it finds the PC, and SteamVR appears.
 //
 // Every display frame:
 //   1. ask OpenXR where the head will be, send that pose to the PC
@@ -195,7 +195,8 @@ void App::SendStatusIfDue()
     if (now - m_lastStatusTime < 30.0 || m_net.GetState() == NetClient::State::Searching)
         return;
     m_lastStatusTime = now;
-    proto::HeadsetStatus status{ -1.0f, 0, {}, { -1.0f, -1.0f } };
+    proto::HeadsetStatus status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f };
+    ReadWifi(m_app, &status.wifiLinkMbps, &status.wifiFrequencyMhz, &status.wifiRssiDbm);
     float level = 0.0f;
     bool charging = false;
     if (ReadBattery(m_app, &level, &charging)) {

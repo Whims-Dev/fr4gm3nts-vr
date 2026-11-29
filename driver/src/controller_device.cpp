@@ -2,62 +2,14 @@
 
 #include "hand_skeleton.h"
 #include "log.h"
+#include "pose_math.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace fvr {
 
-namespace {
-
-vr::DriverPose_t DisconnectedPose()
-{
-    vr::DriverPose_t p{};
-    p.qWorldFromDriverRotation = { 1, 0, 0, 0 };
-    p.qDriverFromHeadRotation = { 1, 0, 0, 0 };
-    p.qRotation = { 1, 0, 0, 0 };
-    p.poseIsValid = false;
-    p.deviceIsConnected = false;
-    p.result = vr::TrackingResult_Uninitialized;
-    return p;
-}
-
-// Euler degrees (pitch about X, yaw about Y, roll about Z) -> quaternion (w, x, y, z).
-vr::HmdQuaternion_t FromEulerDegrees(float pitch, float yaw, float roll)
-{
-    const float d = 3.14159265f / 360.0f; // degrees -> half-angle radians
-    const float cx = std::cos(pitch * d), sx = std::sin(pitch * d);
-    const float cy = std::cos(yaw * d), sy = std::sin(yaw * d);
-    const float cz = std::cos(roll * d), sz = std::sin(roll * d);
-    // yaw * pitch * roll
-    return {
-        cy * cx * cz + sy * sx * sz,
-        cy * sx * cz + sy * cx * sz,
-        sy * cx * cz - cy * sx * sz,
-        cy * cx * sz - sy * sx * cz,
-    };
-}
-
-vr::HmdQuaternion_t Multiply(const vr::HmdQuaternion_t& a, const vr::HmdQuaternion_t& b)
-{
-    return {
-        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    };
-}
-
-vr::HmdVector3_t Rotate(const vr::HmdQuaternion_t& q, const float v[3])
-{
-    // v' = v + 2w(u x v) + 2 u x (u x v), u = (x, y, z)
-    const double ux = q.x, uy = q.y, uz = q.z, w = q.w;
-    const double tx = 2 * (uy * v[2] - uz * v[1]), ty = 2 * (uz * v[0] - ux * v[2]), tz = 2 * (ux * v[1] - uy * v[0]);
-    return { { static_cast<float>(v[0] + w * tx + (uy * tz - uz * ty)),
-        static_cast<float>(v[1] + w * ty + (uz * tx - ux * tz)),
-        static_cast<float>(v[2] + w * tz + (ux * ty - uy * tx)) } };
-}
-
-} // namespace
+using namespace posemath;
 
 ControllerDevice::ControllerDevice(int hand, const Config& config, const LiveSettings* settings)
     : m_hand(hand), m_config(config), m_settings(settings), m_serial(hand == 0 ? "FRAGMENTS-LEFT" : "FRAGMENTS-RIGHT")
@@ -85,6 +37,18 @@ vr::EVRInitError ControllerDevice::Activate(uint32_t objectId)
         left ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
     props->SetBoolProperty(c, vr::Prop_DeviceIsWireless_Bool, true);
     props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+    props->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+    // Status-window icons: the Rift S Touch pictures from SteamVR's Oculus driver, the
+    // closest match to Quest Pro controllers (without these it draws a plain "C").
+    const std::string icon = std::string("{oculus}/icons/rifts_") + (left ? "left" : "right") + "_controller_";
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String, (icon + "off.png").c_str());
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String, (icon + "searching.gif").c_str());
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearchingAlert_String, (icon + "searching_alert.gif").c_str());
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String, (icon + "ready.png").c_str());
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReadyAlert_String, (icon + "ready_alert.png").c_str());
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceNotReady_String, (icon + "error.png").c_str());
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceStandby_String, (icon + "off.png").c_str());
+    props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceAlertLow_String, (icon + "ready_low.png").c_str());
 
     vr::IVRDriverInput* input = vr::VRDriverInput();
     auto boolean = [&](Bool id, const char* path) { input->CreateBooleanComponent(c, path, &m_bools[id]); };
@@ -118,6 +82,8 @@ vr::EVRInitError ControllerDevice::Activate(uint32_t objectId)
         }
     }
 
+    // Start disconnected: SteamVR counts a new device as connected until told otherwise.
+    vr::VRServerDriverHost()->TrackedDevicePoseUpdated(objectId, m_lastPose, sizeof(m_lastPose));
     Log("%s controller active", left ? "left" : "right");
     return vr::VRInitError_None;
 }
@@ -141,6 +107,7 @@ void ControllerDevice::Update(const proto::ControllerState& s)
     if (m_objectId == vr::k_unTrackedDeviceIndexInvalid)
         return;
     if (!(s.flags & proto::ControllerActive)) {
+        // Put down, asleep or off.
         MarkDisconnected();
         return;
     }
