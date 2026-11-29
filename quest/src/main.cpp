@@ -146,6 +146,7 @@ private:
     bool m_hasPerfSettings = false;
     bool m_hasThreadSettings = false;
     bool m_hasBatteryState = false; // XR_EXT_interaction_profile_battery_state_display
+    int m_compositorFilter = 2;     // 0 none, 1 sharpening, 2 super sampling + sharpening
     void RequestPerformance();
     double m_lastStatusTime = -1e9;
     void SendStatusIfDue();
@@ -260,6 +261,21 @@ void App::CheckCaptureRequest()
 {
     if (m_captureDir.empty() || (m_frameCount % 30) != 0)
         return;
+    // Testing switch for the compositor's own filters (see EndFrame): a file holding
+    // 0 = none, 1 = sharpening only, 2 = super sampling + sharpening (the default).
+    if (m_frameCount % 180 == 0) {
+        int mode = 2;
+        if (FILE* f = fopen((m_captureDir + "/compositor_filter").c_str(), "r")) {
+            if (fscanf(f, "%d", &mode) != 1)
+                mode = 2;
+            fclose(f);
+        }
+        mode = std::clamp(mode, 0, 2);
+        if (mode != m_compositorFilter) {
+            m_compositorFilter = mode;
+            LOGI("compositor filter: %s", mode == 0 ? "none" : mode == 1 ? "sharpening" : "super sampling + sharpening");
+        }
+    }
     const std::string req = m_captureDir + "/capture_request";
     if (access(req.c_str(), F_OK) == 0) {
         unlink(req.c_str());
@@ -811,9 +827,9 @@ void App::RenderFrame()
         // The compositor resamples our image through the lens correction onto the panels.
         // By default that softens fine detail; ask for its high-quality filter + sharpening.
         static XrCompositionLayerSettingsFB settings{ XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB };
-        settings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
-                              XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
-        if (m_hasLayerSettings && m_haveVideo)
+        settings.layerFlags = (m_compositorFilter >= 2 ? XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB : 0) |
+                              (m_compositorFilter >= 1 ? XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB : 0);
+        if (m_hasLayerSettings && m_haveVideo && settings.layerFlags)
             layer.next = &settings;
         if (headValid || m_haveVideo)
             layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));

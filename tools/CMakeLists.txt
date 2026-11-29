@@ -24,6 +24,7 @@ add_executable(fvr_settings WIN32
     fvr_settings/main.cpp
     fvr_settings/addons.cpp
     fvr_settings/media.cpp
+    fvr_settings/perf.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp

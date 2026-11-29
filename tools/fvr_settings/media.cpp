@@ -103,14 +103,28 @@ void Player::Run()
         try {
             if (!manager)
                 manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-            if (const auto session = manager.GetCurrentSession()) {
+            const auto session = manager.GetCurrentSession();
+            if (!session && !commands.empty() && log)
+                log("media: button pressed, but Windows reports nothing playing");
+            if (session) {
                 for (const Command c : commands) {
-                    if (c == Command::Previous)
-                        session.TrySkipPreviousAsync().get();
-                    else if (c == Command::Next)
-                        session.TrySkipNextAsync().get();
-                    else
-                        session.TryTogglePlayPauseAsync().get();
+                    const char* name = c == Command::Previous ? "previous" : c == Command::Next ? "next" : "play/pause";
+                    bool ok = false;
+                    try {
+                        if (c == Command::Previous)
+                            ok = session.TrySkipPreviousAsync().get();
+                        else if (c == Command::Next)
+                            ok = session.TrySkipNextAsync().get();
+                        else
+                            ok = session.TryTogglePlayPauseAsync().get();
+                    } catch (const winrt::hresult_error& e) {
+                        if (log)
+                            log(std::string("media: ") + name + " failed: " + winrt::to_string(e.message()));
+                        continue;
+                    }
+                    if (log)
+                        log(std::string("media: ") + name + " to " + Utf8(session.SourceAppUserModelId()) +
+                            (ok ? ": done" : ": the app refused"));
                 }
                 const auto props = session.TryGetMediaPropertiesAsync().get();
                 const auto playback = session.GetPlaybackInfo();
@@ -126,9 +140,21 @@ void Player::Run()
                 np.canNext = controls.IsNextEnabled();
                 np.canPlayPause = controls.IsPlayPauseToggleEnabled() || controls.IsPlayEnabled() || controls.IsPauseEnabled();
             }
-        } catch (...) {
+        } catch (const winrt::hresult_error& e) {
+            if (log)
+                log("media: Windows' media sessions failed: " + winrt::to_string(e.message()));
             manager = nullptr; // try again next time (e.g. the media service restarted)
+        } catch (...) {
+            if (log)
+                log("media: Windows' media sessions failed");
+            manager = nullptr;
         }
+        if (log && (np.available != m_now.available || np.title != m_now.title || np.playing != m_now.playing ||
+                       np.canPrevious != m_now.canPrevious || np.canNext != m_now.canNext || np.canPlayPause != m_now.canPlayPause))
+            log(np.available ? "media: " + np.app + " - \"" + np.title + "\" " + (np.playing ? "playing" : "paused") +
+                                   ", buttons: previous " + (np.canPrevious ? "yes" : "no") + ", play/pause " +
+                                   (np.canPlayPause ? "yes" : "no") + ", next " + (np.canNext ? "yes" : "no")
+                             : std::string("media: nothing playing"));
         std::lock_guard l(m_mutex);
         if (!(np == m_now)) {
             m_now = np;

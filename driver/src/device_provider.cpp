@@ -318,9 +318,11 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
     if (cmd == "grips") {
         // The panel reads these to let you grab its wrist display: overlay apps don't get
         // controller input while the SteamVR menu has it.
+        // Then the triggers, for pressing the wrist watch's buttons.
         char b[64];
-        snprintf(b, sizeof(b), "%.2f %.2f", m_controllers[0] ? m_controllers[0]->GripValue() : 0.0f,
-            m_controllers[1] ? m_controllers[1]->GripValue() : 0.0f);
+        snprintf(b, sizeof(b), "%.2f %.2f %.2f %.2f", m_controllers[0] ? m_controllers[0]->GripValue() : 0.0f,
+            m_controllers[1] ? m_controllers[1]->GripValue() : 0.0f, m_controllers[0] ? m_controllers[0]->TriggerValue() : 0.0f,
+            m_controllers[1] ? m_controllers[1]->TriggerValue() : 0.0f);
         return b;
     }
     if (cmd.rfind("buzz ", 0) == 0) {

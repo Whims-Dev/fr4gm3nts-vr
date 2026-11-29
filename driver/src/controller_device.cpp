@@ -115,6 +115,7 @@ void ControllerDevice::MarkDisconnected()
 void ControllerDevice::Update(const proto::ControllerState& s)
 {
     m_grip = s.grip;
+    m_trigger = s.trigger;
     if (m_objectId == vr::k_unTrackedDeviceIndexInvalid)
         return;
     if (!(s.flags & proto::ControllerActive)) {

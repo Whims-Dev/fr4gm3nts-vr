@@ -23,6 +23,7 @@
 
 #include "addons.h"
 #include "media.h"
+#include "perf.h"
 
 #include <openvr.h>
 
@@ -71,6 +72,8 @@ void Log(const char* fmt, ...)
 {
     if (!g_log)
         return;
+    static std::mutex mutex; // the media thread logs too: keep lines whole
+    std::lock_guard lock(mutex);
     SYSTEMTIME t;
     GetLocalTime(&t);
     fprintf(g_log, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
@@ -103,6 +106,13 @@ constexpr char kOverlayKey[] = "fragmentsvr.settings";
 constexpr int kHudWidth = 640;
 constexpr int kHudHeight = 880;    // the watch on top, add-on content below it (see DrawHudWindow)
 constexpr float kHudAnchorY = 230; // the first card's center: the point placed on your wrist
+// The watch's performance card: its own small overlay above the watch, drawn in the same
+// ImGui frame off to the side (inside the panel's display, where ImGui draws it).
+constexpr float kStatsX = 700.0f;
+constexpr int kStatsWidth = 640;
+constexpr int kStatsHeight = 400;
+constexpr char kStatsKey[] = "fragmentsvr.stats";
+constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
 constexpr char kHudKey[] = "fragmentsvr.hud";
 
@@ -730,6 +740,7 @@ struct WristSettings
     bool media = true;
     bool batteries = true;
     bool lookToShow = true; // fade in only while you look at it
+    bool stats = false;     // the performance card is open (its button on the watch)
     // Placed by grabbing it (see RunOverlay): the full pose relative to the controller,
     // used instead of along/up/side/tilt.
     bool custom = false;
@@ -792,10 +803,18 @@ struct Ui
         std::vector<Battery> batteries;
     } watch;
     media::Player* player = nullptr;
-    // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next);
-    // zero-size when not shown. watchHover/watchPress: which one a fingertip is on.
-    ImVec4 watchButtons[3] = {};
+    // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
+    // stats); zero-size when not shown. watchHover/watchPress: which one the pointer is on.
+    ImVec4 watchButtons[4] = {};
+    perf::Stats perf;                   // the performance card's numbers
+    ImDrawList* statsList = nullptr;    // this frame's performance card (see DrawStatsWindow)
     int watchHover = -1, watchPress = -1;
+    // Where the other controller's tip lines up with the wrist display (pixels) and how far
+    // in front of it (meters), while it's close: drawn as a pointer dot.
+    ImVec4 hudCards[2] = {}; // the wrist display's cards this frame (watch, add-ons), in pixels
+    bool cursorOn = false;
+    ImVec2 cursor{};
+    float cursorDepth = 0;
     const SystemSnapshot& system() const
     {
         static const SystemSnapshot none;
@@ -2497,12 +2516,13 @@ void DrawHudCard(ImDrawList* dl, ImVec2 a, ImVec2 b, const Ui& ui)
     const float radius = 30.0f;
     for (int i = 1; i <= 5; ++i) {
         const float g = 2.0f * i;
-        dl->AddRect(ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), U32(edgeColor, 0.10f * (6 - i) / 5), radius + g, 0, 2.5f);
+        dl->AddRect(ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), U32(edgeColor, 0.03f * (6 - i) / 5), radius + g, 0, 2.5f);
     }
-    dl->AddRectFilled(a, b, U32(ImVec4(0.035f, 0.04f, 0.055f, 0.96f)), radius);
-    dl->AddRect(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x - 4, b.y - 4), U32(ImVec4(1, 1, 1, 0.035f)), radius - 4, 0, 1.5f);
-    const float edge = ui.wristGrabbed ? 1.0f : ui.wristHot ? 0.9f : 0.45f;
-    dl->AddRect(a, b, U32(edgeColor, edge), radius, 0, ui.wristHot || ui.wristGrabbed ? 5.0f : 2.0f);
+    dl->AddRectFilled(a, b, U32(ImVec4(0.035f, 0.04f, 0.055f, 0.78f)), radius); // see-through, like glass
+    dl->AddRect(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x - 4, b.y - 4), U32(ImVec4(1, 1, 1, 0.03f)), radius - 4, 0, 1.5f);
+    // Grabbable (SteamVR menu open, other hand close) / held: a soft brighten, not a bold line.
+    const float edge = ui.wristGrabbed ? 0.7f : ui.wristHot ? 0.4f : 0.14f;
+    dl->AddRect(a, b, U32(edgeColor, edge), radius, 0, ui.wristGrabbed ? 2.5f : ui.wristHot ? 2.0f : 1.2f);
     const float cx = (a.x + b.x) * 0.5f, nw = 90.0f;
     dl->AddRectFilledMultiColor(ImVec2(cx - nw, a.y - 1.5f), ImVec2(cx, a.y + 1.5f), U32(col::Accent, 0), U32(col::Accent), U32(col::Accent),
         U32(col::Accent, 0));
@@ -2607,6 +2627,24 @@ float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     y += ds.y * 0.85f;
     for (ImVec4& b : ui.watchButtons)
         b = ImVec4(0, 0, 0, 0);
+    {
+        // The performance card's button, at the time row's right end: bars, lit while open.
+        const float r = 27;
+        const ImVec2 c(p.x + width - r, (p.y + y) * 0.5f);
+        ui.watchButtons[3] = ImVec4(c.x - r, c.y - r, c.x + r, c.y + r);
+        if (dl) {
+            const bool open = ui.wrist.stats, hover = ui.watchHover == 3, pressed = ui.watchPress == 3;
+            const ImVec4 tint = open ? col::Accent : col::Text;
+            dl->AddCircleFilled(c, r, U32(tint, pressed ? 0.4f : open ? 0.2f : hover ? 0.14f : 0.06f), 40);
+            dl->AddCircle(c, r, U32(tint, hover || pressed ? 0.9f : 0.45f), 40, hover || pressed ? 3.0f : 1.8f);
+            const float bw = 5, gap = 4, base = c.y + 9;
+            const float heights[3] = { 8, 18, 12 };
+            for (int i = 0; i < 3; ++i) {
+                const float x0 = c.x - (3 * bw + 2 * gap) * 0.5f + i * (bw + gap);
+                dl->AddRectFilled(ImVec2(x0, base - heights[i]), ImVec2(x0 + bw, base), U32(tint), 1.5f);
+            }
+        }
+    }
 
     // What's playing, with previous / play-pause / next.
     if (ui.wrist.media && w.media.available) {
@@ -2703,6 +2741,7 @@ float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
 void DrawHudWindow(Ui& ui)
 {
     ui.hudList = nullptr;
+    ui.hudCards[0] = ui.hudCards[1] = ImVec4(0, 0, 0, 0);
     const HudGroups groups = WristContent(ui);
     const bool watch = ui.wrist.watch;
     if (groups.empty() && !watch) {
@@ -2717,7 +2756,8 @@ void DrawHudWindow(Ui& ui)
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ui.hudList = dl;
-    const float pad = 14, inner = 26, W = static_cast<float>(kHudWidth), H = static_cast<float>(kHudHeight);
+    // pad: room around the cards for their glow and the pointer's ring.
+    const float pad = 26, inner = 26, W = static_cast<float>(kHudWidth), H = static_cast<float>(kHudHeight);
     const float contentW = W - 2 * (pad + inner);
     float next = -1; // where the next card starts
     if (watch) {
@@ -2725,6 +2765,7 @@ void DrawHudWindow(Ui& ui)
         const float h = DrawWatch(ui, nullptr, ImVec2(0, 0), contentW);
         const float top = kHudAnchorY - h * 0.5f - innerY;
         DrawHudCard(dl, ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, top + h + 2 * innerY), ui);
+        ui.hudCards[0] = ImVec4(pad, top, W - pad, top + h + 2 * innerY);
         DrawWatch(ui, dl, ImVec2(kHudX + pad + inner, top + innerY), contentW);
         next = top + h + 2 * innerY + 18;
     } else {
@@ -2738,8 +2779,159 @@ void DrawHudWindow(Ui& ui)
         h *= scale;
         const float top = next < 0 ? kHudAnchorY - h * 0.5f - inner : next;
         DrawHudCard(dl, ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, top + h + 2 * inner), ui);
+        ui.hudCards[1] = ImVec4(pad, top, W - pad, top + h + 2 * inner);
         DrawHudContent(groups, dl, ImVec2(kHudX + pad + inner, top + inner), contentW, scale);
     }
+    if (ui.cursorOn) {
+        // The other controller's tip: a ring that closes in and brightens as it gets nearer,
+        // around a dot; touching turns it solid.
+        const ImVec2 c(kHudX + ui.cursor.x, ui.cursor.y);
+        const float closeness = std::clamp(1.0f - ui.cursorDepth / kPointerRange, 0.0f, 1.0f); // 0 at the range's end, 1 touching
+        const bool touching = ui.watchHover >= 0; // on a button: pull the trigger to press it
+        const ImVec4 color = touching ? col::Accent2 : col::Accent;
+        // Toward the image's edges it shrinks and fades out instead of being cut off.
+        const float room = std::min({ ui.cursor.x, W - ui.cursor.x, ui.cursor.y, H - ui.cursor.y });
+        const float fade = std::clamp((room - 4) / 22.0f, 0.0f, 1.0f);
+        const float ring = std::min(24 - 14 * closeness, std::max(1.0f, room - 3));
+        const float dot = std::min(touching ? 8.0f : 5.0f, std::max(1.0f, room - 3));
+        dl->AddCircleFilled(c, ring, U32(color, (0.10f + 0.15f * closeness) * fade), 32);
+        dl->AddCircle(c, ring, U32(color, (0.45f + 0.5f * closeness) * fade), 32, 3.0f);
+        dl->AddCircleFilled(c, dot, U32(touching ? color : col::Text, 0.95f * fade), 20);
+    }
+    ImGui::End();
+}
+
+// Frame time against the frame budget: green under it, amber a bit over, red well over.
+ImVec4 FrameColor(float ms, float budget)
+{
+    return budget <= 0 ? col::Text : ms <= budget ? col::Good : ms <= budget * 1.5f ? col::Warn : col::Bad;
+}
+
+// One bar per frame, scaled so the frame budget (dashed line) sits at 60% height.
+void DrawFrameGraph(ImDrawList* dl, ImVec2 a, ImVec2 b, const std::vector<float>& v, float budget)
+{
+    dl->AddRectFilled(a, b, U32(col::Line, 0.35f), 6);
+    if (v.empty())
+        return;
+    const float h = b.y - a.y, top = budget > 0 ? budget / 0.6f : *std::max_element(v.begin(), v.end());
+    const float bw = (b.x - a.x) / 180.0f; // the probe keeps 180 frames
+    float x = b.x - bw * v.size();
+    for (const float ms : v) {
+        const float bh = std::min(h, h * ms / std::max(top, 0.1f));
+        dl->AddRectFilled(ImVec2(x, b.y - bh), ImVec2(x + std::max(1.0f, bw - 0.4f), b.y), U32(FrameColor(ms, budget), 0.85f));
+        x += bw;
+    }
+    if (budget > 0) {
+        const float by = b.y - h * 0.6f;
+        for (float dx = a.x; dx < b.x; dx += 10)
+            dl->AddLine(ImVec2(dx, by), ImVec2(std::min(dx + 5, b.x), by), U32(col::Text, 0.35f), 1.5f);
+    }
+}
+
+// The performance card's content. Returns its height; with `dl` null it only measures.
+float DrawStats(const Ui& ui, ImDrawList* dl, ImVec2 p, float width)
+{
+    const perf::Stats& s = ui.perf;
+    const float budget = s.targetFps > 0 ? 1000.0f / s.targetFps : 0;
+    float y = p.y;
+    char t[96];
+    // PERFORMANCE                                  90 Hz
+    const float labelPx = 17;
+    if (dl) {
+        AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(p.x, y), U32(col::Dim), "PERFORMANCE", labelPx * 0.16f);
+        snprintf(t, sizeof(t), "%.0f Hz", s.targetFps);
+        const float tw = g_fonts.semibold->CalcTextSizeA(labelPx, FLT_MAX, 0.0f, t).x;
+        if (s.targetFps > 0)
+            dl->AddText(g_fonts.semibold, labelPx, ImVec2(p.x + width - tw, y), U32(col::Dim), t);
+    }
+    y += 26;
+    // 51 fps                                    avg 60.1
+    const float fpsPx = 58;
+    const ImVec4 fpsColor = s.targetFps <= 0 || s.fps <= 0 ? col::Text
+                            : s.fps >= s.targetFps * 0.95f ? col::Good
+                            : s.fps >= s.targetFps * 0.75f ? col::Warn
+                                                           : col::Bad;
+    snprintf(t, sizeof(t), "%.0f", s.fps);
+    const ImVec2 fs = g_fonts.bold->CalcTextSizeA(fpsPx, FLT_MAX, 0.0f, t);
+    if (dl) {
+        dl->AddText(g_fonts.bold, fpsPx, ImVec2(p.x, y - fpsPx * 0.12f), U32(fpsColor), t);
+        dl->AddText(g_fonts.semibold, 24, ImVec2(p.x + fs.x + 8, y + fs.y * 0.5f - 14), U32(col::Dim), "fps");
+        snprintf(t, sizeof(t), "avg %.1f", s.avgFps);
+        const float tw = g_fonts.semibold->CalcTextSizeA(24, FLT_MAX, 0.0f, t).x;
+        dl->AddText(g_fonts.semibold, 24, ImVec2(p.x + width - tw, y + fs.y * 0.5f - 14), U32(col::Dim), t);
+    }
+    y += fs.y * 0.82f;
+    // GPU 53% 67°C   6.4 ms        CPU 43%   14.7 ms
+    // [graph]                     [graph]
+    const float gap = 20, colW = (width - gap) * 0.5f, graphH = 46, px = 23;
+    for (int i = 0; i < 2; ++i) {
+        const float x = p.x + i * (colW + gap);
+        const float ms = i == 0 ? s.gpuMs : s.cpuMs;
+        if (dl) {
+            dl->AddText(g_fonts.semibold, px, ImVec2(x, y), U32(col::Dim), i == 0 ? "GPU" : "CPU");
+            char load[32] = "";
+            const float pct = i == 0 ? s.gpuLoad : s.cpuLoad;
+            if (i == 0 && s.gpuLoad >= 0 && s.gpuTempC >= 0)
+                snprintf(load, sizeof(load), "%.0f%%  %.0f\xC2\xB0" "C", s.gpuLoad, s.gpuTempC);
+            else if (pct >= 0)
+                snprintf(load, sizeof(load), "%.0f%%", pct);
+            const float lx = x + g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, "GPU").x + 10;
+            dl->AddText(g_fonts.semibold, px, ImVec2(lx, y), U32(i == 0 && s.gpuTempC >= 83 ? col::Warn : col::Text), load);
+            snprintf(t, sizeof(t), "%.1f ms", ms);
+            const float tw = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, t).x;
+            dl->AddText(g_fonts.semibold, px, ImVec2(x + colW - tw, y), U32(FrameColor(ms, budget)), t);
+            DrawFrameGraph(dl, ImVec2(x, y + px + 6), ImVec2(x + colW, y + px + 6 + graphH), i == 0 ? s.gpuHistory : s.cpuHistory, budget);
+        }
+    }
+    y += px + 6 + graphH + 14;
+    // Two columns of label / value rows.
+    auto pair = [&](int column, float rowY, const char* label, const char* value, const ImVec4& color) {
+        if (!dl)
+            return;
+        const float x = p.x + column * (colW + gap);
+        dl->AddText(g_fonts.regular, px, ImVec2(x, rowY), U32(col::Dim), label);
+        const float tw = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, value).x;
+        dl->AddText(g_fonts.semibold, px, ImVec2(x + colW - tw, rowY), U32(color), value);
+    };
+    const float rowH = 30;
+    char a[48], b[48];
+    if (s.vramTotalGb > 0)
+        snprintf(a, sizeof(a), "%.1f / %.1f GB", s.vramUsedGb, s.vramTotalGb);
+    else
+        snprintf(a, sizeof(a), "-");
+    snprintf(b, sizeof(b), "%.1f / %.1f GB", s.ramUsedGb, s.ramTotalGb);
+    pair(0, y, "VRAM", a, s.vramTotalGb > 0 && s.vramUsedGb > s.vramTotalGb * 0.92f ? col::Warn : col::Text);
+    pair(1, y, "RAM", b, s.ramTotalGb > 0 && s.ramUsedGb > s.ramTotalGb * 0.9f ? col::Warn : col::Text);
+    y += rowH;
+    snprintf(a, sizeof(a), "%u", s.dropped);
+    snprintf(b, sizeof(b), "%.1f%%", s.reprojectedPct);
+    pair(0, y, "Dropped", a, s.dropped > 0 ? col::Warn : col::Text);
+    pair(1, y, "Reprojected", b, col::Text);
+    y += rowH - 6;
+    return y - p.y;
+}
+
+// The performance card: its own window off to the side, rendered to its own texture and
+// overlay (see RenderTo, RunOverlay). The card sits at the texture's bottom edge, so the
+// overlay can be placed with that edge just above the watch.
+void DrawStatsWindow(Ui& ui)
+{
+    ui.statsList = nullptr;
+    if (!ui.wrist.watch || !ui.wrist.stats)
+        return;
+    ImGui::SetNextWindowPos(ImVec2(kStatsX, 0));
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight)));
+    ImGui::Begin("##stats", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ui.statsList = dl;
+    const float pad = 26, inner = 26, W = static_cast<float>(kStatsWidth), H = static_cast<float>(kStatsHeight);
+    const float contentW = W - 2 * (pad + inner);
+    const float h = DrawStats(ui, nullptr, ImVec2(0, 0), contentW);
+    const float bottom = H - pad, top = bottom - h - 2 * inner;
+    DrawHudCard(dl, ImVec2(kStatsX + pad, top), ImVec2(kStatsX + W - pad, bottom), ui);
+    DrawStats(ui, dl, ImVec2(kStatsX + pad + inner, top + inner), contentW);
     ImGui::End();
 }
 
@@ -2763,6 +2955,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "media") w.media = v > 0.5f;
         else if (k == "batteries") w.batteries = v > 0.5f;
         else if (k == "look_to_show") w.lookToShow = v > 0.5f;
+        else if (k == "stats") w.stats = v > 0.5f;
         else if (k == "pose") {
             float* m = &w.pose[0][0];
             w.custom = std::sscanf(line.c_str() + eq + 1, "%f %f %f %f %f %f %f %f %f %f %f %f", &m[0], &m[1], &m[2], &m[3], &m[4],
@@ -2778,7 +2971,7 @@ void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
     f << "# FragmentsVR wrist display (set on the Add-ons page)\n"
       << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
       << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries
-      << "\nlook_to_show=" << w.lookToShow << "\n";
+      << "\nlook_to_show=" << w.lookToShow << "\nstats=" << w.stats << "\n";
     if (w.custom) {
         f << "pose=";
         for (int r = 0; r < 3; ++r)
@@ -2842,6 +3035,18 @@ vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w)
     const float up = (kHudHeight * 0.5f - kHudAnchorY) * metersPerPixel; // the anchor, above the middle
     const vr::HmdMatrix34_t shift = { { { 1, 0, 0, 0 }, { 0, 1, 0, -up }, { 0, 0, 1, 0 } } };
     return Mul(WristTransform(w), shift);
+}
+
+// The performance card's overlay: same plane and scale as the wrist display, placed so its
+// card (at the bottom of its texture) ends just above the watch card, whose top edge is
+// `watchTop` pixels down the wrist display's texture.
+vr::HmdMatrix34_t StatsOverlayTransform(const WristSettings& w, float watchTop)
+{
+    const float metersPerPixel = w.size / 100.0f / kHudWidth; // the same for both textures (same pixel width)
+    const float centerPx = watchTop - 12 + 26 - kStatsHeight * 0.5f; // in the wrist display's pixels
+    const float up = (kHudHeight * 0.5f - centerPx) * metersPerPixel;
+    const vr::HmdMatrix34_t shift = { { { 1, 0, 0, 0 }, { 0, 1, 0, up }, { 0, 0, 1, 0.001f } } }; // (a hair in front)
+    return Mul(HudOverlayTransform(w), shift);
 }
 
 // A labeled slider in the settings pages' style: label left, value right, track below.
@@ -2962,7 +3167,7 @@ void DrawWatchPage(Ui& ui, float width)
     row("watch", "Watch", "Time and date on your wrist. Add-ons show under it.", &w.watch, true);
     row("media", "Media",
         "What's playing on the PC (Spotify, browsers, anything in Windows' media controls), with previous, play/pause and "
-        "next. Touch a button with the tip of your other controller.",
+        "next. Point your other controller at a button and pull the trigger.",
         &w.media, w.watch);
     row("batteries", "Batteries", "Headset, controllers and trackers that report their battery to SteamVR.", &w.batteries, w.watch);
     row("look", "Only when you look at it",
@@ -3243,13 +3448,14 @@ void LoadLogo(ID3D11Device* device, Ui& ui)
 // One ImGui frame: the panel (into `rtv`, if given) and the wrist display (into `hudRtv`, if
 // given). `drawPanel` false skips the panel's UI when only the wrist display needs drawing.
 void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui,
-    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true)
+    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* statsRtv = nullptr)
 {
     ImGui_ImplDX11_NewFrame();
     ImGui::NewFrame();
     if (drawPanel)
         DrawPanel(link, ui);
     DrawHudWindow(ui);
+    DrawStatsWindow(ui);
     ImGui::Render();
     ImDrawData* all = ImGui::GetDrawData();
     if (rtv) {
@@ -3261,7 +3467,7 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
         panelData.OwnerViewport = all->OwnerViewport;
         panelData.Textures = all->Textures;
         for (ImDrawList* list : all->CmdLists)
-            if (list != ui.hudList)
+            if (list != ui.hudList && list != ui.statsList)
                 panelData.AddDrawList(list);
         const float clear[4] = { col::Bg.x, col::Bg.y, col::Bg.z, 1.0f };
         context->OMSetRenderTargets(1, &rtv, nullptr);
@@ -3282,6 +3488,21 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
         context->OMSetRenderTargets(1, &hudRtv, nullptr);
         context->ClearRenderTargetView(hudRtv, clear);
         ImGui_ImplDX11_RenderDrawData(&hudData);
+    }
+    if (statsRtv) {
+        ImDrawData statsData;
+        statsData.Valid = true;
+        statsData.DisplayPos = ImVec2(kStatsX, 0);
+        statsData.DisplaySize = ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight));
+        statsData.FramebufferScale = ImVec2(1, 1);
+        statsData.OwnerViewport = all->OwnerViewport;
+        statsData.Textures = all->Textures;
+        if (ui.statsList)
+            statsData.AddDrawList(ui.statsList);
+        const float clear[4] = { 0, 0, 0, 0 };
+        context->OMSetRenderTargets(1, &statsRtv, nullptr);
+        context->ClearRenderTargetView(statsRtv, clear);
+        ImGui_ImplDX11_RenderDrawData(&statsData);
     }
     // Submit now. Without this the commands can sit in our queue while we idle, and
     // SteamVR (another process) sees each update up to a second late.
@@ -3347,6 +3568,34 @@ void FormatClock(std::string* time, std::string* date)
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"dddd", day, 32, nullptr);
     *time = Utf8String(t);
     *date = Utf8String(d) + " " + Utf8String(day);
+}
+
+// Where a controller's laser starts and points, relative to the controller: its render
+// model's "tip" component (-Z = the pointing direction), as SteamVR's own pointer uses.
+bool ControllerTip(vr::TrackedDeviceIndex_t device, bool right, vr::HmdMatrix34_t* out)
+{
+    vr::IVRSystem* sys = vr::VRSystem();
+    vr::IVRRenderModels* models = vr::VRRenderModels();
+    if (!sys || !models)
+        return false;
+    char model[256] = {};
+    sys->GetStringTrackedDeviceProperty(device, vr::Prop_RenderModelName_String, model, sizeof(model));
+    if (!model[0])
+        return false;
+    vr::RenderModel_ControllerMode_State_t mode{};
+    vr::RenderModel_ComponentState_t state{};
+    vr::VRInputValueHandle_t hand = vr::k_ulInvalidInputValueHandle;
+    if (vr::VRInput() && vr::VRInput()->GetInputSourceHandle(right ? "/user/hand/right" : "/user/hand/left", &hand) == vr::VRInputError_None &&
+        models->GetComponentStateForDevicePath(model, vr::k_pch_Controller_Component_Tip, hand, &mode, &state)) {
+        *out = state.mTrackingToComponentLocal;
+        return true;
+    }
+    vr::VRControllerState_t controller{}; // (the tip doesn't move with buttons: any state does)
+    if (models->GetComponentState(model, vr::k_pch_Controller_Component_Tip, &controller, &mode, &state)) {
+        *out = state.mTrackingToComponentLocal;
+        return true;
+    }
+    return false;
 }
 
 // Every SteamVR device that reports a battery: headset first, then left and right
@@ -3451,12 +3700,27 @@ int RunOverlay()
                                                [](const char* p) { return std::strcmp(p, "Watch") == 0; }) - std::begin(kPages));
     // The watch: what's playing (its own thread), the time, batteries.
     media::Player player;
+    player.log = [](const std::string& line) { Log("%s", line.c_str()); };
     player.Start();
     ui.player = &player;
     uint64_t mediaSeen = 0, watchVersion = 1, hudShownWatch = 0;
+    // The performance card: its own overlay, texture and (light) probe.
+    Offscreen statsTexture;
+    statsTexture.Create(device.Get(), kStatsWidth, kStatsHeight);
+    vr::VROverlayHandle_t statsOverlay = vr::k_ulOverlayHandleInvalid;
+    vr::VROverlay()->CreateOverlay(kStatsKey, "FragmentsVR performance", &statsOverlay);
+    perf::Probe probe;
+    bool statsShown = false;
+    uint64_t statsVersion = 1, statsShownVersion = 0;
+    float statsPlacedTop = -1;
     auto lastBatteryPoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     float hudAlpha = -1; // faded in while you look at it (lookToShow)
-    bool pokeDown = false;
+    bool triggerWasDown = false;
+    // The pointing controller's laser tip, relative to the controller (see ControllerTip).
+    vr::TrackedDeviceIndex_t tipDevice = vr::k_unTrackedDeviceIndexInvalid;
+    vr::HmdMatrix34_t tipOffset = { { { 1, 0, 0, 0 }, { 0, 1, 0, -0.01f }, { 0, 0, 1, -0.10f } } };
+    bool tipFound = false;
+    auto tipTried = std::chrono::steady_clock::now();
     auto pressedAt = std::chrono::steady_clock::now(), lastFade = pressedAt;
     auto submitHud = [&] {
         vr::Texture_t t{ hudTexture.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
@@ -3617,10 +3881,17 @@ int RunOverlay()
                 }
                 gripWasDown = down;
             }
-        } else if (ui.wristGrabbed) { // menu closed mid-grab: keep it where it is
-            ui.wristGrabbed = false;
-            SaveWrist(addonHost.Folder(), ui.wrist);
-            ++ui.wristVersion;
+        } else {
+            if (ui.wristGrabbed) { // menu closed mid-grab: keep it where it is
+                ui.wristGrabbed = false;
+                SaveWrist(addonHost.Folder(), ui.wrist);
+                ++ui.wristVersion;
+            }
+            if (ui.wristHot) { // menu closed with a hand near it: no longer grabbable
+                ui.wristHot = false;
+                ++ui.wristVersion;
+            }
+            gripWasDown = false;
         }
 
         // Fade in while you look at it, and press its buttons by touching them with the
@@ -3635,6 +3906,7 @@ int RunOverlay()
             vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount);
             float target = 1.0f;
             int hover = -1;
+            bool cursorSeen = false;
             if (wearer < vr::k_unMaxTrackedDeviceCount && poses[wearer].bPoseIsValid && poses[vr::k_unTrackedDeviceIndex_Hmd].bPoseIsValid) {
                 const vr::HmdMatrix34_t& H = poses[wearer].mDeviceToAbsoluteTracking;
                 const vr::HmdMatrix34_t anchor = Mul(H, WristTransform(ui.wrist));
@@ -3647,28 +3919,71 @@ int RunOverlay()
                     target = facing > 0.57f ? 1.0f : 0.0f;
                 }
                 if (other < vr::k_unMaxTrackedDeviceCount && poses[other].bPoseIsValid && hudAlpha > 0.5f) {
-                    // The other controller's front tip, in the display's own coordinates.
-                    const vr::HmdMatrix34_t& O = poses[other].mDeviceToAbsoluteTracking;
-                    const float tip[3] = { 0.0f, -0.01f, -0.07f };
-                    float pw[3];
-                    for (int r = 0; r < 3; ++r)
-                        pw[r] = O.m[r][0] * tip[0] + O.m[r][1] * tip[1] + O.m[r][2] * tip[2] + O.m[r][3];
+                    // A laser from the other controller's tip, the way SteamVR's own pointer
+                    // aims (its render model's "tip" component, pointing along -Z), hitting the
+                    // display's plane.
+                    if (other != tipDevice || (!tipFound && now - tipTried > std::chrono::seconds(3))) {
+                        tipDevice = other;
+                        tipTried = now;
+                        tipFound = ControllerTip(other, !right, &tipOffset);
+                        Log("watch: pointer aims from %s", tipFound ? "the controller's laser tip" : "the controller's front (no tip found)");
+                    }
+                    const vr::HmdMatrix34_t T = Mul(poses[other].mDeviceToAbsoluteTracking, tipOffset);
                     const vr::HmdMatrix34_t L = Inverse(Mul(H, HudOverlayTransform(ui.wrist)));
-                    float pl[3];
-                    for (int r = 0; r < 3; ++r)
-                        pl[r] = L.m[r][0] * pw[0] + L.m[r][1] * pw[1] + L.m[r][2] * pw[2] + L.m[r][3];
+                    float o[3], d[3]; // ray origin and direction in the display's coordinates
+                    for (int r = 0; r < 3; ++r) {
+                        o[r] = L.m[r][0] * T.m[0][3] + L.m[r][1] * T.m[1][3] + L.m[r][2] * T.m[2][3] + L.m[r][3];
+                        d[r] = -(L.m[r][0] * T.m[0][2] + L.m[r][1] * T.m[1][2] + L.m[r][2] * T.m[2][2]);
+                    }
+                    // In front of the display and aiming at it: how far along the ray it hits.
+                    const float hitT = o[2] > -0.03f && d[2] < -0.05f ? -o[2] / d[2] : -1.0f;
+                    const float hx = o[0] + d[0] * hitT, hy = o[1] + d[1] * hitT;
                     const float widthM = ui.wrist.size / 100.0f, heightM = widthM * kHudHeight / kHudWidth;
-                    const float u = (pl[0] / widthM + 0.5f) * kHudWidth, vpx = (0.5f - pl[1] / heightM) * kHudHeight;
-                    const float depth = pl[2]; // > 0: in front of the display
-                    for (int i = 0; i < 3; ++i) {
+                    const float u = (hx / widthM + 0.5f) * kHudWidth, vpx = (0.5f - hy / heightM) * kHudHeight;
+                    const float depth = hitT; // distance from the tip to where it points on the display
+                    // The pointer dot: while aiming at the display from within kPointerRange.
+                    // Anywhere on the display's image (it fades out toward the image's edges).
+                    const bool on = hitT > -0.03f && hitT < kPointerRange && u > 0 && u < kHudWidth && vpx > 0 && vpx < kHudHeight;
+                    if (on != ui.cursorOn || (on && (std::fabs(u - ui.cursor.x) > 1.0f || std::fabs(vpx - ui.cursor.y) > 1.0f ||
+                                                        std::fabs(depth - ui.cursorDepth) > 0.002f))) {
+                        ui.cursorOn = on;
+                        ui.cursor = ImVec2(u, vpx);
+                        ui.cursorDepth = depth;
+                        ++watchVersion;
+                    }
+                    cursorSeen = true;
+                    for (int i = 0; i < 4; ++i) {
                         const ImVec4& b = ui.watchButtons[i];
-                        const float m = 10; // a little forgiving around the circle
-                        if (b.z > b.x && u > b.x - m && u < b.z + m && vpx > b.y - m && vpx < b.w + m && depth > -0.03f && depth < 0.06f)
+                        const float m = 5; // a little forgiving around the circle (buttons are 12 px apart)
+                        if (b.z > b.x && on && u > b.x - m && u < b.z + m && vpx > b.y - m && vpx < b.w + m)
                             hover = i;
                     }
-                    const bool touching = hover >= 0 && depth < 0.012f;
-                    if (touching && !pokeDown && ui.player) {
-                        ui.player->Send(hover == 0 ? media::Command::Previous : hover == 1 ? media::Command::PlayPause : media::Command::Next);
+                    // Press: pull the trigger with the dot on a button.
+                    // (Read whenever the dot shows, so a trigger already held while sliding onto a
+                    // button doesn't count as a pull.)
+                    bool triggerPulled = false;
+                    if (on) {
+                        char reply[64] = {};
+                        if (vr::IVRDebug* debug = vr::VRDebug())
+                            debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
+                        float in[4] = {};
+                        std::sscanf(reply, "%f %f %f %f", &in[0], &in[1], &in[2], &in[3]);
+                        const float trigger = in[right ? 2 : 3]; // the pointing hand's
+                        triggerPulled = hover >= 0 && trigger > 0.7f && !triggerWasDown;
+                        triggerWasDown = trigger > 0.7f || (triggerWasDown && trigger > 0.3f);
+                    } else {
+                        triggerWasDown = false;
+                    }
+                    if (triggerPulled && ui.player) { // (not by touch: brushing past it pressed buttons)
+                        static const char* const kNames[] = { "previous", "play/pause", "next", "stats" };
+                        Log("watch: pressed %s", kNames[hover]);
+                        if (hover == 3) { // the performance card, open or closed (remembered)
+                            ui.wrist.stats = !ui.wrist.stats;
+                            SaveWrist(addonHost.Folder(), ui.wrist);
+                            wristFileTime = std::filesystem::last_write_time(addonHost.Folder() / "wrist.ini", ec);
+                        } else {
+                            ui.player->Send(hover == 0 ? media::Command::Previous : hover == 1 ? media::Command::PlayPause : media::Command::Next);
+                        }
                         if (hover == 1) // show the new state right away; the real one follows
                             ui.watch.media.playing = !ui.watch.media.playing;
                         ui.watchPress = hover;
@@ -3678,14 +3993,20 @@ int RunOverlay()
                             debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, right ? "buzz 0" : "buzz 1", reply, sizeof(reply));
                         ++watchVersion;
                     }
-                    pokeDown = hover >= 0 ? (pokeDown || touching) && depth < 0.03f : false;
                 }
+            }
+            if (!cursorSeen && ui.cursorOn) { // other hand gone, or the watch faded out
+                ui.cursorOn = false;
+                ++watchVersion;
             }
             if (ui.watchPress >= 0 && now - pressedAt > std::chrono::milliseconds(250)) {
                 ui.watchPress = -1;
                 ++watchVersion;
             }
             if (hover != ui.watchHover) {
+                if (hover >= 0)
+                    Log("watch: pointing at %s, %.1f cm away",
+                        hover == 0 ? "previous" : hover == 1 ? "play/pause" : hover == 2 ? "next" : "stats", ui.cursorDepth * 100.0f);
                 ui.watchHover = hover;
                 ++watchVersion;
             }
@@ -3697,16 +4018,60 @@ int RunOverlay()
                 vr::VROverlay()->SetOverlayAlpha(hud, hudAlpha);
         }
 
+        // The performance card: measured and shown only while open and the watch is in view.
+        const bool statsWanted = statsOverlay != vr::k_ulOverlayHandleInvalid && hudShown && ui.wrist.watch && ui.wrist.stats &&
+                                 hudAlpha > 0.05f;
+        if (statsWanted) {
+            if (probe.Update()) {
+                ui.perf = probe.Get();
+                ++statsVersion;
+            }
+            // Just above the watch card (re-placed when the watch's size or position changes).
+            static uint64_t placedFor = 0;
+            if (ui.hudCards[0].w > 0 && (ui.hudCards[0].y != statsPlacedTop || placedFor != ui.wristVersion)) {
+                statsPlacedTop = ui.hudCards[0].y;
+                placedFor = ui.wristVersion;
+                const vr::TrackedDeviceIndex_t hand = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                    ui.wrist.hand > 0.5f ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+                const vr::HmdMatrix34_t pose = StatsOverlayTransform(ui.wrist, statsPlacedTop);
+                vr::VROverlay()->SetOverlayWidthInMeters(statsOverlay, ui.wrist.size / 100.0f * kStatsWidth / kHudWidth);
+                vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(statsOverlay, hand, &pose);
+            }
+            vr::VROverlay()->SetOverlayAlpha(statsOverlay, hudAlpha);
+        }
+        if (!statsWanted && statsShown) {
+            statsShown = false;
+            vr::VROverlay()->HideOverlay(statsOverlay);
+            probe.Reset(); // no history carried across a closed card
+            ui.perf = perf::Stats();
+            statsPlacedTop = -1;
+            statsShownVersion = 0;
+        }
+        const bool statsDirty = statsWanted && (statsVersion != statsShownVersion || !statsShown);
+        auto submitStats = [&] {
+            vr::Texture_t t{ statsTexture.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+            vr::VROverlay()->SetOverlayTexture(statsOverlay, &t);
+            if (!statsShown) { // after the first texture, so it never flashes empty
+                vr::VROverlay()->ShowOverlay(statsOverlay);
+                statsShown = true;
+            }
+            statsShownVersion = statsVersion;
+        };
+
         const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid &&
                               (addonHost.HudVersion() != hudShownVersion || ui.wristVersion != hudShownWrist || watchVersion != hudShownWatch);
 
         if (!visible && drawnOnce) {
             wasVisible = false;
-            if (hudDirty) { // only the wrist display changed: draw just that
+            if (hudDirty || statsDirty) { // only the wrist display changed: draw just that
                 io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
                 last = now;
-                RenderTo(context.Get(), nullptr, link, ui, hudTexture.rtv.Get(), false);
-                submitHud();
+                RenderTo(context.Get(), nullptr, link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, false,
+                    statsDirty ? statsTexture.rtv.Get() : nullptr);
+                if (hudDirty)
+                    submitHud();
+                if (statsDirty)
+                    submitStats();
             }
             // Smooth while it can be grabbed, fades or can be pressed.
             Sleep(hudShown && (dashboardOpen || ui.wrist.watch) ? 11 : 50);
@@ -3717,13 +4082,16 @@ int RunOverlay()
             lastInput = now;
         wasVisible = visible;
         const bool recentInput = now - lastInput < std::chrono::milliseconds(300);
-        if (recentInput || refreshed || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty) {
+        if (recentInput || refreshed || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty || statsDirty) {
             drawnOnce = true;
             io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
             last = now;
-            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr);
+            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, true,
+                statsDirty ? statsTexture.rtv.Get() : nullptr);
             if (hudDirty)
                 submitHud();
+            if (statsDirty)
+                submitStats();
             vr::Texture_t tex{ panel.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
             const vr::EVROverlayError texErr = vr::VROverlay()->SetOverlayTexture(overlay, &tex);
             if (texErr != vr::VROverlayError_None)
@@ -3794,7 +4162,7 @@ void FillDemo(DriverLink& link, int step)
     ++link.statsVersion;
 }
 
-bool g_shotNoWatch = false, g_shotNoMedia = false; // --no-watch, --no-media
+bool g_shotNoWatch = false, g_shotNoMedia = false, g_shotStats = false; // --no-watch, --no-media, --stats
 int g_shotHover = -1;                               // --hover N: a watch button as if touched
 std::wstring g_wristReplayLog; // --wrist-replay
 double g_wristReplayAt = 0;    // --at
@@ -3838,6 +4206,32 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     ui.watch.batteries = { { 0, 0.73f, false }, { 3, 0.86f, false }, { 3, 0.88f, false }, { 3, 0.89f, false }, { 3, 0.18f, false },
         { 3, 0.52f, true } };
     ui.watchHover = g_shotHover;
+    // --stats: the performance card open, with sample numbers (saved as out_stats.png).
+    Offscreen statsTexture;
+    statsTexture.Create(device.Get(), kStatsWidth, kStatsHeight);
+    ui.wrist.stats = g_shotStats;
+    if (g_shotStats) {
+        perf::Stats& s = ui.perf;
+        s.valid = true;
+        s.fps = 87;
+        s.avgFps = 84.6f;
+        s.targetFps = 90;
+        s.gpuMs = 8.9f;
+        s.cpuMs = 12.4f;
+        for (int i = 0; i < 180; ++i) {
+            s.gpuHistory.push_back(8.0f + 2.5f * std::sin(i * 0.21f) + (i % 37 == 0 ? 6 : 0));
+            s.cpuHistory.push_back(9.5f + 3.5f * std::sin(i * 0.13f + 1) + (i % 23 == 0 ? 9 : 0));
+        }
+        s.gpuLoad = 53;
+        s.gpuTempC = 67;
+        s.vramUsedGb = 5.7f;
+        s.vramTotalGb = 8.0f;
+        s.cpuLoad = 43;
+        s.ramUsedGb = 22.6f;
+        s.ramTotalGb = 31.9f;
+        s.dropped = 3980;
+        s.reprojectedPct = 0;
+    }
 
     const bool vr = !demo && InitVr(vr::VRApplication_Background, 1);
     DriverLink link;
@@ -3863,14 +4257,25 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     }
     for (int i = 0; i < 3; ++i) { // a few frames so layout settles
         io.DeltaTime = 1.0f / 60.0f;
+        if (g_shotHover >= 0 && g_shotHover < 3 && ui.watchButtons[g_shotHover].z > 0) { // --hover: the pointer dot on it too
+            const ImVec4& b = ui.watchButtons[g_shotHover];
+            ui.cursorOn = true;
+            ui.cursor = ImVec2((b.x + b.z) * 0.5f + 6, (b.y + b.w) * 0.5f + 4);
+            ui.cursorDepth = 0.03f;
+        }
         addonHost.Update();
-        RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get());
+        RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, statsTexture.rtv.Get());
     }
     bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);
     if (addonHost.HasHud() || ui.wrist.watch) { // the wrist display too, next to it
         std::filesystem::path hudOut = out;
         hudOut.replace_filename(out.stem().string() + "_wrist.png");
         ok = SavePng(device.Get(), context.Get(), hudTexture.texture.Get(), hudOut) && ok;
+    }
+    if (g_shotStats) {
+        std::filesystem::path statsOut = out;
+        statsOut.replace_filename(out.stem().string() + "_stats.png");
+        ok = SavePng(device.Get(), context.Get(), statsTexture.texture.Get(), statsOut) && ok;
     }
     link.Stop();
     ImGui_ImplDX11_Shutdown();
@@ -4360,6 +4765,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         g_demoHealthy = a.find(L"--healthy") != std::wstring::npos;
         g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;
         g_shotNoMedia = a.find(L"--no-media") != std::wstring::npos;
+        g_shotStats = a.find(L"--stats") != std::wstring::npos;
         if (const size_t hv = a.find(L"--hover"); hv != std::wstring::npos)
             g_shotHover = _wtoi(a.c_str() + hv + 7);
         // --wrist-replay <VRChat log> --at 2026.11.28-23:51:25: the wrist display as the

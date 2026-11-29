@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,6 +39,9 @@ public:
 
     // For screenshots: fixed content, no thread.
     void SetDemo(const NowPlaying& np);
+
+    // Where to report what happens (commands sent, Windows' answers, errors). Set before Start.
+    std::function<void(const std::string&)> log;
 
 private:
     void Run();

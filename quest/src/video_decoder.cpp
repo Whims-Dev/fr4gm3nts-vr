@@ -53,7 +53,7 @@ bool VideoDecoder::Start(uint32_t width, uint32_t height, std::function<void()> 
     m_requestKeyframe = std::move(requestKeyframe);
 
     media_status_t st = AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
-        AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4, &m_reader);
+        AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 6, &m_reader); // 3 held + room to acquire
     if (st != AMEDIA_OK) {
         LOGE("AImageReader_newWithUsage failed (%d)", st);
         m_reader = nullptr;
@@ -75,10 +75,9 @@ void VideoDecoder::Stop()
     if (m_thread.joinable())
         m_thread.join();
     ReleaseCodec();
-    if (m_heldImage) {
-        AImage_delete(m_heldImage);
-        m_heldImage = nullptr;
-    }
+    for (AImage* held : m_heldImages)
+        AImage_delete(held);
+    m_heldImages.clear();
     if (m_reader) {
         AImageReader_delete(m_reader);
         m_reader = nullptr;
@@ -262,10 +261,12 @@ bool VideoDecoder::AcquireLatest(Image* out)
         return false;
     }
 
-    // The previous picture is no longer on screen after this frame; hand it back.
-    if (m_heldImage)
-        AImage_delete(m_heldImage);
-    m_heldImage = image;
+    // Hand back pictures only once two newer ones have followed (see m_heldImages).
+    m_heldImages.push_back(image);
+    while (m_heldImages.size() > 3) {
+        AImage_delete(m_heldImages.front());
+        m_heldImages.pop_front();
+    }
 
     out->buffer = buffer;
     out->frameIndex = static_cast<uint32_t>(timestampNs / 1000); // pts (= frame index) in microseconds
