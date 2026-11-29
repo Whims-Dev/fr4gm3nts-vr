@@ -6,6 +6,10 @@
 --   "3 items will spawn INside sealed rooms."   / items there are
 --   "Assigning item SC_Item19 as: LabMeat" an item's type (the host logs these during setup,
 --                                          everyone else a second later as they sync)
+--   "DMG TAKEN; raw: 3"                    you're hit (negative: healed), followed by
+--   "Current user health: 7"               your health after it
+--   "Player Deathed."                      you died (the round goes on for the others)
+--   "Helicopter escape processing. . ."    the helicopter's been called
 --   "SLASHCO Client STOP GAME"             the round ends
 -- Item numbers go fuel, batteries, special items, then extras (bottles, locks) and items
 -- handed to players: so the special items are the lowest-numbered ones that aren't fuel
@@ -16,10 +20,11 @@
 
 addon = {
     name = "SlashCo",
-    description = "Round timer and the round's special items, on your wrist. "
+    description = "Round timer and the round's special items, on your wrist, plus your health, "
+        .. "when the helicopter was called and when you died. "
         .. "The final time stays up for a minute after a round ends. If you join mid-round, it also "
         .. "shows that round's slasher (you're waiting it out in the lobby, so it spoils nothing).",
-    version = "1.2",
+    version = "1.4",
 }
 
 local SHOW_FINAL_FOR = 60 -- seconds the result stays up after a round
@@ -27,6 +32,8 @@ local SHOW_FINAL_FOR = 60 -- seconds the result stays up after a round
 local GREY = "#9AA3B5"
 local CYAN = "#5CE0EB"
 local GOLD = "#F5BE4F"
+local RED = "#F26B6B"
+local SHOW_CHANGE_FOR = 4 -- seconds a hit or heal shows next to your health
 
 local in_slashco = false
 local round_start = nil   -- Unix time the round started (from the log line's timestamp)
@@ -37,15 +44,36 @@ local arrived = false     -- in SlashCo, no round seen yet: a running round mean
 local special_count = 0  -- from the setup lines
 local items = {}          -- SC_Item number -> type, assigned in the first seconds of the round
 local ITEM_WINDOW = 15    -- seconds after setup that item types are taken from
+local health = nil        -- only logged when it changes, so unknown until the first hit or heal
+local change, change_at = 0, nil -- the last hit (+) or heal (-), shown next to health briefly
+local died_at = nil       -- round time you died; the round (and its timer) carries on without you
+local heli_at = nil       -- when the helicopter was called
+
+local function forget_round_events()
+    health, change, change_at, died_at, heli_at = nil, 0, nil, nil, nil
+end
 
 local function reset()
     round_start, round_end, joined_late = nil, nil, false
     special_count, items, slasher = 0, {}, nil
+    forget_round_events()
     hud.clear()
 end
 
--- "The Baby x2  ·  The Rock" style lines, two item kinds per line.
-local function item_lines()
+-- Health in the colors of SlashCo's own wrist menu: you spawn with 10, it goes up to 15
+-- (20 with the perk for it).
+local function health_color(hp)
+    if hp <= 2 then return "#FF5A36" end  -- critical
+    if hp <= 4 then return "#F2E25C" end  -- hurt
+    if hp <= 6 then return "#E6E8EE" end  -- scathed
+    if hp <= 8 then return "#7DBF7A" end  -- stable
+    if hp <= 10 then return "#3FE04A" end -- ok
+    if hp <= 15 then return "#7E8CFF" end -- sated
+    return "#C24DFF"                      -- oversated
+end
+
+-- The special items as chips: "The Baby ×2", "The Rock", ...
+local function item_chips()
     local counts, order = {}, {}
     local ids = {}
     for id in pairs(items) do
@@ -68,18 +96,11 @@ local function item_lines()
         end
         counts[name] = counts[name] + 1
     end
-    local lines, current = {}, {}
+    local chips = {}
     for _, name in ipairs(order) do
-        current[#current + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
-        if #current == 2 then
-            lines[#lines + 1] = table.concat(current, "  ·  ")
-            current = {}
-        end
+        chips[#chips + 1] = counts[name] > 1 and (name .. " ×" .. counts[name]) or name
     end
-    if #current > 0 then
-        lines[#lines + 1] = table.concat(current, "  ·  ")
-    end
-    return lines
+    return chips
 end
 
 function on_world(name, time)
@@ -101,7 +122,36 @@ function on_vrchat_log(message, time)
         -- A round you're in: never carry over a slasher name from one you waited out.
         round_start, round_end, joined_late = time, nil, false
         special_count, items, slasher = 0, {}, nil
+        forget_round_events()
         arrived = false
+        return
+    end
+    -- Your health, logged as a pair whenever it changes: "DMG TAKEN; raw: 3" then
+    -- "Current user health: 7". Healing (a Glass Bottle, say) is negative damage.
+    local dmg = message:match("^DMG TAKEN; raw: (%-?%d+)")
+    if dmg then
+        if round_start and not round_end then
+            change, change_at = tonumber(dmg), time
+        end
+        return
+    end
+    local hp = message:match("^Current user health: (%d+)")
+    if hp then
+        if round_start and not round_end then
+            health = tonumber(hp)
+        end
+        return
+    end
+    if message == "Player Deathed." then
+        if round_start and not round_end and not died_at then
+            died_at = time
+        end
+        return
+    end
+    if message:find("^Helicopter escape processing") then
+        if round_start and not round_end and not heli_at then
+            heli_at = time
+        end
         return
     end
     local n = message:match("^(%d+) items will spawn")
@@ -155,23 +205,39 @@ function on_update()
             return
         end
         lines = {
-            { text = "ROUND OVER", size = 0.8, color = GREY },
-            { text = fvr.format_duration(round_end - round_start) .. plus, size = 2.4, color = CYAN },
+            { text = "Round over", size = 0.75, style = "label", color = CYAN },
+            { text = fvr.format_duration(round_end - round_start) .. plus, size = 2.6, color = CYAN },
         }
     else
         lines = {
-            { text = joined_late and "SINCE YOU JOINED" or "SLASHCO ROUND", size = 0.8, color = GREY },
-            { text = fvr.format_duration(fvr.time() - round_start) .. plus, size = 2.4 },
+            { text = joined_late and "Since you joined" or "SlashCo round", size = 0.75, style = "label" },
+            { text = fvr.format_duration(fvr.time() - round_start) .. plus, size = 2.6 },
         }
+    end
+    if heli_at and not round_end then
+        lines[#lines + 1] = { text = "Helicopter called  " .. fvr.format_duration(fvr.time() - heli_at) .. " ago",
+            size = 0.8, style = "badge", color = CYAN }
+    end
+    if died_at then
+        lines[#lines + 1] = { text = "You died at " .. fvr.format_duration(died_at - round_start) .. plus,
+            size = 0.8, style = "badge", color = RED }
+    elseif health and not round_end then
+        local text = "Health " .. health
+        local recent = change_at and fvr.time() - change_at < SHOW_CHANGE_FOR and change ~= 0
+        if recent then
+            text = text .. (change < 0 and ("  +" .. -change) or ("  -" .. change))
+        end
+        lines[#lines + 1] = { text = text, size = 0.8, style = "badge", color = health_color(health) }
     end
     if joined_late then
         if slasher and not round_end then
-            lines[#lines + 1] = { text = "Slasher: " .. slasher, size = 0.9, color = "#F26B6B" }
+            lines[#lines + 1] = { text = "Slasher: " .. slasher, size = 0.8, style = "badge", color = RED }
         end
-        lines[#lines + 1] = { text = "items: joined mid-round", size = 0.75, color = GREY }
+        lines[#lines + 1] = { text = "Items unknown: joined mid-round", size = 0.7, color = GREY }
     else
-        for _, text in ipairs(item_lines()) do
-            lines[#lines + 1] = { text = text, size = 0.8, color = GOLD }
+        local chips = item_chips()
+        if #chips > 0 then
+            lines[#lines + 1] = { text = "", size = 0.7, style = "chips", color = GOLD, chips = chips }
         end
     end
     hud.set(lines)

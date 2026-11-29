@@ -11,6 +11,16 @@ namespace fvr {
 
 using namespace posemath;
 
+void ControllerDevice::SetBattery(float level)
+{
+    if (m_objectId == vr::k_unTrackedDeviceIndexInvalid || level < 0.0f)
+        return;
+    vr::CVRPropertyHelpers* props = vr::VRProperties();
+    const vr::PropertyContainerHandle_t c = props->TrackedDeviceToPropertyContainer(m_objectId);
+    props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+    props->SetFloatProperty(c, vr::Prop_DeviceBatteryPercentage_Float, std::clamp(level, 0.0f, 1.0f));
+}
+
 ControllerDevice::ControllerDevice(int hand, const Config& config, const LiveSettings* settings)
     : m_hand(hand), m_config(config), m_settings(settings), m_serial(hand == 0 ? "FRAGMENTS-LEFT" : "FRAGMENTS-RIGHT")
 {

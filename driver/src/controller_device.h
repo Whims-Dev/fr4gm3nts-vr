@@ -25,6 +25,8 @@ public:
     // Latest state from the headset (network thread).
     void Update(const proto::ControllerState& state);
     void MarkDisconnected();
+    // 0..1 from the headset (when it can read it; < 0 = unknown): shown by SteamVR and overlays.
+    void SetBattery(float level);
 
     // True if `handle` is this controller's vibration output.
     bool OwnsHaptic(vr::VRInputComponentHandle_t handle) const { return handle == m_haptic; }

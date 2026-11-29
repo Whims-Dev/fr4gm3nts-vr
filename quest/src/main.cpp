@@ -28,9 +28,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -142,6 +145,7 @@ private:
     bool m_hasLocalDimming = false;
     bool m_hasPerfSettings = false;
     bool m_hasThreadSettings = false;
+    bool m_hasBatteryState = false; // XR_EXT_interaction_profile_battery_state_display
     void RequestPerformance();
     double m_lastStatusTime = -1e9;
     void SendStatusIfDue();
@@ -192,6 +196,39 @@ private:
     bool m_lastPoseFound = false;
 };
 
+// The controllers' battery. Apps get no API for it, but the system's controller service
+// lists it ("Type:  Right ... Battery: 100%") to apps allowed to read system dumps (the
+// DUMP permission, granted once over USB). Without that the read just fails and the
+// levels stay unknown. Last results, 0..1 or -1.
+std::atomic<float> g_controllerBattery[2] = { -1.0f, -1.0f };
+std::atomic<bool> g_controllerBatteryBusy{ false };
+
+void StartControllerBatteryRead()
+{
+    if (g_controllerBatteryBusy.exchange(true))
+        return;
+    std::thread([] {
+        float level[2] = { -1.0f, -1.0f };
+        if (FILE* p = popen("dumpsys OVRRemoteService 2>/dev/null", "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof(line), p)) {
+                const char* type = std::strstr(line, "Type:");
+                const char* battery = std::strstr(line, "Battery:");
+                if (!type || !battery)
+                    continue;
+                const int hand = std::strstr(type, "Left") ? 0 : std::strstr(type, "Right") ? 1 : -1;
+                const int pct = std::atoi(battery + 8);
+                if (hand >= 0 && pct > 0 && pct <= 100)
+                    level[hand] = pct / 100.0f;
+            }
+            pclose(p);
+        }
+        g_controllerBattery[0] = level[0];
+        g_controllerBattery[1] = level[1];
+        g_controllerBatteryBusy = false;
+    }).detach();
+}
+
 // Battery to the PC every 30 s (SteamVR and the settings panel show it).
 void App::SendStatusIfDue()
 {
@@ -201,6 +238,15 @@ void App::SendStatusIfDue()
     m_lastStatusTime = now;
     proto::HeadsetStatus status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f };
     ReadWifi(m_app, &status.wifiLinkMbps, &status.wifiFrequencyMhz, &status.wifiRssiDbm);
+    // Controller battery: OpenXR's battery extension when the headset has it; otherwise
+    // the system's controller service, if the app was allowed to read it.
+    for (int hand = 0; hand < 2; ++hand)
+        status.controllerBattery[hand] = m_hasBatteryState ? m_controllers.Battery(hand) : -1.0f;
+    if (status.controllerBattery[0] < 0.0f && status.controllerBattery[1] < 0.0f) {
+        StartControllerBatteryRead(); // in the background: dumpsys takes a moment
+        status.controllerBattery[0] = g_controllerBattery[0];
+        status.controllerBattery[1] = g_controllerBattery[1];
+    }
     float level = 0.0f;
     bool charging = false;
     if (ReadBattery(m_app, &level, &charging)) {
@@ -295,6 +341,13 @@ bool App::InitOpenXr()
     auto has = [&](const char* name) {
         return std::any_of(exts.begin(), exts.end(), [&](const XrExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
     };
+    {
+        std::string all; // every extension the runtime offers, for finding new features
+        for (const XrExtensionProperties& e : exts)
+            all += std::string(all.empty() ? "" : " ") + e.extensionName;
+        for (size_t i = 0; i < all.size(); i += 900) // logcat cuts long lines
+            LOGI("runtime extensions: %s", all.substr(i, 900).c_str());
+    }
 
     std::vector<const char*> enabled = { XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
         XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME };
@@ -322,8 +375,11 @@ bool App::InitOpenXr()
     m_hasThreadSettings = has(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
     if (m_hasThreadSettings)
         enabled.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
-    LOGI("extensions: local floor %d, refresh rate %d, layer sharpening %d, eye tracking %d, face tracking %d",
-        m_hasLocalFloor, m_hasRefreshRate, m_hasLayerSettings, m_hasEyeTracking, m_hasFaceTracking);
+    m_hasBatteryState = has(XR_EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME);
+    if (m_hasBatteryState)
+        enabled.push_back(XR_EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME);
+    LOGI("extensions: local floor %d, refresh rate %d, layer sharpening %d, eye tracking %d, face tracking %d, controller battery %d",
+        m_hasLocalFloor, m_hasRefreshRate, m_hasLayerSettings, m_hasEyeTracking, m_hasFaceTracking, m_hasBatteryState);
 
     XrInstanceCreateInfoAndroidKHR androidInfo{ XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR };
     androidInfo.applicationVM = m_app->activity->vm;

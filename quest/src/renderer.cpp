@@ -50,14 +50,17 @@ void main() {
     vec3 c = texture(uVideo, uv).rgb; // sRGB-encoded, as SteamVR produced it
     if (uSharpen > 0.0) {
         // Light sharpening to undo the softening of the resampling steps (same idea as
-        // Steam Link's). Clamped to the neighbours' range so it can't add halos.
-        vec3 n = texture(uVideo, uv - vec2(0.0, uTexel.y)).rgb;
-        vec3 s = texture(uVideo, uv + vec2(0.0, uTexel.y)).rgb;
-        vec3 w = texture(uVideo, uv - vec2(uTexel.x, 0.0)).rgb;
-        vec3 e = texture(uVideo, uv + vec2(uTexel.x, 0.0)).rgb;
-        vec3 lo = min(c, min(min(n, s), min(w, e)));
-        vec3 hi = max(c, max(max(n, s), max(w, e)));
-        c = clamp(c + uSharpen * (4.0 * c - n - s - w - e), lo, hi);
+        // Steam Link's). Two reads half a pixel off diagonally: bilinear filtering makes
+        // each one the average of a 2x2 block, so together they cover the 3x3 around this
+        // pixel with 3 reads instead of 5 (every read of the video costs a YUV->RGB
+        // conversion; 5 of them pushed the GPU into tearing). Clamped to their range so
+        // it can't add halos.
+        vec3 a = texture(uVideo, uv + 0.5 * uTexel).rgb;
+        vec3 b = texture(uVideo, uv - 0.5 * uTexel).rgb;
+        vec3 blur = (a + b) * 0.5;
+        vec3 lo = min(c, min(a, b));
+        vec3 hi = max(c, max(a, b));
+        c = clamp(c + uSharpen * 2.5 * (c - blur), lo, hi);
     }
     if (uColorOn == 1) {
         // On the sRGB-encoded values, so the sliders feel even across dark and light.
@@ -80,8 +83,13 @@ void main() {
         if (ring < 1.0)
             c = mix(c, vec3(0.89, 0.36, 0.85), 0.9);
     }
+    // Dither: under half a step of 8-bit noise, so dark gradients (few brightness steps
+    // to work with) blend smoothly instead of showing bands and blocks.
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    c += (noise - 0.5) / 255.0;
     if (uLinearize == 1) {
         // The swapchain is sRGB, so the GPU re-encodes on write; hand it linear values.
+        c = max(c, vec3(0.0));
         c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
     }
     outColor = vec4(c, 1.0);

@@ -71,6 +71,10 @@ const SettingInfo kSettings[] = {
       "Roll the controller models (mirrored for the left hand)." },
     { Setting::FingerCurl, "fingerCurl", "Controllers", "Finger tracking", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, false,
       "Curls your avatar's fingers as you rest them on the buttons and squeeze (VRChat hand poses)." },
+    { Setting::HapticStrength, "hapticStrength", "Controllers", "Vibration strength", "x", SettingInfo::Float, 0.0f, 3.0f, 1.5f, true,
+      "How hard games' vibrations feel. 1 is exactly what the game asks for; Quest controllers feel weak at that." },
+    { Setting::HapticMinMs, "hapticMinMs", "Controllers", "Shortest vibration", "ms", SettingInfo::Int, 0.0f, 50.0f, 15.0f, true,
+      "Games often send pulses too short for the Quest's motors to feel. Each is stretched to at least this long." },
 
     { Setting::VrchatFaceOsc, "vrchatFaceOsc", "Face & eyes", "Send eye + face tracking to VRChat", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, true,
       "Send Quest Pro eye and face tracking to VRChat. Turn off if BoltOn or VRCFaceTracking already does." },

@@ -5,6 +5,8 @@
 //   fvr_settings.exe --desktop                       the same panel in a desktop window
 //   fvr_settings.exe --vrview                        desktop mirror of the headset (our VR View)
 //   fvr_settings.exe --screenshot out.png [--page N]  render one page to a PNG (for checking the design)
+//   ... --demo --wrist-replay <VRChat log> --at 2026.11.28-23:51:25  with the wrist display as the
+//       add-ons drew it at that moment of the log (saved as out_wrist.png)
 //
 // The driver owns every setting (see driver/src/live_settings.*); this app only shows
 // them and sends changes, through SteamVR's driver debug channel:
@@ -20,6 +22,7 @@
 #include <imgui_impl_win32.h>
 
 #include "addons.h"
+#include "media.h"
 
 #include <openvr.h>
 
@@ -98,7 +101,8 @@ constexpr char kOverlayKey[] = "fragmentsvr.settings";
 // window is drawn in the same frame as the panel (left out of the panel's own image)
 // and rendered into its own texture.
 constexpr int kHudWidth = 640;
-constexpr int kHudHeight = 320;
+constexpr int kHudHeight = 880;    // the watch on top, add-on content below it (see DrawHudWindow)
+constexpr float kHudAnchorY = 230; // the first card's center: the point placed on your wrist
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
 constexpr char kHudKey[] = "fragmentsvr.hud";
 
@@ -128,6 +132,7 @@ struct Fonts
 {
     ImFont* regular = nullptr;
     ImFont* semibold = nullptr;
+    ImFont* bold = nullptr; // the wrist display's big numbers
     float base = 18.0f; // regular text size; everything else scales from it
 } g_fonts;
 
@@ -148,6 +153,11 @@ void SetupStyle(float baseSize)
         g_fonts.regular = io.Fonts->AddFontDefault();
     if (!g_fonts.semibold)
         g_fonts.semibold = g_fonts.regular;
+    const char* bold = "C:\\Windows\\Fonts\\segoeuib.ttf";
+    if (std::filesystem::exists(bold))
+        g_fonts.bold = io.Fonts->AddFontFromFileTTF(bold, baseSize);
+    if (!g_fonts.bold)
+        g_fonts.bold = g_fonts.semibold;
 
     ImGuiStyle& s = ImGui::GetStyle();
     ImGui::StyleColorsDark(&s);
@@ -715,6 +725,11 @@ struct WristSettings
     float side = 0;
     float tilt = 60;    // degrees
     bool preview = false; // show a sample even when no add-on shows anything
+    // The watch (Watch page): time and date, plus what's playing and battery levels.
+    bool watch = true;
+    bool media = true;
+    bool batteries = true;
+    bool lookToShow = true; // fade in only while you look at it
     // Placed by grabbing it (see RunOverlay): the full pose relative to the controller,
     // used instead of along/up/side/tilt.
     bool custom = false;
@@ -762,6 +777,25 @@ struct Ui
     bool wristAdjusting = false;         // SteamVR menu open on the Add-ons page: the sample shows the grab hint
     bool wristHot = false;               // a hand is close enough to grab it (brighter border)
     bool wristGrabbed = false;
+    // The watch's content, refreshed by RunOverlay (or filled in for screenshots).
+    struct Battery
+    {
+        int kind = 0; // 0 headset, 1 left controller, 2 right controller, 3 tracker
+        float level = 0; // 0..1
+        bool charging = false;
+        bool operator==(const Battery&) const = default;
+    };
+    struct WatchState
+    {
+        std::string time, date;
+        media::NowPlaying media;
+        std::vector<Battery> batteries;
+    } watch;
+    media::Player* player = nullptr;
+    // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next);
+    // zero-size when not shown. watchHover/watchPress: which one a fingertip is on.
+    ImVec4 watchButtons[3] = {};
+    int watchHover = -1, watchPress = -1;
     const SystemSnapshot& system() const
     {
         static const SystemSnapshot none;
@@ -788,7 +822,7 @@ struct Ui
     }
 };
 
-const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Face & eyes", "Add-ons" };
+const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Face & eyes", "Watch", "Add-ons" };
 
 ImVec4 Mix(const ImVec4& a, const ImVec4& b, float t)
 {
@@ -883,6 +917,13 @@ void DrawIcon(ImDrawList* dl, int page, ImVec2 c, float s, ImU32 color)
         dl->AddBezierQuadratic(ImVec2(c.x - s, c.y), ImVec2(c.x, c.y - s * 1.05f), ImVec2(c.x + s, c.y), color, t, 16);
         dl->AddBezierQuadratic(ImVec2(c.x - s, c.y), ImVec2(c.x, c.y + s * 1.05f), ImVec2(c.x + s, c.y), color, t, 16);
         dl->AddCircleFilled(c, s * 0.3f, color);
+        break;
+    case 6: // watch: face, hands, strap
+        dl->AddRectFilled(ImVec2(c.x - s * 0.38f, c.y - s), ImVec2(c.x + s * 0.38f, c.y - s * 0.55f), color, 1.5f * S());
+        dl->AddRectFilled(ImVec2(c.x - s * 0.38f, c.y + s * 0.55f), ImVec2(c.x + s * 0.38f, c.y + s), color, 1.5f * S());
+        dl->AddCircle(c, s * 0.62f, color, 24, t);
+        dl->AddLine(c, ImVec2(c.x, c.y - s * 0.36f), color, t);
+        dl->AddLine(c, ImVec2(c.x + s * 0.26f, c.y + s * 0.1f), color, t);
         break;
     default: // add-ons: puzzle piece (square, knob on top and right)
         dl->AddRectFilled(ImVec2(c.x - s * 0.8f, c.y - s * 0.5f), ImVec2(c.x + s * 0.5f, c.y + s * 0.8f), color, 2 * S());
@@ -2264,13 +2305,169 @@ HudGroups WristContent(const Ui& ui)
         for (const auto& a : ui.addons->List())
             if (a->enabled && !a->hud.empty())
                 groups.push_back(&a->hud);
-    static const std::vector<addons::HudLine> sample = { { "WRIST DISPLAY", 0.8f, 0x9AA3B5 }, { "12:34", 2.4f, 0 },
+    static const std::vector<addons::HudLine> sample = { { "WRIST DISPLAY", 0.75f, 0, "label" }, { "12:34", 2.6f, 0 },
         { "Adjust it on the Add-ons page", 0.8f, 0x9AA3B5 } };
-    static const std::vector<addons::HudLine> grabHint = { { "WRIST DISPLAY", 0.8f, 0x9AA3B5 }, { "12:34", 2.4f, 0 },
+    static const std::vector<addons::HudLine> grabHint = { { "WRIST DISPLAY", 0.75f, 0, "label" }, { "12:34", 2.6f, 0 },
         { "Grip it with your other hand to move it", 0.8f, 0x9AA3B5 } };
-    if (groups.empty() && ui.wrist.preview) // the sample: with the grab hint while it can be grabbed
+    if (groups.empty() && ui.wrist.preview && !ui.wrist.watch) // the sample: with the grab hint while it can be grabbed
         groups.push_back(ui.wristAdjusting ? &grabHint : &sample);
     return groups;
+}
+
+// Text with extra space between the letters (the small all-caps labels).
+float SpacedTextWidth(ImFont* font, float px, const std::string& text, float spacing)
+{
+    float w = 0;
+    for (const char* c = text.c_str(); *c;) {
+        const char* next = c + 1;
+        while (*next && (static_cast<unsigned char>(*next) & 0xC0) == 0x80)
+            ++next; // whole UTF-8 characters
+        w += font->CalcTextSizeA(px, FLT_MAX, 0.0f, c, next).x + spacing;
+        c = next;
+    }
+    return text.empty() ? 0 : w - spacing;
+}
+
+void AddSpacedText(ImDrawList* dl, ImFont* font, float px, ImVec2 p, ImU32 color, const std::string& text, float spacing)
+{
+    for (const char* c = text.c_str(); *c;) {
+        const char* next = c + 1;
+        while (*next && (static_cast<unsigned char>(*next) & 0xC0) == 0x80)
+            ++next;
+        dl->AddText(font, px, p, color, c, next);
+        p.x += font->CalcTextSizeA(px, FLT_MAX, 0.0f, c, next).x + spacing;
+        c = next;
+    }
+}
+
+// One wrist line, centered in `width` at `y`. Returns its height; with `dl` null it only
+// measures. The styles are documented in addons/README.md.
+float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, float y, float width, float s)
+{
+    const float px = 30.0f * line.size * s;
+    const ImVec4 color = HudColor(line.color);
+    if (line.style == "label") {
+        // SMALL CAPS, spaced out, between two short fading rules.
+        std::string upper = line.text;
+        for (char& c : upper)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        const float spacing = px * 0.16f;
+        const float tw = SpacedTextWidth(g_fonts.semibold, px, upper, spacing);
+        const float th = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, "A").y;
+        if (dl) {
+            const ImVec4 c = line.color ? color : col::Dim;
+            const float tx = x + (width - tw) * 0.5f, mid = y + th * 0.55f, rule = 34 * s, gap = 14 * s;
+            AddSpacedText(dl, g_fonts.semibold, px, ImVec2(tx, y), U32(c), upper, spacing);
+            dl->AddRectFilledMultiColor(ImVec2(tx - gap - rule, mid - s), ImVec2(tx - gap, mid + s), U32(c, 0), U32(c, 0.6f), U32(c, 0.6f), U32(c, 0));
+            dl->AddRectFilledMultiColor(ImVec2(tx + tw + gap, mid - s), ImVec2(tx + tw + gap + rule, mid + s), U32(c, 0.6f), U32(c, 0), U32(c, 0),
+                U32(c, 0.6f));
+        }
+        return th + 2 * s;
+    }
+    if (line.style == "badge") {
+        // A tinted pill with a dot: for events (helicopter called, you died...).
+        const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
+        const float padX = 16 * s, padY = 4 * s, dot = 5 * s * line.size;
+        const float w = ts.x + 2 * padX + dot * 2 + 10 * s, h = ts.y + 2 * padY;
+        if (dl) {
+            const ImVec4 c = line.color ? color : col::Accent;
+            const ImVec2 a(x + (width - w) * 0.5f, y + 3 * s), b(a.x + w, a.y + h);
+            dl->AddRectFilled(a, b, U32(c, 0.14f), h * 0.5f);
+            dl->AddRect(a, b, U32(c, 0.5f), h * 0.5f, 0, 1.5f * s);
+            dl->AddCircleFilled(ImVec2(a.x + padX + dot, a.y + h * 0.5f), dot, U32(c));
+            dl->AddCircle(ImVec2(a.x + padX + dot, a.y + h * 0.5f), dot + 3 * s, U32(c, 0.3f), 0, 2 * s);
+            dl->AddText(g_fonts.semibold, px, ImVec2(a.x + padX + dot * 2 + 10 * s, a.y + padY), U32(c), line.text.c_str());
+        }
+        return h + 6 * s;
+    }
+    if (line.style == "chips") {
+        // Outlined pills that wrap onto as many rows as needed, each row centered.
+        const float padX = 12 * s, padY = 3 * s, gap = 8 * s;
+        const std::vector<std::string>& chips = line.chips.empty() ? std::vector<std::string>{ line.text } : line.chips;
+        std::vector<std::vector<std::pair<const std::string*, float>>> rows(1);
+        float rowW = 0, chipH = 0;
+        for (const std::string& chip : chips) {
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, chip.c_str());
+            const float w = ts.x + 2 * padX;
+            chipH = ts.y + 2 * padY;
+            if (!rows.back().empty() && rowW + gap + w > width) {
+                rows.emplace_back();
+                rowW = 0;
+            }
+            rowW += (rows.back().empty() ? 0 : gap) + w;
+            rows.back().push_back({ &chip, w });
+        }
+        float cy = y + 4 * s;
+        for (const auto& row : rows) {
+            float total = 0;
+            for (const auto& [chip, w] : row)
+                total += w;
+            total += gap * (row.size() - 1);
+            float cx = x + (width - total) * 0.5f;
+            if (dl) {
+                const ImVec4 c = line.color ? color : col::Text;
+                for (const auto& [chip, w] : row) {
+                    dl->AddRectFilled(ImVec2(cx, cy), ImVec2(cx + w, cy + chipH), U32(c, 0.10f), chipH * 0.5f);
+                    dl->AddRect(ImVec2(cx, cy), ImVec2(cx + w, cy + chipH), U32(c, 0.45f), chipH * 0.5f, 0, 1.2f * s);
+                    dl->AddText(g_fonts.semibold, px, ImVec2(cx + padX, cy + padY), U32(c), chip->c_str());
+                    cx += w + gap;
+                }
+            }
+            cy += chipH + gap;
+        }
+        return cy - gap - y + 4 * s;
+    }
+    if (line.style == "meter") {
+        // "Health 11" then a row of segments: just-gained ones glow, just-lost ones show as ghosts.
+        const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
+        const int segments = std::clamp(static_cast<int>(std::lround(std::max(line.max, line.value))), 1, 30);
+        const float rowW = std::min(width, 470 * s), gap = 4 * s, barH = 12 * s * line.size;
+        const float barX = x + (width - rowW) * 0.5f + ts.x + 16 * s, barW = x + (width + rowW) * 0.5f - barX;
+        const float segW = (barW - gap * (segments - 1)) / segments;
+        const float h = std::max(ts.y, barH);
+        if (dl) {
+            const ImVec4 c = line.color ? color : col::Good;
+            dl->AddText(g_fonts.semibold, px, ImVec2(x + (width - rowW) * 0.5f, y + (h - ts.y) * 0.5f), U32(c), line.text.c_str());
+            const int filled = static_cast<int>(std::lround(line.value));
+            const int changed = static_cast<int>(std::lround(std::fabs(line.change)));
+            for (int i = 0; i < segments; ++i) {
+                const ImVec2 a(barX + i * (segW + gap), y + (h - barH) * 0.5f), b(a.x + segW, a.y + barH);
+                const bool on = i < filled;
+                const bool gained = line.change > 0 && on && i >= filled - changed;
+                const bool lost = line.change < 0 && !on && i < filled + changed;
+                if (gained) {
+                    dl->AddRectFilled(ImVec2(a.x - 2 * s, a.y - 2 * s), ImVec2(b.x + 2 * s, b.y + 2 * s), U32(col::Good, 0.25f), 4 * s);
+                    dl->AddRectFilled(a, b, U32(col::Good), 3 * s);
+                } else if (lost) {
+                    dl->AddRectFilled(a, b, U32(col::Bad, 0.35f), 3 * s);
+                    dl->AddRect(a, b, U32(col::Bad, 0.9f), 3 * s, 0, 1.5f * s);
+                } else if (on) {
+                    dl->AddRectFilled(a, b, U32(c), 3 * s);
+                } else {
+                    dl->AddRectFilled(a, b, U32(col::Line), 3 * s);
+                }
+            }
+        }
+        return h + 6 * s;
+    }
+    // Plain text; big lines (the timer) in bold with a soft glow behind.
+    const bool big = line.size >= 1.5f;
+    ImFont* font = big ? g_fonts.bold : g_fonts.regular;
+    const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
+    if (dl) {
+        const ImVec2 at(x + (width - ts.x) * 0.5f, y);
+        if (big) {
+            // Rings of faint copies: wide and dim outside, a little stronger close in.
+            const ImVec4 glow = line.color ? color : col::Accent;
+            for (const float r : { 9.0f, 6.0f, 3.0f })
+                for (int i = 0; i < 12; ++i) {
+                    const float a = 6.2831853f * (i + r * 0.1f) / 12;
+                    dl->AddText(font, px, ImVec2(at.x + std::cos(a) * r * s, at.y + std::sin(a) * r * s), U32(glow, 0.018f), line.text.c_str());
+                }
+        }
+        dl->AddText(font, px, at, U32(color), line.text.c_str());
+    }
+    return big ? ts.y * 0.94f + 4 * s : ts.y;
 }
 
 // Groups of wrist lines, stacked and centered in `width`, separated by a short rule.
@@ -2286,25 +2483,233 @@ float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float wi
             y += 18 * scale;
         }
         first = false;
-        for (const addons::HudLine& line : *lines) {
-            ImFont* font = line.size >= 1.5f ? g_fonts.semibold : g_fonts.regular;
-            const float px = 30.0f * line.size * scale;
-            const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
-            if (dl)
-                dl->AddText(font, px, ImVec2(p.x + (width - ts.x) * 0.5f, y), U32(HudColor(line.color)), line.text.c_str());
-            y += ts.y;
-        }
+        for (const addons::HudLine& line : *lines)
+            y += DrawHudLine(line, dl, p.x, y, width, scale);
     }
     return y - p.y;
 }
 
-// The wrist display: its own window, rendered to its own texture (see RenderTo).
+// One wrist-display card: soft glow, dark glassy body, edge (brighter and thicker while a
+// hand can grab it / holds it) and a lit notch in the middle of the top edge.
+void DrawHudCard(ImDrawList* dl, ImVec2 a, ImVec2 b, const Ui& ui)
+{
+    const ImVec4 edgeColor = ui.wristGrabbed ? col::Accent2 : col::Accent;
+    const float radius = 30.0f;
+    for (int i = 1; i <= 5; ++i) {
+        const float g = 2.0f * i;
+        dl->AddRect(ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), U32(edgeColor, 0.10f * (6 - i) / 5), radius + g, 0, 2.5f);
+    }
+    dl->AddRectFilled(a, b, U32(ImVec4(0.035f, 0.04f, 0.055f, 0.96f)), radius);
+    dl->AddRect(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x - 4, b.y - 4), U32(ImVec4(1, 1, 1, 0.035f)), radius - 4, 0, 1.5f);
+    const float edge = ui.wristGrabbed ? 1.0f : ui.wristHot ? 0.9f : 0.45f;
+    dl->AddRect(a, b, U32(edgeColor, edge), radius, 0, ui.wristHot || ui.wristGrabbed ? 5.0f : 2.0f);
+    const float cx = (a.x + b.x) * 0.5f, nw = 90.0f;
+    dl->AddRectFilledMultiColor(ImVec2(cx - nw, a.y - 1.5f), ImVec2(cx, a.y + 1.5f), U32(col::Accent, 0), U32(col::Accent), U32(col::Accent),
+        U32(col::Accent, 0));
+    dl->AddRectFilledMultiColor(ImVec2(cx, a.y - 1.5f), ImVec2(cx + nw, a.y + 1.5f), U32(col::Accent2), U32(col::Accent2, 0), U32(col::Accent2, 0),
+        U32(col::Accent2));
+}
+
+// `text` cut to fit `width` with an ellipsis.
+std::string Ellipsize(ImFont* font, float px, const std::string& text, float width)
+{
+    if (font->CalcTextSizeA(px, FLT_MAX, 0.0f, text.c_str()).x <= width)
+        return text;
+    std::string s = text;
+    while (!s.empty()) {
+        while (!s.empty()) { // drop one whole UTF-8 character
+            const unsigned char c = static_cast<unsigned char>(s.back());
+            s.pop_back();
+            if ((c & 0xC0) != 0x80)
+                break;
+        }
+        while (!s.empty() && s.back() == ' ')
+            s.pop_back();
+        const std::string t = s + "\xE2\x80\xA6"; // …
+        if (font->CalcTextSizeA(px, FLT_MAX, 0.0f, t.c_str()).x <= width)
+            return t;
+    }
+    return "\xE2\x80\xA6";
+}
+
+// The little device pictures on the battery chips, centered on `c`, about `s` tall.
+void DrawDeviceIcon(ImDrawList* dl, int kind, ImVec2 c, float s, ImU32 color)
+{
+    const float t = 2.2f;
+    if (kind == 0) { // headset: visor with two lenses
+        dl->AddRect(ImVec2(c.x - s * 0.75f, c.y - s * 0.38f), ImVec2(c.x + s * 0.75f, c.y + s * 0.38f), color, s * 0.3f, 0, t);
+        dl->AddCircleFilled(ImVec2(c.x - s * 0.33f, c.y), s * 0.14f, color);
+        dl->AddCircleFilled(ImVec2(c.x + s * 0.33f, c.y), s * 0.14f, color);
+    } else if (kind == 1 || kind == 2) { // controller: grip under a tracking ring with L or R in it
+        const ImVec2 ring(c.x, c.y - s * 0.12f);
+        dl->AddRectFilled(ImVec2(c.x - s * 0.13f, ring.y + s * 0.3f), ImVec2(c.x + s * 0.13f, c.y + s * 0.62f), color, s * 0.13f);
+        dl->AddCircle(ring, s * 0.42f, color, 24, t);
+        const char* letter = kind == 1 ? "L" : "R";
+        const float px = s * 0.62f;
+        const ImVec2 ls = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0.0f, letter);
+        dl->AddText(g_fonts.bold, px, ImVec2(ring.x - ls.x * 0.5f, ring.y - ls.y * 0.5f), color, letter);
+    } else { // tracker: puck
+        dl->AddCircle(c, s * 0.45f, color, 20, t);
+        dl->AddCircleFilled(c, s * 0.15f, color);
+    }
+}
+
+// Media buttons: 0 previous, 1 play/pause, 2 next.
+void DrawMediaButton(ImDrawList* dl, int which, ImVec2 c, float r, bool playing, bool enabled, bool hover, bool pressed)
+{
+    const ImVec4 tint = which == 1 ? col::Accent : col::Text;
+    const float alpha = enabled ? 1.0f : 0.3f;
+    if (which == 1)
+        dl->AddCircleFilled(c, r, U32(col::Accent, (pressed ? 0.45f : hover ? 0.3f : 0.18f) * alpha), 40);
+    else
+        dl->AddCircleFilled(c, r, U32(col::Text, (pressed ? 0.25f : hover ? 0.14f : 0.06f) * alpha), 40);
+    dl->AddCircle(c, r, U32(tint, (hover || pressed ? 0.9f : 0.45f) * alpha), 40, hover || pressed ? 3.0f : 1.8f);
+    const ImU32 ic = U32(which == 1 ? col::Accent : col::Text, alpha);
+    const float s = r * 0.36f;
+    if (which == 1) {
+        if (playing) { // pause: two bars
+            dl->AddRectFilled(ImVec2(c.x - s * 0.8f, c.y - s), ImVec2(c.x - s * 0.25f, c.y + s), ic, 2);
+            dl->AddRectFilled(ImVec2(c.x + s * 0.25f, c.y - s), ImVec2(c.x + s * 0.8f, c.y + s), ic, 2);
+        } else { // play: triangle, nudged right so it looks centered
+            dl->AddTriangleFilled(ImVec2(c.x - s * 0.6f, c.y - s), ImVec2(c.x - s * 0.6f, c.y + s), ImVec2(c.x + s, c.y), ic);
+        }
+    } else {
+        const float m = which == 0 ? -1.0f : 1.0f; // previous points left
+        dl->AddTriangleFilled(ImVec2(c.x - m * s * 0.7f, c.y - s * 0.85f), ImVec2(c.x - m * s * 0.7f, c.y + s * 0.85f),
+            ImVec2(c.x + m * s * 0.45f, c.y), ic);
+        dl->AddRectFilled(ImVec2(c.x + m * s * 0.5f - (m < 0 ? s * 0.22f : 0), c.y - s * 0.85f),
+            ImVec2(c.x + m * s * 0.5f + (m > 0 ? s * 0.22f : 0), c.y + s * 0.85f), ic, 1);
+    }
+}
+
+// The watch card's content: time and date, what's playing with its buttons, batteries.
+// Returns its height; with `dl` null it only measures. Records the buttons' rectangles.
+float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
+{
+    const Ui::WatchState& w = ui.watch;
+    float y = p.y;
+    // Time, big; the date under it.
+    const float timePx = 84, datePx = 25;
+    const ImVec2 ts = g_fonts.bold->CalcTextSizeA(timePx, FLT_MAX, 0.0f, w.time.c_str());
+    y -= timePx * 0.14f; // the font's line box has room for accents above the digits: skip it
+    if (dl) {
+        for (const float r : { 7.0f, 4.0f }) // the same soft glow as the add-ons' big numbers
+            for (int i = 0; i < 12; ++i) {
+                const float an = 6.2831853f * (i + r * 0.1f) / 12;
+                dl->AddText(g_fonts.bold, timePx, ImVec2(p.x + std::cos(an) * r, y + std::sin(an) * r), U32(col::Accent, 0.02f), w.time.c_str());
+            }
+        dl->AddText(g_fonts.bold, timePx, ImVec2(p.x, y), U32(col::Text), w.time.c_str());
+    }
+    y += ts.y * 0.92f;
+    const ImVec2 ds = g_fonts.regular->CalcTextSizeA(datePx, FLT_MAX, 0.0f, w.date.c_str());
+    if (dl)
+        dl->AddText(g_fonts.regular, datePx, ImVec2(p.x + 3, y), U32(col::Dim), w.date.c_str());
+    y += ds.y * 0.85f;
+    for (ImVec4& b : ui.watchButtons)
+        b = ImVec4(0, 0, 0, 0);
+
+    // What's playing, with previous / play-pause / next.
+    if (ui.wrist.media && w.media.available) {
+        y += 14;
+        if (dl)
+            dl->AddLine(ImVec2(p.x, y), ImVec2(p.x + width, y), U32(col::Line), 1.5f);
+        y += 16;
+        const float r = 30, gap = 12, buttonsW = 6 * r + 2 * gap;
+        const float textW = width - buttonsW - 20;
+        const float appPx = 17, titlePx = 30, artistPx = 23;
+        std::string app = w.media.app;
+        for (char& c : app)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        const std::string title = Ellipsize(g_fonts.semibold, titlePx, w.media.title.empty() ? "Unknown title" : w.media.title, textW);
+        const std::string artist = Ellipsize(g_fonts.regular, artistPx, w.media.artist, textW);
+        const float appH = app.empty() ? 0 : g_fonts.semibold->CalcTextSizeA(appPx, FLT_MAX, 0.0f, "A").y;
+        const float titleH = g_fonts.semibold->CalcTextSizeA(titlePx, FLT_MAX, 0.0f, "A").y;
+        const float artistH = artist.empty() ? 0 : g_fonts.regular->CalcTextSizeA(artistPx, FLT_MAX, 0.0f, "A").y;
+        const float textH = appH + titleH + artistH, rowH = std::max(textH, 2 * r);
+        if (dl) {
+            float ty = y + (rowH - textH) * 0.5f;
+            if (!app.empty()) {
+                AddSpacedText(dl, g_fonts.semibold, appPx, ImVec2(p.x, ty), U32(col::Accent, 0.85f), app, appPx * 0.14f);
+                ty += appH;
+            }
+            dl->AddText(g_fonts.semibold, titlePx, ImVec2(p.x, ty), U32(col::Text), title.c_str());
+            ty += titleH;
+            if (!artist.empty())
+                dl->AddText(g_fonts.regular, artistPx, ImVec2(p.x, ty), U32(col::Dim), artist.c_str());
+        }
+        const bool enabled[3] = { w.media.canPrevious, w.media.canPlayPause, w.media.canNext };
+        for (int i = 0; i < 3; ++i) {
+            const ImVec2 c(p.x + width - buttonsW + r + i * (2 * r + gap), y + rowH * 0.5f);
+            ui.watchButtons[i] = enabled[i] ? ImVec4(c.x - r, c.y - r, c.x + r, c.y + r) : ImVec4(0, 0, 0, 0);
+            if (dl)
+                DrawMediaButton(dl, i, c, r, w.media.playing, enabled[i], ui.watchHover == i, ui.watchPress == i);
+        }
+        y += rowH;
+    }
+
+    // Battery chips: device, level, a bar under it; a bolt while charging.
+    if (ui.wrist.batteries && !w.batteries.empty()) {
+        y += 18;
+        const float px = 24, chipH = 46, padX = 14, iconW = 30, gap = 10;
+        std::vector<float> widths;
+        float total = 0;
+        for (const Ui::Battery& b : w.batteries) {
+            char t[16];
+            snprintf(t, sizeof(t), "%.0f%%", b.level * 100.0f);
+            const float cw = padX + iconW + 6 + g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, t).x + (b.charging ? 18 : 0) + padX;
+            widths.push_back(cw);
+            total += cw;
+        }
+        total += gap * (widths.size() - 1);
+        const float scale = total > width ? width / total : 1.0f; // many trackers: shrink to one row
+        float x = p.x + (width - total * scale) * 0.5f;
+        for (size_t i = 0; i < w.batteries.size(); ++i) {
+            const Ui::Battery& b = w.batteries[i];
+            const float cw = widths[i] * scale, h = chipH * scale;
+            const ImVec4 lc = b.charging ? col::Accent : b.level > 0.5f ? col::Good : b.level > 0.2f ? col::Warn : col::Bad;
+            if (dl) {
+                const ImVec2 a(x, y), z(x + cw, y + h);
+                dl->AddRectFilled(a, z, U32(col::Line, 0.55f), h * 0.32f);
+                // The level bar along the bottom, inside the chip's rounding.
+                const float inset = h * 0.3f, by = z.y - 7 * scale;
+                dl->AddRectFilled(ImVec2(a.x + inset, by), ImVec2(z.x - inset, by + 3 * scale), U32(col::Bg, 0.9f), 2);
+                dl->AddRectFilled(ImVec2(a.x + inset, by), ImVec2(a.x + inset + (cw - 2 * inset) * std::clamp(b.level, 0.0f, 1.0f), by + 3 * scale),
+                    U32(lc), 2);
+                const float cy = y + (h - 6 * scale) * 0.5f;
+                DrawDeviceIcon(dl, b.kind, ImVec2(x + (padX + iconW * 0.5f) * scale, cy), 22 * scale, U32(col::Text, 0.85f));
+                char t[16];
+                snprintf(t, sizeof(t), "%.0f%%", b.level * 100.0f);
+                const float tpx = px * scale;
+                const ImVec2 tsz = g_fonts.semibold->CalcTextSizeA(tpx, FLT_MAX, 0.0f, t);
+                const float tx = x + (padX + iconW + 6) * scale;
+                dl->AddText(g_fonts.semibold, tpx, ImVec2(tx, cy - tsz.y * 0.5f), U32(col::Text), t);
+                if (b.charging) { // lightning bolt
+                    const float bx = tx + tsz.x + 9 * scale, s = 8 * scale;
+                    const ImVec2 pts[] = { { bx + s * 0.2f, cy - s }, { bx - s * 0.5f, cy + s * 0.15f }, { bx, cy + s * 0.15f },
+                        { bx - s * 0.2f, cy + s }, { bx + s * 0.5f, cy - s * 0.15f }, { bx, cy - s * 0.15f } };
+                    dl->AddConcavePolyFilled(pts, 6, U32(col::Accent));
+                }
+            }
+            x += cw + gap * scale;
+        }
+        y += chipH * scale;
+    }
+    return y - p.y;
+}
+
+// The wrist display: its own window, rendered to its own texture (see RenderTo). The
+// watch card (when on) is centered on kHudAnchorY, the point placed on your wrist; the
+// add-ons' card goes under it (or there itself without the watch).
 void DrawHudWindow(Ui& ui)
 {
     ui.hudList = nullptr;
     const HudGroups groups = WristContent(ui);
-    if (groups.empty())
+    const bool watch = ui.wrist.watch;
+    if (groups.empty() && !watch) {
+        for (ImVec4& b : ui.watchButtons)
+            b = ImVec4(0, 0, 0, 0);
         return;
+    }
     ImGui::SetNextWindowPos(ImVec2(kHudX, 0));
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kHudWidth), static_cast<float>(kHudHeight)));
     ImGui::Begin("##hud", nullptr,
@@ -2313,17 +2718,28 @@ void DrawHudWindow(Ui& ui)
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ui.hudList = dl;
     const float pad = 14, inner = 26, W = static_cast<float>(kHudWidth), H = static_cast<float>(kHudHeight);
-    float h = DrawHudContent(groups, nullptr, ImVec2(0, 0), W - 2 * (pad + inner), 1.0f);
-    const float avail = H - 2 * (pad + inner);
-    const float scale = h > avail ? avail / h : 1.0f; // shrink to fit
-    h *= scale;
-    const float top = (H - h) * 0.5f - inner, bottom = (H + h) * 0.5f + inner;
-    dl->AddRectFilled(ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, bottom), U32(ImVec4(0.055f, 0.06f, 0.08f, 0.94f)), 30.0f);
-    // Brighter and thicker while a hand can grab it / holds it.
-    const float edge = ui.wristGrabbed ? 1.0f : ui.wristHot ? 0.9f : 0.55f;
-    dl->AddRect(ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, bottom), U32(ui.wristGrabbed ? col::Accent2 : col::Accent, edge), 30.0f, 0,
-        ui.wristHot || ui.wristGrabbed ? 6.0f : 3.0f);
-    DrawHudContent(groups, dl, ImVec2(kHudX + pad + inner, top + inner), W - 2 * (pad + inner), scale);
+    const float contentW = W - 2 * (pad + inner);
+    float next = -1; // where the next card starts
+    if (watch) {
+        const float innerY = 20; // tighter top and bottom than the sides
+        const float h = DrawWatch(ui, nullptr, ImVec2(0, 0), contentW);
+        const float top = kHudAnchorY - h * 0.5f - innerY;
+        DrawHudCard(dl, ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, top + h + 2 * innerY), ui);
+        DrawWatch(ui, dl, ImVec2(kHudX + pad + inner, top + innerY), contentW);
+        next = top + h + 2 * innerY + 18;
+    } else {
+        for (ImVec4& b : ui.watchButtons)
+            b = ImVec4(0, 0, 0, 0);
+    }
+    if (!groups.empty()) {
+        float h = DrawHudContent(groups, nullptr, ImVec2(0, 0), contentW, 1.0f);
+        const float avail = next < 0 ? 2 * (kHudAnchorY - pad - inner) : H - next - pad - 2 * inner;
+        const float scale = h > avail ? avail / h : 1.0f; // shrink to fit
+        h *= scale;
+        const float top = next < 0 ? kHudAnchorY - h * 0.5f - inner : next;
+        DrawHudCard(dl, ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, top + h + 2 * inner), ui);
+        DrawHudContent(groups, dl, ImVec2(kHudX + pad + inner, top + inner), contentW, scale);
+    }
     ImGui::End();
 }
 
@@ -2343,6 +2759,10 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "up") w.up = std::clamp(v, -10.0f, 15.0f);
         else if (k == "side") w.side = std::clamp(v, -10.0f, 10.0f);
         else if (k == "tilt") w.tilt = std::clamp(v, 0.0f, 90.0f);
+        else if (k == "watch") w.watch = v > 0.5f;
+        else if (k == "media") w.media = v > 0.5f;
+        else if (k == "batteries") w.batteries = v > 0.5f;
+        else if (k == "look_to_show") w.lookToShow = v > 0.5f;
         else if (k == "pose") {
             float* m = &w.pose[0][0];
             w.custom = std::sscanf(line.c_str() + eq + 1, "%f %f %f %f %f %f %f %f %f %f %f %f", &m[0], &m[1], &m[2], &m[3], &m[4],
@@ -2357,7 +2777,8 @@ void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
     std::ofstream f(folder / "wrist.ini");
     f << "# FragmentsVR wrist display (set on the Add-ons page)\n"
       << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
-      << "\ntilt=" << w.tilt << "\n";
+      << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries
+      << "\nlook_to_show=" << w.lookToShow << "\n";
     if (w.custom) {
         f << "pose=";
         for (int r = 0; r < 3; ++r)
@@ -2413,6 +2834,16 @@ vr::HmdMatrix34_t WristTransform(const WristSettings& w)
     return { { { 1, 0, 0, side }, { 0, c, -sn, w.up / 100.0f }, { 0, sn, c, w.along / 100.0f } } };
 }
 
+// The overlay itself: shifted so its first card (kHudAnchorY), not the texture's middle,
+// sits where WristTransform says.
+vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w)
+{
+    const float metersPerPixel = w.size / 100.0f / kHudWidth;
+    const float up = (kHudHeight * 0.5f - kHudAnchorY) * metersPerPixel; // the anchor, above the middle
+    const vr::HmdMatrix34_t shift = { { { 1, 0, 0, 0 }, { 0, 1, 0, -up }, { 0, 0, 1, 0 } } };
+    return Mul(WristTransform(w), shift);
+}
+
 // A labeled slider in the settings pages' style: label left, value right, track below.
 bool WristSlider(const char* label, float* v, float mn, float mx, float def, const char* fmt, float width)
 {
@@ -2460,7 +2891,7 @@ void WristCard(Ui& ui, float width)
     const WristSettings before = w;
     BeginCard("wrist", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "WRIST DISPLAY");
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "PLACEMENT");
     ImGui::Dummy(ImVec2(0, 2 * S()));
     Text(g_fonts.semibold, g_fonts.base, col::Text, "Hand");
     if (Segmented({ "Left", "Right" }, &w.hand, inner) && w.custom)
@@ -2469,7 +2900,7 @@ void WristCard(Ui& ui, float width)
     Text(g_fonts.semibold, g_fonts.base, col::Text, "Preview");
     ImGui::SameLine(0, 10 * S());
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * S());
-    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "Shows a sample while you line it up, even with nothing to show.");
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "With the watch off: shows a sample while you line it up.");
     ImGui::SameLine(inner - 50 * S());
     Switch("preview", &w.preview);
     ImGui::Dummy(ImVec2(0, 10 * S()));
@@ -2482,16 +2913,19 @@ void WristCard(Ui& ui, float width)
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + colW);
     Text(g_fonts.semibold, g_fonts.base * 0.9f, col::Text, "Move it by hand");
     Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim,
-        "Turn on Preview, then reach over with your other hand, hold grip on the display and move or turn it. Let go to keep it there.");
+        "With the SteamVR menu open, reach over with your other hand, hold grip on the watch and move or turn it. Let go to keep it there.");
     ImGui::PopTextWrapPos();
     ImGui::Dummy(ImVec2(0, 4 * S()));
     if (GhostButton("Reset position")) {
-        const float hand = w.hand, size = w.size;
-        const bool preview = w.preview;
-        w = WristSettings();
-        w.hand = hand;
-        w.size = size;
-        w.preview = preview;
+        WristSettings fresh; // only the position resets
+        fresh.hand = w.hand;
+        fresh.size = w.size;
+        fresh.preview = w.preview;
+        fresh.watch = w.watch;
+        fresh.media = w.media;
+        fresh.batteries = w.batteries;
+        fresh.lookToShow = w.lookToShow;
+        w = fresh;
     }
     ImGui::EndGroup();
     EndCard();
@@ -2501,6 +2935,47 @@ void WristCard(Ui& ui, float width)
         ++ui.wristVersion;
     if (placed && ui.addons)
         SaveWrist(ui.addons->Folder(), w);
+}
+
+void DrawWatchPage(Ui& ui, float width)
+{
+    WristSettings& w = ui.wrist;
+    const WristSettings before = w;
+    BeginCard("watch", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "WATCH");
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    auto row = [&](const char* id, const char* title, const char* detail, bool* value, bool enabled) {
+        ImGui::BeginDisabled(!enabled);
+        const float y = ImGui::GetCursorPosY();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner - 80 * S());
+        Text(g_fonts.semibold, g_fonts.base, enabled ? col::Text : col::Dim, title);
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, detail);
+        ImGui::PopTextWrapPos();
+        const float after = ImGui::GetCursorPosY();
+        ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 50 * S(), y + 6 * S()));
+        Switch(id, value);
+        ImGui::SetCursorPosY(std::max(after, ImGui::GetCursorPosY()) + 10 * S());
+        ImGui::Dummy(ImVec2(0, 0)); // (ImGui wants an item after moving the cursor)
+        ImGui::EndDisabled();
+    };
+    row("watch", "Watch", "Time and date on your wrist. Add-ons show under it.", &w.watch, true);
+    row("media", "Media",
+        "What's playing on the PC (Spotify, browsers, anything in Windows' media controls), with previous, play/pause and "
+        "next. Touch a button with the tip of your other controller.",
+        &w.media, w.watch);
+    row("batteries", "Batteries", "Headset, controllers and trackers that report their battery to SteamVR.", &w.batteries, w.watch);
+    row("look", "Only when you look at it",
+        "Fades in as you turn your wrist toward you. Always shown while the SteamVR menu is open, so you can move it.", &w.lookToShow,
+        true);
+    EndCard();
+    if (before.watch != w.watch || before.media != w.media || before.batteries != w.batteries || before.lookToShow != w.lookToShow) {
+        ++ui.wristVersion;
+        if (ui.addons)
+            SaveWrist(ui.addons->Folder(), w);
+    }
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    WristCard(ui, width);
 }
 
 void DrawAddonsPage(Ui& ui, float width)
@@ -2516,7 +2991,8 @@ void DrawAddonsPage(Ui& ui, float width)
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
     Text(g_fonts.regular, g_fonts.base, col::Text,
         "Small Lua scripts that react to what happens in VRChat and show it on your wrist. "
-        "Put .lua files in the add-ons folder: changes load right away.");
+        "Put .lua files in the add-ons folder: changes load right away. What they show appears under the watch "
+        "(placed on the Watch page).");
     ImGui::PopTextWrapPos();
     ImGui::Dummy(ImVec2(0, 6 * S()));
     if (GhostButton("Open add-ons folder"))
@@ -2531,8 +3007,6 @@ void DrawAddonsPage(Ui& ui, float width)
                                                                 : "Following VRChat's " + host.VrchatLogName();
     Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, following.c_str());
     EndCard();
-    ImGui::Dummy(ImVec2(0, 4 * S()));
-    WristCard(ui, width);
 
     if (host.List().empty()) {
         ImGui::Dummy(ImVec2(0, 4 * S()));
@@ -2571,14 +3045,8 @@ void DrawAddonsPage(Ui& ui, float width)
             ImDrawList* dl = ImGui::GetWindowDrawList();
             dl->AddRectFilled(p, ImVec2(p.x + pw + 28 * S(), p.y + h + 24 * S()), U32(ImVec4(0.055f, 0.06f, 0.08f, 0.94f)), 14 * S());
             dl->AddRect(p, ImVec2(p.x + pw + 28 * S(), p.y + h + 24 * S()), U32(col::Accent, 0.45f), 14 * S(), 0, 1.5f * S());
-            float y = p.y + 12 * S();
-            for (const addons::HudLine& line : a->hud) { // this add-on's lines only
-                ImFont* font = line.size >= 1.5f ? g_fonts.semibold : g_fonts.regular;
-                const float px = 30.0f * line.size * scale;
-                const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
-                dl->AddText(font, px, ImVec2(p.x + 14 * S() + (pw - ts.x) * 0.5f, y), U32(HudColor(line.color)), line.text.c_str());
-                y += ts.y;
-            }
+            // This add-on's lines only.
+            const float y = p.y + 12 * S() + DrawHudContent({ &a->hud }, dl, ImVec2(p.x + 14 * S(), p.y + 12 * S()), pw, scale);
             ImGui::Dummy(ImVec2(pw + 28 * S(), y - p.y + 12 * S()));
         }
         const ImVec2 end = ImGui::GetCursorPos();
@@ -2702,6 +3170,8 @@ void DrawPanel(DriverLink& link, Ui& ui)
     ImGui::BeginChild("page", ImVec2(contentW + 14 * k, D.y - top), ImGuiChildFlags_None);
     if (std::strcmp(kPages[ui.page], "Add-ons") == 0) {
         DrawAddonsPage(ui, contentW); // works without the driver
+    } else if (std::strcmp(kPages[ui.page], "Watch") == 0) {
+        DrawWatchPage(ui, contentW);
     } else if (!link.connected) {
         Text(g_fonts.regular, g_fonts.base, col::Dim,
             "Can't reach the FragmentsVR driver. Start SteamVR with FragmentsVR as the headset.");
@@ -2859,6 +3329,63 @@ void EnsurePlaySpace()
     Log("play space: created a standing space with far-away walls (%s)", ok ? "saved" : "commit failed");
 }
 
+// ---------------------------------------------------------------- the watch
+
+std::string Utf8String(const wchar_t* w)
+{
+    char buf[256];
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), nullptr, nullptr);
+    return n > 0 ? std::string(buf, n - 1) : std::string();
+}
+
+// Now, the way Windows is set to show it: "21:55" (or "9:55 PM"), "29/11/2026 Sunday".
+void FormatClock(std::string* time, std::string* date)
+{
+    wchar_t t[64] = {}, d[64] = {}, day[32] = {};
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, t, 64);
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, d, 64, nullptr);
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"dddd", day, 32, nullptr);
+    *time = Utf8String(t);
+    *date = Utf8String(d) + " " + Utf8String(day);
+}
+
+// Every SteamVR device that reports a battery: headset first, then left and right
+// controllers, then trackers.
+std::vector<Ui::Battery> ReadBatteries()
+{
+    std::vector<Ui::Battery> out;
+    vr::IVRSystem* sys = vr::VRSystem();
+    if (!sys)
+        return out;
+    for (vr::TrackedDeviceIndex_t i = 0; i < vr::k_unMaxTrackedDeviceCount; ++i) {
+        if (!sys->IsTrackedDeviceConnected(i))
+            continue;
+        const vr::ETrackedDeviceClass cls = sys->GetTrackedDeviceClass(i);
+        if (cls != vr::TrackedDeviceClass_HMD && cls != vr::TrackedDeviceClass_Controller && cls != vr::TrackedDeviceClass_GenericTracker)
+            continue;
+        vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+        if (!sys->GetBoolTrackedDeviceProperty(i, vr::Prop_DeviceProvidesBatteryStatus_Bool, &err) || err != vr::TrackedProp_Success)
+            continue;
+        const float level = sys->GetFloatTrackedDeviceProperty(i, vr::Prop_DeviceBatteryPercentage_Float, &err);
+        if (err != vr::TrackedProp_Success)
+            continue;
+        Ui::Battery b;
+        b.level = std::clamp(level, 0.0f, 1.0f);
+        b.charging = sys->GetBoolTrackedDeviceProperty(i, vr::Prop_DeviceIsCharging_Bool);
+        if (cls == vr::TrackedDeviceClass_HMD) {
+            b.kind = 0;
+        } else if (cls == vr::TrackedDeviceClass_Controller) {
+            const vr::ETrackedControllerRole role = sys->GetControllerRoleForTrackedDeviceIndex(i);
+            b.kind = role == vr::TrackedControllerRole_LeftHand ? 1 : role == vr::TrackedControllerRole_RightHand ? 2 : 3;
+        } else {
+            b.kind = 3;
+        }
+        out.push_back(b);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const Ui::Battery& a, const Ui::Battery& b) { return a.kind < b.kind; });
+    return out;
+}
+
 // ---------------------------------------------------------------- SteamVR dashboard tab
 
 int RunOverlay()
@@ -2920,13 +3447,23 @@ int RunOverlay()
     // Grabbing the wrist display (SteamVR menu open): the other hand's grip, from the driver.
     vr::HmdMatrix34_t grabOffset{};
     bool gripWasDown = false;
-    const int addonsPage = static_cast<int>(std::find_if(std::begin(kPages), std::end(kPages),
-                                               [](const char* p) { return std::strcmp(p, "Add-ons") == 0; }) - std::begin(kPages));
+    const int watchPage = static_cast<int>(std::find_if(std::begin(kPages), std::end(kPages),
+                                               [](const char* p) { return std::strcmp(p, "Watch") == 0; }) - std::begin(kPages));
+    // The watch: what's playing (its own thread), the time, batteries.
+    media::Player player;
+    player.Start();
+    ui.player = &player;
+    uint64_t mediaSeen = 0, watchVersion = 1, hudShownWatch = 0;
+    auto lastBatteryPoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    float hudAlpha = -1; // faded in while you look at it (lookToShow)
+    bool pokeDown = false;
+    auto pressedAt = std::chrono::steady_clock::now(), lastFade = pressedAt;
     auto submitHud = [&] {
         vr::Texture_t t{ hudTexture.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
         vr::VROverlay()->SetOverlayTexture(hud, &t);
         hudShownVersion = addonHost.HudVersion();
         hudShownWrist = ui.wristVersion;
+        hudShownWatch = watchVersion;
     };
 
     DriverLink link;
@@ -2976,7 +3513,30 @@ int RunOverlay()
 
         addonHost.Update();
         const bool dashboardOpen = vr::VROverlay()->IsDashboardVisible();
-        const bool adjusting = dashboardOpen && visible && ui.page == addonsPage;
+        const bool adjusting = dashboardOpen && visible && ui.page == watchPage;
+        // The watch's content: the clock each minute, media as it changes, batteries every 2 s.
+        if (ui.wrist.watch) {
+            std::string time, date;
+            FormatClock(&time, &date);
+            if (time != ui.watch.time || date != ui.watch.date) {
+                ui.watch.time = time;
+                ui.watch.date = date;
+                ++watchVersion;
+            }
+            if (player.Version() != mediaSeen) {
+                mediaSeen = player.Version();
+                ui.watch.media = player.Get();
+                ++watchVersion;
+            }
+            if (now - lastBatteryPoll > std::chrono::seconds(2)) {
+                lastBatteryPoll = now;
+                std::vector<Ui::Battery> batteries = ReadBatteries();
+                if (batteries != ui.watch.batteries) {
+                    ui.watch.batteries = std::move(batteries);
+                    ++watchVersion;
+                }
+            }
+        }
         if (adjusting != ui.wristAdjusting) {
             ui.wristAdjusting = adjusting;
             ++ui.wristVersion;
@@ -2998,9 +3558,9 @@ int RunOverlay()
             // hide when there's nothing to show.
             const vr::TrackedDeviceIndex_t hand = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
                 ui.wrist.hand > 0.5f ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
-            const bool want = (addonHost.HasHud() || ui.wrist.preview) && hand != vr::k_unTrackedDeviceIndexInvalid;
+            const bool want = (ui.wrist.watch || addonHost.HasHud() || ui.wrist.preview) && hand != vr::k_unTrackedDeviceIndexInvalid;
             if (want) {
-                const vr::HmdMatrix34_t pose = WristTransform(ui.wrist);
+                const vr::HmdMatrix34_t pose = HudOverlayTransform(ui.wrist);
                 vr::VROverlay()->SetOverlayWidthInMeters(hud, ui.wrist.size / 100.0f);
                 vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(hud, hand, &pose);
             }
@@ -3048,7 +3608,8 @@ int RunOverlay()
                     const vr::HmdMatrix34_t t = Mul(Inverse(H), Mul(O, grabOffset));
                     std::memcpy(ui.wrist.pose, t.m, sizeof(t.m));
                     ui.wrist.custom = true;
-                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(hud, watch, &t);
+                    const vr::HmdMatrix34_t placed = HudOverlayTransform(ui.wrist);
+                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(hud, watch, &placed);
                 }
                 if (within != ui.wristHot) {
                     ui.wristHot = within;
@@ -3062,8 +3623,82 @@ int RunOverlay()
             ++ui.wristVersion;
         }
 
+        // Fade in while you look at it, and press its buttons by touching them with the
+        // other hand's controller.
+        if (hud != vr::k_ulOverlayHandleInvalid && hudShown) {
+            const bool right = ui.wrist.hand > 0.5f;
+            const vr::TrackedDeviceIndex_t wearer = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                right ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+            const vr::TrackedDeviceIndex_t other = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                right ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+            vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount);
+            float target = 1.0f;
+            int hover = -1;
+            if (wearer < vr::k_unMaxTrackedDeviceCount && poses[wearer].bPoseIsValid && poses[vr::k_unTrackedDeviceIndex_Hmd].bPoseIsValid) {
+                const vr::HmdMatrix34_t& H = poses[wearer].mDeviceToAbsoluteTracking;
+                const vr::HmdMatrix34_t anchor = Mul(H, WristTransform(ui.wrist));
+                const vr::HmdMatrix34_t& E = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
+                if (ui.wrist.lookToShow && !dashboardOpen) {
+                    // Facing your eyes within ~55 degrees.
+                    float v[3] = { E.m[0][3] - anchor.m[0][3], E.m[1][3] - anchor.m[1][3], E.m[2][3] - anchor.m[2][3] };
+                    const float len = std::max(1e-4f, std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+                    const float facing = (anchor.m[0][2] * v[0] + anchor.m[1][2] * v[1] + anchor.m[2][2] * v[2]) / len;
+                    target = facing > 0.57f ? 1.0f : 0.0f;
+                }
+                if (other < vr::k_unMaxTrackedDeviceCount && poses[other].bPoseIsValid && hudAlpha > 0.5f) {
+                    // The other controller's front tip, in the display's own coordinates.
+                    const vr::HmdMatrix34_t& O = poses[other].mDeviceToAbsoluteTracking;
+                    const float tip[3] = { 0.0f, -0.01f, -0.07f };
+                    float pw[3];
+                    for (int r = 0; r < 3; ++r)
+                        pw[r] = O.m[r][0] * tip[0] + O.m[r][1] * tip[1] + O.m[r][2] * tip[2] + O.m[r][3];
+                    const vr::HmdMatrix34_t L = Inverse(Mul(H, HudOverlayTransform(ui.wrist)));
+                    float pl[3];
+                    for (int r = 0; r < 3; ++r)
+                        pl[r] = L.m[r][0] * pw[0] + L.m[r][1] * pw[1] + L.m[r][2] * pw[2] + L.m[r][3];
+                    const float widthM = ui.wrist.size / 100.0f, heightM = widthM * kHudHeight / kHudWidth;
+                    const float u = (pl[0] / widthM + 0.5f) * kHudWidth, vpx = (0.5f - pl[1] / heightM) * kHudHeight;
+                    const float depth = pl[2]; // > 0: in front of the display
+                    for (int i = 0; i < 3; ++i) {
+                        const ImVec4& b = ui.watchButtons[i];
+                        const float m = 10; // a little forgiving around the circle
+                        if (b.z > b.x && u > b.x - m && u < b.z + m && vpx > b.y - m && vpx < b.w + m && depth > -0.03f && depth < 0.06f)
+                            hover = i;
+                    }
+                    const bool touching = hover >= 0 && depth < 0.012f;
+                    if (touching && !pokeDown && ui.player) {
+                        ui.player->Send(hover == 0 ? media::Command::Previous : hover == 1 ? media::Command::PlayPause : media::Command::Next);
+                        if (hover == 1) // show the new state right away; the real one follows
+                            ui.watch.media.playing = !ui.watch.media.playing;
+                        ui.watchPress = hover;
+                        pressedAt = now;
+                        char reply[16];
+                        if (vr::IVRDebug* debug = vr::VRDebug())
+                            debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, right ? "buzz 0" : "buzz 1", reply, sizeof(reply));
+                        ++watchVersion;
+                    }
+                    pokeDown = hover >= 0 ? (pokeDown || touching) && depth < 0.03f : false;
+                }
+            }
+            if (ui.watchPress >= 0 && now - pressedAt > std::chrono::milliseconds(250)) {
+                ui.watchPress = -1;
+                ++watchVersion;
+            }
+            if (hover != ui.watchHover) {
+                ui.watchHover = hover;
+                ++watchVersion;
+            }
+            const float dt = std::min(0.1f, std::chrono::duration<float>(now - lastFade).count());
+            lastFade = now;
+            const float before = hudAlpha;
+            hudAlpha = hudAlpha < 0 ? target : target > hudAlpha ? std::min(target, hudAlpha + dt * 6.0f) : std::max(target, hudAlpha - dt * 4.0f);
+            if (std::fabs(hudAlpha - before) > 0.001f)
+                vr::VROverlay()->SetOverlayAlpha(hud, hudAlpha);
+        }
+
         const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid &&
-                              (addonHost.HudVersion() != hudShownVersion || ui.wristVersion != hudShownWrist);
+                              (addonHost.HudVersion() != hudShownVersion || ui.wristVersion != hudShownWrist || watchVersion != hudShownWatch);
 
         if (!visible && drawnOnce) {
             wasVisible = false;
@@ -3073,7 +3708,8 @@ int RunOverlay()
                 RenderTo(context.Get(), nullptr, link, ui, hudTexture.rtv.Get(), false);
                 submitHud();
             }
-            Sleep(dashboardOpen && hudShown ? 11 : 50); // smooth while it can be grabbed
+            // Smooth while it can be grabbed, fades or can be pressed.
+            Sleep(hudShown && (dashboardOpen || ui.wrist.watch) ? 11 : 50);
             continue;
         }
         const bool refreshed = link.Sync();
@@ -3158,6 +3794,11 @@ void FillDemo(DriverLink& link, int step)
     ++link.statsVersion;
 }
 
+bool g_shotNoWatch = false, g_shotNoMedia = false; // --no-watch, --no-media
+int g_shotHover = -1;                               // --hover N: a watch button as if touched
+std::wstring g_wristReplayLog; // --wrist-replay
+double g_wristReplayAt = 0;    // --at
+
 int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bool demo, int breakdown)
 {
     ComPtr<ID3D11Device> device;
@@ -3178,13 +3819,25 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     ui.breakdown = breakdown;
     LoadLogo(device.Get(), ui);
     addons::Host addonHost;
-    if (demo)
+    if (!g_wristReplayLog.empty() && g_wristReplayAt > 0)
+        addonHost.TestRun(ExeDir() / "addons", g_wristReplayLog, g_wristReplayAt);
+    else if (demo)
         addonHost.FillDemo();
     else
         addonHost.Start(ExeDir() / "addons");
     ui.addons = &addonHost;
     Offscreen hudTexture;
     hudTexture.Create(device.Get(), kHudWidth, kHudHeight);
+    // The watch, with fixed sample content (--no-watch: without it; --no-media: nothing playing).
+    ui.wrist.watch = !g_shotNoWatch;
+    ui.watch.time = "21:55";
+    ui.watch.date = "29/11/2026 Sunday";
+    if (!g_shotNoMedia)
+        ui.watch.media = { true, "Let Me In", "Snowmine", "Spotify", true, true, true, true };
+    // Headset and five trackers: what shows today (controllers need the DUMP grant).
+    ui.watch.batteries = { { 0, 0.73f, false }, { 3, 0.86f, false }, { 3, 0.88f, false }, { 3, 0.89f, false }, { 3, 0.18f, false },
+        { 3, 0.52f, true } };
+    ui.watchHover = g_shotHover;
 
     const bool vr = !demo && InitVr(vr::VRApplication_Background, 1);
     DriverLink link;
@@ -3214,7 +3867,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get());
     }
     bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);
-    if (addonHost.HasHud()) { // the wrist display too, next to it
+    if (addonHost.HasHud() || ui.wrist.watch) { // the wrist display too, next to it
         std::filesystem::path hudOut = out;
         hudOut.replace_filename(out.stem().string() + "_wrist.png");
         ok = SavePng(device.Get(), context.Get(), hudTexture.texture.Get(), hudOut) && ok;
@@ -3705,6 +4358,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         const size_t bd = a.find(L"--breakdown");
         const int breakdown = bd == std::wstring::npos ? -1 : std::clamp(_wtoi(a.c_str() + bd + 11), 0, 3);
         g_demoHealthy = a.find(L"--healthy") != std::wstring::npos;
+        g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;
+        g_shotNoMedia = a.find(L"--no-media") != std::wstring::npos;
+        if (const size_t hv = a.find(L"--hover"); hv != std::wstring::npos)
+            g_shotHover = _wtoi(a.c_str() + hv + 7);
+        // --wrist-replay <VRChat log> --at 2026.11.28-23:51:25: the wrist display as the
+        // bundled add-ons drew it at that moment of the log.
+        const size_t wr = a.find(L"--wrist-replay");
+        const size_t at = a.find(L"--at");
+        if (wr != std::wstring::npos && at != std::wstring::npos) {
+            std::wistringstream logIn(a.substr(wr + 14));
+            logIn >> g_wristReplayLog;
+            std::tm tm{};
+            if (swscanf_s(a.c_str() + at + 4, L" %d.%d.%d-%d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                    &tm.tm_hour, &tm.tm_min, &tm.tm_sec) == 6) {
+                tm.tm_year -= 1900;
+                tm.tm_mon -= 1;
+                tm.tm_isdst = -1;
+                g_wristReplayAt = static_cast<double>(std::mktime(&tm));
+            }
+        }
         return RunScreenshot(path, page, size, a.find(L"--demo") != std::wstring::npos, breakdown);
     }
     return RunOverlay();

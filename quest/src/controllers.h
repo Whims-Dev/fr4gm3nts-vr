@@ -24,6 +24,10 @@ public:
 
     void Vibrate(int hand, float durationSeconds, float frequency, float amplitude);
 
+    // Battery 0..1 through XR_EXT_interaction_profile_battery_state_display (when the
+    // runtime has it and it was enabled); -1 when unknown.
+    float Battery(int hand) const;
+
 private:
     XrAction MakeAction(const char* name, const char* localized, XrActionType type);
     XrPath Path(const char* s);

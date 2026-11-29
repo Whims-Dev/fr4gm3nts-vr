@@ -22,6 +22,15 @@ struct HudLine
     std::string text;
     float size = 1.0f;   // 1 = normal, 2 = twice as big
     uint32_t color = 0;  // 0xRRGGBB, 0 = default text color
+    std::string style;   // "" (plain), "label", "badge", "chips" or "meter" (see addons/README.md)
+    std::vector<std::string> chips; // style "chips"
+    float value = 0, max = 0, change = 0; // style "meter": filled, out of, just gained (+) / lost (-)
+
+    bool operator==(const HudLine& o) const
+    {
+        return text == o.text && size == o.size && color == o.color && style == o.style && chips == o.chips &&
+            value == o.value && max == o.max && change == o.change;
+    }
 };
 
 struct Addon
@@ -68,7 +77,8 @@ public:
     // `fvr_settings --test-addons <VRChat log>`: runs the add-ons in `folder` over a saved
     // log with the clock following the log's timestamps, and reports every change to the
     // wrist display. For testing add-ons without playing.
-    void TestRun(const std::filesystem::path& folder, const std::filesystem::path& vrchatLog);
+    // With `until` (Unix time), stops there and leaves the wrist as it was at that moment.
+    void TestRun(const std::filesystem::path& folder, const std::filesystem::path& vrchatLog, double until = 0);
 
 private:
     friend struct Api;

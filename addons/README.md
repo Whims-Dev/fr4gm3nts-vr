@@ -58,6 +58,11 @@ before. Use the `time` you're given rather than `fvr.time()` when reacting to lo
 | Call | Does |
 |---|---|
 | `hud.set(lines)` | Shows `lines` on the wrist (replacing what this add-on showed before). Each line is a string, or a table: `{ text = "7:42", size = 2.4, color = "#5CE0EB" }`. `size` is 0.5 to 3 (1 = normal), `color` is `"#RRGGBB"` or `0xRRGGBB`. Up to 12 lines. |
+| `hud.set` styles | Add `style = ...` to a line for something fancier than plain text (big lines, `size` 1.5 and up, are drawn bold with a soft glow): |
+| `"label"` | Small spaced-out capitals between two short rules: a heading. `{ text = "SlashCo round", size = 0.75, style = "label" }` |
+| `"badge"` | A tinted pill with a dot, for events. `{ text = "Helicopter called", size = 0.8, style = "badge", color = "#5CE0EB" }` |
+| `"chips"` | A row of outlined pills from a list, wrapping as needed. `{ style = "chips", chips = { "The Rock", "The Baby ×2" }, size = 0.7, color = "#F5BE4F" }` |
+| `"meter"` | The text, then a bar of `max` segments with `value` of them lit. `change` (e.g. `2` or `-3`) highlights the ones just gained or lost. `{ text = "Health 8", style = "meter", value = 8, max = 10, change = -2, color = "#6BE38A" }` |
 | `hud.clear()` | Removes this add-on's lines. The wrist display hides when no add-on shows anything. |
 | `fvr.time()` | Now, in Unix seconds (with fractions). |
 | `fvr.format_duration(seconds)` | `"7:42"` or `"1:02:03"`. |

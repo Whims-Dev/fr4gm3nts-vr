@@ -157,6 +157,35 @@ struct Api
                 lua_getfield(L, -1, "color");
                 line.color = ParseColor(L, -1);
                 lua_pop(L, 1);
+                lua_getfield(L, -1, "style");
+                if (lua_type(L, -1) == LUA_TSTRING) {
+                    const std::string style = lua_tostring(L, -1);
+                    if (style == "label" || style == "badge" || style == "chips" || style == "meter")
+                        line.style = style;
+                }
+                lua_pop(L, 1);
+                lua_getfield(L, -1, "chips");
+                if (lua_type(L, -1) == LUA_TTABLE) {
+                    const lua_Integer count = luaL_len(L, -1);
+                    for (lua_Integer c = 1; c <= count && c <= 12; ++c) {
+                        lua_geti(L, -1, c);
+                        std::string chip = luaL_tolstring(L, -1, nullptr);
+                        lua_pop(L, 2);
+                        if (chip.size() > 60)
+                            chip.resize(60);
+                        line.chips.push_back(std::move(chip));
+                    }
+                }
+                lua_pop(L, 1);
+                auto number = [&](const char* key, float lo, float hi) {
+                    lua_getfield(L, -1, key);
+                    const float v = lua_isnumber(L, -1) ? std::clamp(static_cast<float>(lua_tonumber(L, -1)), lo, hi) : 0.0f;
+                    lua_pop(L, 1);
+                    return v;
+                };
+                line.max = number("max", 0, 30);
+                line.value = number("value", 0, 30);
+                line.change = number("change", -30, 30);
             } else {
                 line.text = luaL_tolstring(L, -1, nullptr);
                 lua_pop(L, 1);
@@ -167,10 +196,7 @@ struct Api
             lines.push_back(std::move(line));
         }
         Addon* a = Self(L);
-        bool same = lines.size() == a->hud.size();
-        for (size_t i = 0; same && i < lines.size(); ++i)
-            same = lines[i].text == a->hud[i].text && lines[i].size == a->hud[i].size && lines[i].color == a->hud[i].color;
-        if (!same) {
+        if (lines != a->hud) {
             a->hud = std::move(lines);
             ++g_host->m_hudVersion;
         }
@@ -601,7 +627,7 @@ bool Host::HasHud() const
     return false;
 }
 
-void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog)
+void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double until)
 {
     m_folder = folder;
     m_demo = true; // no live log reading
@@ -630,20 +656,25 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog)
         Log(s);
     };
     double nextTick = m_testClock;
+    auto tick = [&](double t) {
+        m_testClock = t;
+        for (auto& a : m_addons) {
+            if (a->L && lua_getglobal(a->L, "on_update") == LUA_TFUNCTION) {
+                lua_pushnumber(a->L, 10.0);
+                Call(*a, "on_update", 1);
+            } else if (a->L) {
+                lua_pop(a->L, 1);
+            }
+        }
+        report(t);
+    };
     for (const LogLine& line : lines) {
+        if (until > 0 && line.time > until)
+            break;
         // Ticks in between, as if time passed (every 10 s, enough to see timers move).
         while (nextTick + 10 <= line.time) {
             nextTick += 10;
-            m_testClock = nextTick;
-            for (auto& a : m_addons) {
-                if (a->L && lua_getglobal(a->L, "on_update") == LUA_TFUNCTION) {
-                    lua_pushnumber(a->L, 10.0);
-                    Call(*a, "on_update", 1);
-                } else if (a->L) {
-                    lua_pop(a->L, 1);
-                }
-            }
-            report(m_testClock);
+            tick(nextTick);
         }
         m_testClock = std::max(m_testClock, line.time);
         if (line.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
@@ -653,6 +684,8 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog)
                 Deliver(*a, line);
         report(line.time);
     }
+    if (until > 0)
+        tick(until); // the wrist exactly as it was then (fvr.time() stays there)
     for (const auto& a : m_addons)
         if (!a->error.empty())
             Log(a->fileName + " stopped: " + a->error);
@@ -667,9 +700,13 @@ void Host::FillDemo()
     a->fileName = "slashco.lua";
     a->name = "SlashCo";
     a->description = "Round timer and the round's special items, on your wrist. The final time stays up for a minute after a round ends.";
-    a->version = "1.1";
-    a->hud = { { "SLASHCO ROUND", 0.8f, 0x9AA3B5 }, { "7:42", 2.4f, 0 }, { "The Rock  Â·  The Baby x2", 0.8f, 0xF5BE4F },
-        { "Deathward  Â·  Airport Jungle Juice", 0.8f, 0xF5BE4F } };
+    a->version = "1.4";
+    HudLine items{ "", 0.7f, 0xF5BE4F, "chips" };
+    items.chips = { "The Rock", "The Baby \xC3\x97" "2", "Deathward", "Airport Jungle Juice" };
+    HudLine health{ "Health 8", 0.8f, 0x6BE38A, "meter" };
+    health.value = 8;
+    health.max = 10;
+    a->hud = { { "SlashCo round", 0.75f, 0, "label" }, { "7:42", 2.6f, 0 }, health, items };
     m_addons.push_back(std::move(a));
     auto b = std::make_unique<Addon>();
     b->fileName = "my_test.lua";

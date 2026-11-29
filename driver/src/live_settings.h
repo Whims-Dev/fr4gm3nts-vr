@@ -44,6 +44,8 @@ enum class Setting : int
     ControllerYaw,
     ControllerRoll,
     FingerCurl, // finger poses for games (skeletal input) from the controllers' touch sensors
+    HapticStrength, // vibration amplitude multiplier
+    HapticMinMs,    // shortest vibration sent to the headset
     // Face & eyes (live)
     VrchatFaceOsc,
     VrchatOscPort,

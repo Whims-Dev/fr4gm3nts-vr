@@ -227,4 +227,16 @@ void ControllerInput::Vibrate(int hand, float durationSeconds, float frequency, 
     xrApplyHapticFeedback(m_session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&v));
 }
 
+float ControllerInput::Battery(int hand) const
+{
+    if (!m_ready || hand < 0 || hand > 1)
+        return -1.0f;
+    XrBatteryStateDisplayEXT battery{ XR_TYPE_BATTERY_STATE_DISPLAY_EXT };
+    XrInteractionProfileState state{ XR_TYPE_INTERACTION_PROFILE_STATE, &battery };
+    if (XR_FAILED(xrGetCurrentInteractionProfile(m_session, m_hand[hand], &state)) ||
+        (battery.stateFlags & XR_BATTERY_STATE_DISPLAY_STATE_VALID_BIT_EXT) == 0)
+        return -1.0f;
+    return battery.batteryLevel < 0.0f ? 0.0f : (battery.batteryLevel > 1.0f ? 1.0f : battery.batteryLevel);
+}
+
 } // namespace fvr

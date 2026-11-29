@@ -23,6 +23,7 @@ target_compile_definitions(lua54 PRIVATE _CRT_SECURE_NO_WARNINGS)
 add_executable(fvr_settings WIN32
     fvr_settings/main.cpp
     fvr_settings/addons.cpp
+    fvr_settings/media.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
@@ -33,7 +34,7 @@ add_executable(fvr_settings WIN32
 target_include_directories(fvr_settings SYSTEM PRIVATE
     ${FRAGMENTS_THIRD_PARTY}/openvr/headers ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh shell32
+target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh shell32 windowsapp
     ${FRAGMENTS_THIRD_PARTY}/openvr/lib/win64/openvr_api.lib)
 set(FVR_SETTINGS_DIR ${FRAGMENTS_DRIVER_PACKAGE}/bin/win64)
 set_target_properties(fvr_settings PROPERTIES

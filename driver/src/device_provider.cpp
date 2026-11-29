@@ -112,7 +112,11 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
         if (m_osc)
             m_osc->OnFace(f);
     };
-    cb.onStatus = [hmd](const proto::HeadsetStatus& s) { hmd->OnHeadsetStatus(s); };
+    cb.onStatus = [hmd, left, right](const proto::HeadsetStatus& s) {
+        hmd->OnHeadsetStatus(s);
+        left->SetBattery(s.controllerBattery[0]);
+        right->SetBattery(s.controllerBattery[1]);
+    };
     cb.onFeedback = [this](const proto::StreamFeedback& fb) { OnStreamFeedback(fb); };
     cb.onDisconnect = [hmd, left, right] {
         hmd->OnHeadsetDisconnected();
@@ -318,6 +322,14 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
         snprintf(b, sizeof(b), "%.2f %.2f", m_controllers[0] ? m_controllers[0]->GripValue() : 0.0f,
             m_controllers[1] ? m_controllers[1]->GripValue() : 0.0f);
         return b;
+    }
+    if (cmd.rfind("buzz ", 0) == 0) {
+        // "buzz 0" / "buzz 1": a short tick on that hand, when you press a button on the
+        // panel's wrist watch.
+        const int hand = cmd[5] == '1' ? 1 : 0;
+        if (m_network)
+            m_network->SendHaptic(hand, 0.03f, 160.0f, 0.6f);
+        return "ok";
     }
     if (cmd == "restart") {
         // SteamVR's own restart flow (it asks the user and restarts cleanly).
@@ -581,8 +593,18 @@ void DeviceProvider::RunFrame()
         if (event.eventType == vr::VREvent_Input_HapticVibration && m_network) {
             const vr::VREvent_HapticVibration_t& h = event.data.hapticVibration;
             for (auto& c : m_controllers) {
-                if (c && c->OwnsHaptic(h.componentHandle))
-                    m_network->SendHaptic(c->Hand(), h.fDurationSeconds, h.fFrequency, h.fAmplitude);
+                if (c && c->OwnsHaptic(h.componentHandle)) {
+                    // Quest motors need help to feel like games intend (the same fixes ALVR
+                    // and Virtual Desktop make): a stronger push, pulses long enough to spin
+                    // up, and the frequency left to the headset. Games' frequencies are tuned
+                    // for other controllers' motors and land off the Quest's sweet spot.
+                    const float strength = m_settings->Get(Setting::HapticStrength);
+                    const float minSeconds = m_settings->Get(Setting::HapticMinMs) / 1000.0f;
+                    const float amplitude = std::clamp(h.fAmplitude * strength, 0.0f, 1.0f);
+                    if (amplitude <= 0.0f)
+                        continue;
+                    m_network->SendHaptic(c->Hand(), std::max(h.fDurationSeconds, minSeconds), 0.0f, amplitude);
+                }
             }
         }
     }
