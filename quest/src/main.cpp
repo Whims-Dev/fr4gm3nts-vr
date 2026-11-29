@@ -139,6 +139,9 @@ private:
     bool m_hasEyeTracking = false;
     bool m_hasFaceTracking = false;
     bool m_hasLocalDimming = false;
+    bool m_hasPerfSettings = false;
+    bool m_hasThreadSettings = false;
+    void RequestPerformance();
     double m_lastStatusTime = -1e9;
     void SendStatusIfDue();
     float m_refreshRate = 90.0f;
@@ -311,6 +314,12 @@ bool App::InitOpenXr()
     m_hasFaceTracking = has(XR_FB_FACE_TRACKING2_EXTENSION_NAME);
     if (m_hasFaceTracking)
         enabled.push_back(XR_FB_FACE_TRACKING2_EXTENSION_NAME);
+    m_hasPerfSettings = has(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (m_hasPerfSettings)
+        enabled.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    m_hasThreadSettings = has(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+    if (m_hasThreadSettings)
+        enabled.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
     LOGI("extensions: local floor %d, refresh rate %d, layer sharpening %d, eye tracking %d, face tracking %d",
         m_hasLocalFloor, m_hasRefreshRate, m_hasLayerSettings, m_hasEyeTracking, m_hasFaceTracking);
 
@@ -461,6 +470,7 @@ void App::PollXrEvents()
                         if (setRate && XR_SUCCEEDED(setRate(m_session, 90.0f)))
                             m_refreshRate = 90.0f;
                     }
+                    RequestPerformance();
                 }
             } else if (m_state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(m_session);
@@ -472,6 +482,31 @@ void App::PollXrEvents()
             m_exit = true;
         }
         ev = { XR_TYPE_EVENT_DATA_BUFFER };
+    }
+}
+
+// Without these the headset runs its GPU at a low default clock and treats our drawing like
+// any background work, so a frame now and then isn't finished when the headset's compositor
+// shows it: that frame tears (a thin line where old and new picture meet).
+void App::RequestPerformance()
+{
+    if (m_hasPerfSettings) {
+        PFN_xrPerfSettingsSetPerformanceLevelEXT setLevel = nullptr;
+        xrGetInstanceProcAddr(m_instance, "xrPerfSettingsSetPerformanceLevelEXT",
+            reinterpret_cast<PFN_xrVoidFunction*>(&setLevel));
+        if (setLevel) {
+            // Sustained high: the most the headset holds without heating up.
+            const XrResult cpu = setLevel(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            const XrResult gpu = setLevel(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            LOGI("performance level: CPU %d, GPU %d (0 = ok)", cpu, gpu);
+        }
+    }
+    if (m_hasThreadSettings) {
+        PFN_xrSetAndroidApplicationThreadKHR setThread = nullptr;
+        xrGetInstanceProcAddr(m_instance, "xrSetAndroidApplicationThreadKHR",
+            reinterpret_cast<PFN_xrVoidFunction*>(&setThread));
+        if (setThread)
+            setThread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, static_cast<uint32_t>(gettid()));
     }
 }
 
