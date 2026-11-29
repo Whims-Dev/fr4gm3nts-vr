@@ -36,6 +36,13 @@ public:
 
     VsyncClock& Vsync() { return m_vsync; }
 
+    // Present through SteamVR's compositor (virtual display, with reprojection) instead of
+    // direct mode. Call before SteamVR activates the device. SteamVR then composites each
+    // eye at the full render size, so the foveated packing keeps its extra center detail.
+    void UseVirtualDisplay(vr::IVRVirtualDisplay* display);
+    // Tracking timestamp of the newest headset pose given to SteamVR (0 if none yet).
+    uint64_t NewestPoseTime();
+
     // Current per-eye projection (OpenVR raw tangents: left, right, top, bottom).
     void GetProjection(int eye, float out[4]);
 
@@ -105,6 +112,8 @@ private:
     std::thread m_poseThread;
     std::thread m_vsyncThread;
     std::atomic<bool> m_running{ false };
+    vr::IVRVirtualDisplay* m_virtualDisplay = nullptr; // set: virtual display instead of direct mode
+    uint32_t m_compositeWidth = 0, m_compositeHeight = 0; // per eye, virtual display only
 
     // Recent tracking samples given to SteamVR, for MatchRenderPose.
     struct PoseSample

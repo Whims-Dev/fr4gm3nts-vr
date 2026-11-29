@@ -171,7 +171,15 @@ bool NvencEncoder::Init(ID3D11Device* device, const EncoderSettings& settings)
     init.frameRateNum = settings.fps;
     init.frameRateDen = 1;
     init.enablePTD = 1;
-    init.enableEncodeAsync = 0;
+    // Async mode: wait for each frame on a Windows event instead of inside NVENC. The
+    // synchronous wait sits on the D3D11 device that SteamVR's frame handoff (Present) also
+    // uses, so a 6 ms encode could hold up the handoff and make SteamVR drop frames.
+    NV_ENC_CAPS_PARAM asyncCap{};
+    asyncCap.version = NV_ENC_CAPS_PARAM_VER;
+    asyncCap.capsToQuery = NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT;
+    int asyncSupported = 0;
+    m_api->nvEncGetEncodeCaps(m_encoder, NV_ENC_CODEC_HEVC_GUID, &asyncCap, &asyncSupported);
+    init.enableEncodeAsync = asyncSupported ? 1 : 0;
     init.encodeConfig = &cfg;
 
     st = m_api->nvEncInitializeEncoder(m_encoder, &init);
@@ -191,8 +199,23 @@ bool NvencEncoder::Init(ID3D11Device* device, const EncoderSettings& settings)
     }
     m_bitstream = bs.bitstreamBuffer;
 
-    Log("NVENC: HEVC %ux%u @ %u fps, %.0f Mbps CBR, preset P%u, ultra-low-latency",
-        settings.width, settings.height, settings.fps, settings.bitrateBps / 1e6, settings.preset);
+    if (init.enableEncodeAsync) {
+        m_doneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        auto* ev = new NV_ENC_EVENT_PARAMS{}; // ~1.3 KB: off the stack
+        ev->version = NV_ENC_EVENT_PARAMS_VER;
+        ev->completionEvent = m_doneEvent;
+        st = m_api->nvEncRegisterAsyncEvent(m_encoder, ev);
+        delete ev;
+        if (st != NV_ENC_SUCCESS) {
+            Log("NVENC: async event registration failed (%d): %s", st, LastError());
+            Shutdown();
+            return false;
+        }
+    }
+
+    Log("NVENC: HEVC %ux%u @ %u fps, %.0f Mbps CBR, preset P%u, ultra-low-latency, %s",
+        settings.width, settings.height, settings.fps, settings.bitrateBps / 1e6, settings.preset,
+        init.enableEncodeAsync ? "async" : "sync");
     return true;
 }
 
@@ -270,6 +293,7 @@ bool NvencEncoder::Encode(ID3D11Texture2D* texture, uint64_t frameId, bool force
     pic.outputBitstream = m_bitstream;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pic.inputTimeStamp = frameId;
+    pic.completionEvent = m_doneEvent;
     if (forceKeyframe)
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
 
@@ -278,6 +302,10 @@ bool NvencEncoder::Encode(ID3D11Texture2D* texture, uint64_t frameId, bool force
     if (!ok)
         Log("NVENC: encode failed (%d): %s", st, LastError());
 
+    if (ok && m_doneEvent && WaitForSingleObject(m_doneEvent, 500) != WAIT_OBJECT_0) {
+        Log("NVENC: frame didn't finish encoding in 500 ms");
+        ok = false;
+    }
     if (ok) {
         NV_ENC_LOCK_BITSTREAM lock{};
         lock.version = NV_ENC_LOCK_BITSTREAM_VER;
@@ -330,7 +358,18 @@ void NvencEncoder::Shutdown()
             m_api->nvEncUnregisterResource(m_encoder, r.handle);
         if (m_bitstream)
             m_api->nvEncDestroyBitstreamBuffer(m_encoder, m_bitstream);
+        if (m_doneEvent) {
+            auto* ev = new NV_ENC_EVENT_PARAMS{};
+            ev->version = NV_ENC_EVENT_PARAMS_VER;
+            ev->completionEvent = m_doneEvent;
+            m_api->nvEncUnregisterAsyncEvent(m_encoder, ev);
+            delete ev;
+        }
         m_api->nvEncDestroyEncoder(m_encoder);
+    }
+    if (m_doneEvent) {
+        CloseHandle(m_doneEvent);
+        m_doneEvent = nullptr;
     }
     m_registered.clear();
     m_params.reset();

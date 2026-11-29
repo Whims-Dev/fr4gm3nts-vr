@@ -9,6 +9,7 @@ add_library(driver_fragments SHARED
     src/vrchat_osc.cpp
     src/frame_sink.cpp
     src/direct_mode.cpp
+    src/virtual_display.cpp
     src/network_server.cpp
     src/nvenc_encoder.cpp
     src/preview_window.cpp

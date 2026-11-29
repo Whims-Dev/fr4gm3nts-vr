@@ -24,6 +24,10 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Display controls: local dimming, gamma, brightness, contrast, saturation
 - Headset battery in SteamVR and the panel
 - Exact Quest Pro field of view and IPD passed to SteamVR
+- Troubleshooting on the panel's Overview: what's wrong (GPU, Wi-Fi, encoder, VRAM...) and what to do
+- Add-ons: Lua scripts that react to VRChat's log and show things on a wrist display you
+  place by grabbing it (see [`addons/README.md`](addons/README.md)); includes a SlashCo
+  round timer with the round's special items
 
 ## Requirements
 
@@ -57,6 +61,8 @@ reset-to-default button.
 - `fvr_settings.exe --vrview`: a desktop mirror of the headset view (SteamVR's own
   VR View stays black with direct-mode drivers); also a button on the Overview page
 - `fvr_settings.exe --screenshot out.png [--page N] [--vr] [--demo]`: render a page to a PNG
+- `fvr_settings.exe --test-addons "<VRChat log>"`: replay a saved VRChat log through the
+  add-ons and write every change to the wrist display to `fvr_addon_test.log`
 
 (all in `driver_package\fragments\bin\win64\`). Values are saved in SteamVR's
 `steamvr.vrsettings` under `driver_fragments`.

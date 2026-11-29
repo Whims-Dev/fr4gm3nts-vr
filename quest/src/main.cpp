@@ -132,6 +132,7 @@ private:
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
     bool m_sessionRunning = false;
     bool m_exit = false;
+    void* m_wifiLock = nullptr; // low-latency Wi-Fi lock (a JNI global ref)
 
     bool m_hasLocalFloor = false;
     bool m_hasRefreshRate = false;
@@ -272,6 +273,7 @@ bool App::Init()
     }
     if (!m_renderer.Init())
         return false;
+    m_wifiLock = AcquireWifiLock(m_app);
     return InitOpenXr() && CreateSession();
 }
 
@@ -820,6 +822,8 @@ void App::Shutdown()
     m_face.Shutdown();
     m_mic.Stop();
     m_net.Stop();
+    ReleaseWifiLock(m_app, m_wifiLock);
+    m_wifiLock = nullptr;
     m_audioOut.Stop();
     m_controllers.Shutdown();
     m_decoder.Stop();

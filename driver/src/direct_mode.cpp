@@ -2,6 +2,7 @@
 
 #include "frame_sink.h"
 #include "log.h"
+#include "vsync_clock.h"
 
 #include <d3dcompiler.h>
 #include <dxgi.h>
@@ -110,6 +111,7 @@ void DirectModeCompositor::Shutdown()
     m_sets.clear();
     m_layers.clear();
     m_syncTextures.clear();
+    m_backbuffers.clear();
     m_targets.clear();
 }
 
@@ -304,6 +306,7 @@ void DirectModeCompositor::DrawLayerEye(const SwapTexture& tex, const vr::VRText
 
 void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
 {
+    const double entered = VsyncClock::Now();
     std::lock_guard l(m_mutex);
     std::vector<Layer> layers;
     layers.swap(m_layers);
@@ -320,12 +323,56 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
         if (it != m_syncTextures.end())
             it->second.As(&sync);
     }
+    const double acquireStart = VsyncClock::Now();
     if (sync && sync->AcquireSync(0, 100) != S_OK)
         return;
+    const double acquired = VsyncClock::Now();
 
+    uint16_t centers[4] = {};
+    int slot = -1;
+    ID3D11Texture2D* target = BeginPacking(&slot, centers);
+    if (target) {
+        // First layer is the scene; later ones (dashboard, overlays) blend on top.
+        for (size_t i = 0; i < layers.size(); ++i) {
+            for (int eye = 0; eye < 2; ++eye) {
+                auto tex = m_textures.find(layers[i].texture[eye]);
+                if (tex != m_textures.end())
+                    DrawLayerEye(tex->second, layers[i].bounds[eye], eye, i > 0);
+            }
+        }
+        EndPacking();
+    }
+    if (sync)
+        sync->ReleaseSync(0);
+    // How long SteamVR's frame handoff took on our side (logged with PostPresent's stats).
+    const double released = VsyncClock::Now();
+    m_timing.lockWait = std::max(m_timing.lockWait, acquireStart - entered);
+    m_timing.acquire = std::max(m_timing.acquire, acquired - acquireStart);
+    m_timing.hold = std::max(m_timing.hold, released - acquired);
+    if (m_timing.lastPresent > 0)
+        m_timing.gap = std::max(m_timing.gap, entered - m_timing.lastPresent);
+    m_timing.lastPresent = entered;
+
+    if (!m_loggedFormats && !layers.empty()) {
+        m_loggedFormats = true;
+        Log("direct mode: first frame with %zu layer(s)", layers.size());
+    }
+
+    if (target) {
+        uint64_t trackingTime = 0;
+        if (!layers.empty() && m_matchPose)
+            trackingTime = m_matchPose(layers[0].pose);
+        if (trackingTime == 0 && ++m_unmatchedFrames % 300 == 1)
+            Log("direct mode: couldn't match a frame's render pose to a headset sample (%llu so far)",
+                static_cast<unsigned long long>(m_unmatchedFrames));
+        m_sink->EndFrame(slot, ++m_frameCounter, trackingTime, centers);
+    }
+}
+
+ID3D11Texture2D* DirectModeCompositor::BeginPacking(int* slot, uint16_t centers[4])
+{
     // Where this frame's sharp area goes. Quantized first: the headset rebuilds the exact
     // same packing from the numbers in the video packets.
-    uint16_t centers[4] = {};
     if (m_foveaSource) {
         float c[4];
         m_foveaSource(c);
@@ -336,8 +383,7 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
                 proto::DequantizeCenter(centers[eye * 2 + 1]), m_fovSize, m_fovDensity);
     }
 
-    int slot = -1;
-    ID3D11Texture2D* target = m_sink->BeginFrame(m_width, m_height, &slot);
+    ID3D11Texture2D* target = m_sink->BeginFrame(m_width, m_height, slot);
     if (target) {
         auto rt = m_targets.find(target);
         if (rt == m_targets.end()) {
@@ -359,43 +405,81 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
         ID3D11SamplerState* s = m_sampler.Get();
         m_context->PSSetSamplers(0, 1, &s);
         m_context->RSSetState(m_raster.Get());
+    }
+    return target;
+}
 
-        // First layer is the scene; later ones (dashboard, overlays) blend on top.
-        for (size_t i = 0; i < layers.size(); ++i) {
-            for (int eye = 0; eye < 2; ++eye) {
-                auto tex = m_textures.find(layers[i].texture[eye]);
-                if (tex != m_textures.end())
-                    DrawLayerEye(tex->second, layers[i].bounds[eye], eye, i > 0);
-            }
+void DirectModeCompositor::EndPacking()
+{
+    ID3D11ShaderResourceView* none = nullptr;
+    m_context->PSSetShaderResources(0, 1, &none);
+    m_context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+void DirectModeCompositor::PresentComposited(vr::SharedTextureHandle_t backbuffer, uint64_t trackingTime)
+{
+    std::lock_guard l(m_mutex);
+    auto it = m_backbuffers.find(backbuffer);
+    if (it == m_backbuffers.end()) {
+        // SteamVR cycles through a few backbuffers; open each once.
+        Backbuffer bb;
+        if (FAILED(m_device->OpenSharedResource(reinterpret_cast<HANDLE>(backbuffer), IID_PPV_ARGS(&bb.tex.texture)))) {
+            Log("virtual display: couldn't open SteamVR's backbuffer");
+            return;
         }
-        ID3D11ShaderResourceView* none = nullptr;
-        m_context->PSSetShaderResources(0, 1, &none);
-        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        D3D11_TEXTURE2D_DESC desc;
+        bb.tex.texture->GetDesc(&desc);
+        DXGI_FORMAT viewFormat;
+        ViewFormatFor(desc.Format, &viewFormat, &bb.tex.encodeToSrgb);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = viewFormat;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
+        m_device->CreateShaderResourceView(bb.tex.texture.Get(), &sv, &bb.tex.srv);
+        bb.tex.texture.As(&bb.mutex);
+        Log("virtual display: backbuffer %ux%u format %d%s", desc.Width, desc.Height, static_cast<int>(desc.Format),
+            bb.mutex ? ", keyed mutex" : "");
+        it = m_backbuffers.emplace(backbuffer, std::move(bb)).first;
     }
-    if (sync)
-        sync->ReleaseSync(0);
-
-    if (!m_loggedFormats && !layers.empty()) {
-        m_loggedFormats = true;
-        Log("direct mode: first frame with %zu layer(s)", layers.size());
+    Backbuffer& bb = it->second;
+    if (bb.mutex && bb.mutex->AcquireSync(0, 10) != S_OK) {
+        if (++m_backbufferBusy % 90 == 1)
+            Log("virtual display: backbuffer still busy, skipped %llu frame(s)", static_cast<unsigned long long>(m_backbufferBusy));
+        return;
     }
-
+    uint16_t centers[4] = {};
+    int slot = -1;
+    ID3D11Texture2D* target = BeginPacking(&slot, centers);
     if (target) {
-        uint64_t trackingTime = 0;
-        if (!layers.empty() && m_matchPose)
-            trackingTime = m_matchPose(layers[0].pose);
-        if (trackingTime == 0 && ++m_unmatchedFrames % 300 == 1)
-            Log("direct mode: couldn't match a frame's render pose to a headset sample (%llu so far)",
-                static_cast<unsigned long long>(m_unmatchedFrames));
-        m_sink->EndFrame(slot, ++m_frameCounter, trackingTime, centers);
+        // Side by side: left eye in the left half, right eye in the right half.
+        const vr::VRTextureBounds_t half[2] = { { 0.0f, 0.0f, 0.5f, 1.0f }, { 0.5f, 0.0f, 1.0f, 1.0f } };
+        for (int eye = 0; eye < 2; ++eye)
+            DrawLayerEye(bb.tex, half[eye], eye, false);
+        EndPacking();
     }
+    if (bb.mutex)
+        bb.mutex->ReleaseSync(0);
+    if (target)
+        m_sink->EndFrame(slot, ++m_frameCounter, trackingTime, centers);
 }
 
 void DirectModeCompositor::PostPresent(const Throttling_t*)
 {
-    // Pace SteamVR to the (simulated) display refresh.
-    if (m_pace)
-        m_pace();
+    // Pace SteamVR to the (simulated) display refresh. A frame that came in late isn't held
+    // back to the vsync after: SteamVR is already handing over the next one.
+    if (m_pace && !m_pace())
+        ++m_lateFrames;
+    if (++m_pacedFrames % 900 == 0) { // ~10 s
+        std::lock_guard l(m_mutex);
+        Log("direct mode, last 900 frames: %llu handed over early in the vsync interval; worst case: "
+            "%.1f ms waiting for our lock, %.1f ms to take the frame, %.1f ms holding it, %.1f ms between frames",
+            static_cast<unsigned long long>(m_lateFrames), m_timing.lockWait * 1e3, m_timing.acquire * 1e3,
+            m_timing.hold * 1e3, m_timing.gap * 1e3);
+        m_lateFrames = 0;
+        const double last = m_timing.lastPresent;
+        m_timing = {};
+        m_timing.lastPresent = last;
+    }
 }
 
 } // namespace fvr

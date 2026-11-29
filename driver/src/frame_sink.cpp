@@ -53,6 +53,31 @@ std::filesystem::path DefaultRecordDir()
     return p / "recordings";
 }
 
+// Our compositing pass is tiny, but with the SteamVR menu closed it samples the game's own
+// textures, and at normal GPU priority it queues behind the game's next frame: the frame
+// reaches the encoder 7-18 ms late and SteamVR throttles the game to ~60 fps. SteamVR gives
+// its own compositor high GPU priority for the same reason; do the same for this process.
+const char* RaiseGpuPriority(ID3D11Device* device)
+{
+    // D3DKMTSetProcessSchedulingPriorityClass (gdi32): 4 = HIGH, 5 = REALTIME.
+    using SetPriorityClassFn = LONG(APIENTRY*)(HANDLE, int);
+    const char* result = "unchanged";
+    if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll")) {
+        if (auto set = reinterpret_cast<SetPriorityClassFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"))) {
+            if (set(GetCurrentProcess(), 5) == 0)
+                result = "realtime";
+            else if (set(GetCurrentProcess(), 4) == 0)
+                result = "high";
+        }
+    }
+    ComPtr<IDXGIDevice> dxgi;
+    HRESULT thread = E_FAIL;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))))
+        thread = dxgi->SetGPUThreadPriority(7);
+    Log("GPU priority: process %s, device thread priority %s", result, SUCCEEDED(thread) ? "raised" : "unchanged");
+    return result;
+}
+
 void AtomicMax(std::atomic<uint64_t>& target, uint64_t value)
 {
     uint64_t cur = target.load();
@@ -101,6 +126,8 @@ bool FrameSink::Init(const Config& config)
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(m_context.As(&mt)))
         mt->SetMultithreadProtected(TRUE);
+
+    m_gpuPriority = RaiseGpuPriority(m_device.Get());
 
     m_adapterLuid = (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
                     desc.AdapterLuid.LowPart;
@@ -454,6 +481,8 @@ void FrameSink::LogStatsIfDue()
     m_lastEncodeFps = encoded / elapsed;
     m_lastPresentFps = presented / elapsed;
     m_lastKeyframes = keyframes;
+    m_lastFrameWaitMs = encoded ? std::max(0.0, (latencyUs - static_cast<double>(encodeUs)) / 1000.0 / encoded) : 0.0;
+    m_lastSkipped = dropBusy + dropStale;
 }
 
 double FrameSink::LastEncodeMs()
@@ -465,9 +494,11 @@ double FrameSink::LastEncodeMs()
 std::string FrameSink::StatsLines()
 {
     std::lock_guard l(m_statsMutex);
-    char b[256];
-    snprintf(b, sizeof(b), "renderFps=%.1f\nencodeFps=%.1f\nencodeMs=%.2f\nkeyframes=%llu\nencoder=%d\n", m_lastPresentFps,
-        m_lastEncodeFps, m_lastEncodeMs, static_cast<unsigned long long>(m_lastKeyframes), m_encoderFailed ? 0 : 1);
+    char b[384];
+    snprintf(b, sizeof(b),
+        "renderFps=%.1f\nencodeFps=%.1f\nencodeMs=%.2f\nkeyframes=%llu\nencoder=%d\nframeWaitMs=%.1f\nframesSkipped=%llu\ngpuPriority=%s\n",
+        m_lastPresentFps, m_lastEncodeFps, m_lastEncodeMs, static_cast<unsigned long long>(m_lastKeyframes), m_encoderFailed ? 0 : 1,
+        m_lastFrameWaitMs, static_cast<unsigned long long>(m_lastSkipped), m_gpuPriority);
     return b;
 }
 

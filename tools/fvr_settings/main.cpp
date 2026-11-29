@@ -19,6 +19,8 @@
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
+#include "addons.h"
+
 #include <openvr.h>
 
 #include <d3d11.h>
@@ -27,6 +29,7 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <wincodec.h>
 #include <windows.h>
@@ -43,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -90,6 +94,13 @@ void OpenLog(const wchar_t* name)
 constexpr int kPanelWidth = 1400;
 constexpr int kPanelHeight = 900;
 constexpr char kOverlayKey[] = "fragmentsvr.settings";
+// The wrist display (add-ons): its own small overlay on the left controller. Its ImGui
+// window is drawn in the same frame as the panel (left out of the panel's own image)
+// and rendered into its own texture.
+constexpr int kHudWidth = 640;
+constexpr int kHudHeight = 320;
+constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
+constexpr char kHudKey[] = "fragmentsvr.hud";
 
 // ---------------------------------------------------------------- look
 
@@ -692,6 +703,32 @@ bool SavePng(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D
 
 constexpr size_t kHistory = 60; // sparkline length: 60 samples ~ 30 s
 
+// Where the wrist display sits (saved as wrist.ini in the add-ons folder). Distances in
+// cm, relative to the controller: along = back toward the elbow, up = above the arm,
+// side = toward the thumb (mirrored for the right hand). Tilt = how far it faces up.
+struct WristSettings
+{
+    float hand = 0;     // 0 left, 1 right
+    float size = 11;    // width, cm
+    float along = 13;
+    float up = 2.5f;
+    float side = 0;
+    float tilt = 60;    // degrees
+    bool preview = false; // show a sample even when no add-on shows anything
+    // Placed by grabbing it (see RunOverlay): the full pose relative to the controller,
+    // used instead of along/up/side/tilt.
+    bool custom = false;
+    float pose[3][4] = {};
+};
+
+// One problem the troubleshooting card found: what's wrong, why, and what to do.
+struct Issue
+{
+    std::string title, detail;
+    ImVec4 color;
+    int action = 0; // 0 none, 1 run the connection test, 2 turn on auto bitrate, 3 show VRAM, 4 show GPU
+};
+
 struct Ui
 {
     ImTextureID logo = 0;
@@ -715,7 +752,16 @@ struct Ui
     }
     std::map<std::string, float> dragStart; // a slider's value when the drag began
     int tuneApplied = -1;                   // last connection-test run whose result was applied
+    // Troubleshooting: each issue stays listed a while after it clears, so it doesn't flicker.
+    std::map<std::string, std::pair<Issue, double>> issues; // key -> (issue, last seen)
     const SystemSnapshot* sys = nullptr; // set each frame from the driver link
+    addons::Host* addons = nullptr;      // add-on scripts (null where they don't run)
+    ImDrawList* hudList = nullptr;       // this frame's wrist display (see DrawHudWindow)
+    WristSettings wrist;
+    uint64_t wristVersion = 1;           // bumped on every change: re-place and redraw
+    bool wristAdjusting = false;         // SteamVR menu open on the Add-ons page: the sample shows the grab hint
+    bool wristHot = false;               // a hand is close enough to grab it (brighter border)
+    bool wristGrabbed = false;
     const SystemSnapshot& system() const
     {
         static const SystemSnapshot none;
@@ -742,7 +788,7 @@ struct Ui
     }
 };
 
-const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Face & eyes" };
+const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Face & eyes", "Add-ons" };
 
 ImVec4 Mix(const ImVec4& a, const ImVec4& b, float t)
 {
@@ -833,10 +879,15 @@ void DrawIcon(ImDrawList* dl, int page, ImVec2 c, float s, ImU32 color)
         dl->AddCircleFilled(ImVec2(c.x + s * 0.32f, c.y + s * 0.1f), s * 0.11f, color);
         dl->AddCircleFilled(ImVec2(c.x + s * 0.56f, c.y - s * 0.12f), s * 0.11f, color);
         break;
-    default: // eye
+    case 5: // eye
         dl->AddBezierQuadratic(ImVec2(c.x - s, c.y), ImVec2(c.x, c.y - s * 1.05f), ImVec2(c.x + s, c.y), color, t, 16);
         dl->AddBezierQuadratic(ImVec2(c.x - s, c.y), ImVec2(c.x, c.y + s * 1.05f), ImVec2(c.x + s, c.y), color, t, 16);
         dl->AddCircleFilled(c, s * 0.3f, color);
+        break;
+    default: // add-ons: puzzle piece (square, knob on top and right)
+        dl->AddRectFilled(ImVec2(c.x - s * 0.8f, c.y - s * 0.5f), ImVec2(c.x + s * 0.5f, c.y + s * 0.8f), color, 2 * S());
+        dl->AddCircleFilled(ImVec2(c.x - s * 0.15f, c.y - s * 0.62f), s * 0.26f, color);
+        dl->AddCircleFilled(ImVec2(c.x + s * 0.62f, c.y + s * 0.15f), s * 0.26f, color);
         break;
     }
 }
@@ -1477,13 +1528,171 @@ void HeroCard(DriverLink& link, float width)
     EndCard();
 }
 
+void ApplyValues(DriverLink& link, Ui& ui, const std::vector<std::pair<const char*, float>>& values, std::string what); // below
+
+// Looks at the live stats for common problems and says, in plain words, what's going on.
+std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link, Ui& ui)
+{
+    std::vector<std::pair<std::string, Issue>> out;
+    char t[160], d[512];
+    auto add = [&](const char* key, const ImVec4& c, int action = 0) { out.push_back({ key, Issue{ t, d, c, action } }); };
+    const SystemSnapshot& sys = ui.system();
+
+    if (!link.StatB("connected")) {
+        snprintf(t, sizeof(t), "Headset not connected");
+        snprintf(d, sizeof(d), "Open FragmentsVR on the Quest, on the same network as this PC. If it keeps searching, check that "
+                               "Windows Firewall allows SteamVR (vrserver.exe) on private networks.");
+        add("0connect", col::Warn);
+        return out;
+    }
+    if (!link.StatB("streaming"))
+        return out; // just connected: the stream is starting
+
+    const float renderFps = link.StatF("renderFps"), wait = link.StatF("frameWaitMs");
+    const bool gpuFull = sys.valid && sys.gpu >= 90;
+    if (wait > 4.0f) {
+        snprintf(t, sizeof(t), "Frames wait %.0f ms on the GPU before streaming", wait);
+        if (link.Stat("gpuPriority") == "unchanged")
+            snprintf(d, sizeof(d), "Windows didn't give FragmentsVR high GPU priority, so each frame queues behind the game's "
+                                   "next one and the game gets slowed down. Restarting SteamVR usually fixes this.");
+        else
+            snprintf(d, sizeof(d), "The GPU is too busy to pick up each frame on time. Lower the game's graphics settings or "
+                                   "SteamVR's resolution (SteamVR settings, Video).");
+        add("1wait", wait > 8.0f ? col::Bad : col::Warn, 4);
+    }
+    if (renderFps > 1.0f && renderFps < 85.0f && wait <= 4.0f) {
+        snprintf(t, sizeof(t), "The game runs at %.0f of 90 fps", renderFps);
+        if (gpuFull)
+            snprintf(d, sizeof(d), "Your GPU is maxed out (%.0f%%). Lower the game's graphics settings or SteamVR's resolution "
+                                   "(SteamVR settings, Video).", sys.gpu);
+        else
+            snprintf(d, sizeof(d), "The GPU has room, so the game itself is slow, usually its CPU work: busy worlds and many "
+                                   "avatars. In VRChat, hiding or limiting avatars helps most.");
+        add("2fps", renderFps < 60.0f ? col::Bad : col::Warn, gpuFull ? 4 : 0);
+    }
+
+    const float lost = link.StatF("videoLostRecent");
+    if (lost > 0) {
+        const float mhz = link.StatF("wifiMhz"), rssi = link.StatF("wifiRssi");
+        snprintf(t, sizeof(t), "Wi-Fi lost %.0f video frame%s recently", lost, lost == 1 ? "" : "s");
+        if (mhz > 0 && mhz < 3000)
+            snprintf(d, sizeof(d), "The headset is on 2.4 GHz, which is slow and crowded. Connect it to your router's 5 or 6 GHz network.");
+        else if (rssi < 0 && rssi <= -67)
+            snprintf(d, sizeof(d), "The headset's signal is weak (%.0f dBm). Being closer to the router, with nothing in between, helps most.", rssi);
+        else if (!link.StatB("autoBitrate"))
+            snprintf(d, sizeof(d), "Each lost frame shows as a hiccup. Auto bitrate eases off while the Wi-Fi is struggling.");
+        else
+            snprintf(d, sizeof(d), "Auto bitrate is easing off. If it keeps happening, other Wi-Fi traffic may be getting in the "
+                                   "way: try the connection test for a bitrate that holds up.");
+        add("3lost", lost > 20 ? col::Bad : col::Warn, link.StatB("autoBitrate") ? 1 : 2);
+    }
+
+    const float enc = link.StatF("encodeMs");
+    if (enc >= 10.0f || link.StatF("framesSkipped") > 4) {
+        snprintf(t, sizeof(t), "The encoder is at its limit (%.1f ms a frame)", enc);
+        snprintf(d, sizeof(d), "At 90 Hz each frame has 11 ms. Lower Encoder quality or Foveation center detail on the Picture page.");
+        add("4encode", col::Warn);
+    }
+    if (link.StatF("sendErrors") > 0) {
+        snprintf(t, sizeof(t), "Network send errors");
+        snprintf(d, sizeof(d), "This PC couldn't send some video. Check its network connection: a wired connection to the router works best.");
+        add("5send", col::Warn);
+    }
+    if (sys.valid && sys.vramTotalMb > 0 && sys.vramUsedMb / sys.vramTotalMb > 0.93f) {
+        snprintf(t, sizeof(t), "VRAM is almost full (%.1f of %.0f GB)", sys.vramUsedMb / 1024.0f, std::round(sys.vramTotalMb / 1024.0f));
+        snprintf(d, sizeof(d), "When it fills up, textures spill into slower memory and games stutter. Close what you don't need.");
+        add("6vram", col::Warn, 3);
+    }
+    if (sys.valid && sys.ramTotalMb > 0 && sys.ramUsedMb / sys.ramTotalMb > 0.92f) {
+        snprintf(t, sizeof(t), "RAM is almost full (%.1f of %.0f GB)", sys.ramUsedMb / 1024.0f, sys.ramTotalMb / 1024.0f);
+        snprintf(d, sizeof(d), "Windows starts swapping to disk, which causes long hitches. Close programs you don't need.");
+        add("7ram", col::Warn);
+    }
+    const float battery = link.StatF("headsetBattery");
+    if (!link.Stat("headsetBattery").empty() && battery >= 0 && battery < 20 && !link.StatB("headsetCharging")) {
+        snprintf(t, sizeof(t), "Headset battery at %.0f%%", battery);
+        snprintf(d, sizeof(d), "Plug it in soon. A long USB-C cable lets you keep playing while it charges.");
+        add("8battery", battery < 10 ? col::Bad : col::Warn);
+    }
+    return out;
+}
+
+void UpdateIssues(DriverLink& link, Ui& ui)
+{
+    const double now = ImGui::GetTime();
+    for (auto& [key, issue] : DetectIssues(link, ui))
+        ui.issues[key] = { issue, now };
+    for (auto it = ui.issues.begin(); it != ui.issues.end();)
+        it = now - it->second.second > 10.0 ? ui.issues.erase(it) : std::next(it); // cleared 10 s ago
+}
+
+void TroubleshootCard(DriverLink& link, Ui& ui, float width)
+{
+    const double now = ImGui::GetTime();
+    BeginCard("trouble", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "TROUBLESHOOTING");
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto dot = [&](const ImVec4& c) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        dl->AddCircleFilled(ImVec2(p.x + 6 * S(), p.y + ImGui::GetTextLineHeight() * 0.55f), 5 * S(), U32(c));
+        ImGui::Dummy(ImVec2(20 * S(), 0));
+        ImGui::SameLine(0, 0);
+    };
+    if (ui.issues.empty()) {
+        dot(col::Good);
+        Text(g_fonts.semibold, g_fonts.base, col::Good, "Everything looks healthy");
+        ImGui::SameLine(0, 12 * S());
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "Problems with the stream, Wi-Fi or your PC show up here.");
+    }
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+    bool first = true;
+    for (auto& [key, entry] : ui.issues) {
+        const Issue& is = entry.first;
+        const bool current = now - entry.second < 3.0;
+        if (!first)
+            ImGui::Dummy(ImVec2(0, 8 * S()));
+        first = false;
+        dot(current ? is.color : col::Line);
+        Text(g_fonts.semibold, g_fonts.base, current ? col::Text : col::Dim, current ? is.title.c_str() : (is.title + "  (cleared)").c_str());
+        ImGui::Indent(20 * S());
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, is.detail.c_str());
+        ImGui::Dummy(ImVec2(0, 2 * S()));
+        const char* label = is.action == 1 ? "Run the connection test" : is.action == 2 ? "Turn on auto bitrate"
+                          : is.action == 3 ? "Show what's using VRAM" : is.action == 4 ? "Show what's using the GPU" : nullptr;
+        if (label && current) {
+            ImGui::PushID(key.c_str());
+            if (GhostButton(label)) {
+                if (is.action == 1) {
+                    link.Command("tune start");
+                    ui.tuneApplied = static_cast<int>(link.StatF("tuneRun"));
+                } else if (is.action == 2) {
+                    ApplyValues(link, ui, { { "autoBitrate", 1.0f } }, "Turned on auto bitrate");
+                } else {
+                    ui.breakdown = is.action == 3 ? 3 : 2;
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::Unindent(20 * S());
+    }
+    ImGui::PopTextWrapPos();
+    EndCard();
+}
+
 void DrawOverview(DriverLink& link, Ui& ui, float width)
 {
     const float gap = 16 * S();
     const float cardW = (width - gap * 2) / 3;
     char v[64];
+    UpdateIssues(link, ui);
     HeroCard(link, width);
     ImGui::Dummy(ImVec2(0, 4 * S()));
+    if (!ui.issues.empty()) { // problems go where they're seen first
+        TroubleshootCard(link, ui, width);
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+    }
 
     const bool streaming = link.StatB("streaming");
     const float fps = link.StatF("sendFps");
@@ -1559,9 +1768,9 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
         }
     }
 
-    if (link.StatF("sendErrors") > 0) {
-        ImGui::Dummy(ImVec2(0, 6 * S()));
-        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Warn, "Network send errors - the Wi-Fi may be struggling.");
+    if (ui.issues.empty()) {
+        ImGui::Dummy(ImVec2(0, 8 * S()));
+        TroubleshootCard(link, ui, width);
     }
 }
 
@@ -2036,6 +2245,358 @@ void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float contentW)
     ImGui::End();
 }
 
+// ---------------------------------------------------------------- add-ons
+
+ImVec4 HudColor(uint32_t rgb)
+{
+    if (!rgb)
+        return col::Text;
+    return ImVec4(((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, 1.0f);
+}
+
+using HudGroups = std::vector<const std::vector<addons::HudLine>*>;
+
+// What the wrist display shows: each enabled add-on's lines, or a sample while previewing.
+HudGroups WristContent(const Ui& ui)
+{
+    HudGroups groups;
+    if (ui.addons)
+        for (const auto& a : ui.addons->List())
+            if (a->enabled && !a->hud.empty())
+                groups.push_back(&a->hud);
+    static const std::vector<addons::HudLine> sample = { { "WRIST DISPLAY", 0.8f, 0x9AA3B5 }, { "12:34", 2.4f, 0 },
+        { "Adjust it on the Add-ons page", 0.8f, 0x9AA3B5 } };
+    static const std::vector<addons::HudLine> grabHint = { { "WRIST DISPLAY", 0.8f, 0x9AA3B5 }, { "12:34", 2.4f, 0 },
+        { "Grip it with your other hand to move it", 0.8f, 0x9AA3B5 } };
+    if (groups.empty() && ui.wrist.preview) // the sample: with the grab hint while it can be grabbed
+        groups.push_back(ui.wristAdjusting ? &grabHint : &sample);
+    return groups;
+}
+
+// Groups of wrist lines, stacked and centered in `width`, separated by a short rule.
+// Returns the height used; with `dl` null it only measures.
+float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float width, float scale)
+{
+    float y = p.y;
+    bool first = true;
+    for (const auto* lines : groups) {
+        if (!first) {
+            if (dl)
+                dl->AddLine(ImVec2(p.x + width * 0.25f, y + 9 * scale), ImVec2(p.x + width * 0.75f, y + 9 * scale), U32(col::Line), 2 * scale);
+            y += 18 * scale;
+        }
+        first = false;
+        for (const addons::HudLine& line : *lines) {
+            ImFont* font = line.size >= 1.5f ? g_fonts.semibold : g_fonts.regular;
+            const float px = 30.0f * line.size * scale;
+            const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
+            if (dl)
+                dl->AddText(font, px, ImVec2(p.x + (width - ts.x) * 0.5f, y), U32(HudColor(line.color)), line.text.c_str());
+            y += ts.y;
+        }
+    }
+    return y - p.y;
+}
+
+// The wrist display: its own window, rendered to its own texture (see RenderTo).
+void DrawHudWindow(Ui& ui)
+{
+    ui.hudList = nullptr;
+    const HudGroups groups = WristContent(ui);
+    if (groups.empty())
+        return;
+    ImGui::SetNextWindowPos(ImVec2(kHudX, 0));
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kHudWidth), static_cast<float>(kHudHeight)));
+    ImGui::Begin("##hud", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ui.hudList = dl;
+    const float pad = 14, inner = 26, W = static_cast<float>(kHudWidth), H = static_cast<float>(kHudHeight);
+    float h = DrawHudContent(groups, nullptr, ImVec2(0, 0), W - 2 * (pad + inner), 1.0f);
+    const float avail = H - 2 * (pad + inner);
+    const float scale = h > avail ? avail / h : 1.0f; // shrink to fit
+    h *= scale;
+    const float top = (H - h) * 0.5f - inner, bottom = (H + h) * 0.5f + inner;
+    dl->AddRectFilled(ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, bottom), U32(ImVec4(0.055f, 0.06f, 0.08f, 0.94f)), 30.0f);
+    // Brighter and thicker while a hand can grab it / holds it.
+    const float edge = ui.wristGrabbed ? 1.0f : ui.wristHot ? 0.9f : 0.55f;
+    dl->AddRect(ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, bottom), U32(ui.wristGrabbed ? col::Accent2 : col::Accent, edge), 30.0f, 0,
+        ui.wristHot || ui.wristGrabbed ? 6.0f : 3.0f);
+    DrawHudContent(groups, dl, ImVec2(kHudX + pad + inner, top + inner), W - 2 * (pad + inner), scale);
+    ImGui::End();
+}
+
+WristSettings LoadWrist(const std::filesystem::path& folder)
+{
+    WristSettings w;
+    std::ifstream f(folder / "wrist.ini");
+    for (std::string line; std::getline(f, line);) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string k = line.substr(0, eq);
+        const float v = std::strtof(line.c_str() + eq + 1, nullptr);
+        if (k == "hand") w.hand = v > 0.5f ? 1.0f : 0.0f;
+        else if (k == "size") w.size = std::clamp(v, 5.0f, 25.0f);
+        else if (k == "along") w.along = std::clamp(v, -5.0f, 30.0f);
+        else if (k == "up") w.up = std::clamp(v, -10.0f, 15.0f);
+        else if (k == "side") w.side = std::clamp(v, -10.0f, 10.0f);
+        else if (k == "tilt") w.tilt = std::clamp(v, 0.0f, 90.0f);
+        else if (k == "pose") {
+            float* m = &w.pose[0][0];
+            w.custom = std::sscanf(line.c_str() + eq + 1, "%f %f %f %f %f %f %f %f %f %f %f %f", &m[0], &m[1], &m[2], &m[3], &m[4],
+                           &m[5], &m[6], &m[7], &m[8], &m[9], &m[10], &m[11]) == 12;
+        }
+    }
+    return w;
+}
+
+void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
+{
+    std::ofstream f(folder / "wrist.ini");
+    f << "# FragmentsVR wrist display (set on the Add-ons page)\n"
+      << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
+      << "\ntilt=" << w.tilt << "\n";
+    if (w.custom) {
+        f << "pose=";
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+                f << w.pose[r][c] << (r == 2 && c == 3 ? "\n" : " ");
+    }
+}
+
+// Rigid transforms (rotation + translation) as OpenVR 3x4 matrices.
+vr::HmdMatrix34_t Mul(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b)
+{
+    vr::HmdMatrix34_t m{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c)
+            m.m[r][c] = a.m[r][0] * b.m[0][c] + a.m[r][1] * b.m[1][c] + a.m[r][2] * b.m[2][c];
+        m.m[r][3] += a.m[r][3];
+    }
+    return m;
+}
+
+vr::HmdMatrix34_t Inverse(const vr::HmdMatrix34_t& a)
+{
+    vr::HmdMatrix34_t m{};
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            m.m[r][c] = a.m[c][r];
+    for (int r = 0; r < 3; ++r)
+        m.m[r][3] = -(m.m[r][0] * a.m[0][3] + m.m[r][1] * a.m[1][3] + m.m[r][2] * a.m[2][3]);
+    return m;
+}
+
+// The same placement on the other wrist: mirrored left/right.
+void MirrorPose(float p[3][4])
+{
+    p[0][1] = -p[0][1];
+    p[0][2] = -p[0][2];
+    p[1][0] = -p[1][0];
+    p[2][0] = -p[2][0];
+    p[0][3] = -p[0][3];
+}
+
+// Wrist display pose relative to the controller (+Z toward you, +Y up): tilted back by
+// `tilt` around X so it faces up toward your eyes.
+vr::HmdMatrix34_t WristTransform(const WristSettings& w)
+{
+    if (w.custom) {
+        vr::HmdMatrix34_t m;
+        std::memcpy(m.m, w.pose, sizeof(m.m));
+        return m;
+    }
+    const float a = -w.tilt * 3.14159265f / 180.0f, c = std::cos(a), sn = std::sin(a);
+    const float side = (w.hand > 0.5f ? -1.0f : 1.0f) * w.side / 100.0f;
+    return { { { 1, 0, 0, side }, { 0, c, -sn, w.up / 100.0f }, { 0, sn, c, w.along / 100.0f } } };
+}
+
+// A labeled slider in the settings pages' style: label left, value right, track below.
+bool WristSlider(const char* label, float* v, float mn, float mx, float def, const char* fmt, float width)
+{
+    ImGui::BeginGroup();
+    ImGui::PushID(label);
+    // Label and value drawn directly: as ImGui text they'd shift with the line's baseline
+    // when two sliders sit side by side.
+    char value[32];
+    snprintf(value, sizeof(value), fmt, *v);
+    const float px = g_fonts.base * 0.9f;
+    const ImVec2 top = ImGui::GetCursorScreenPos();
+    const float vw = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, value).x;
+    ImGui::GetWindowDrawList()->AddText(g_fonts.semibold, px, top, U32(col::Text), label);
+    ImGui::GetWindowDrawList()->AddText(g_fonts.semibold, px, ImVec2(top.x + width - vw, top.y), U32(col::Accent), value);
+    ImGui::Dummy(ImVec2(width, px * 1.3f));
+    ImGui::SetNextItemWidth(width);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0, 0, 0, 0));
+    const bool changed = ImGui::SliderFloat("##v", v, mn, mx, "");
+    ImGui::PopStyleColor(5);
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    const float knob = 11 * S(), cy = (a.y + b.y) * 0.5f, x0 = a.x + knob, x1 = b.x - knob, th = 3 * S();
+    const float t = std::clamp((*v - mn) / (mx - mn), 0.0f, 1.0f), kx = x0 + (x1 - x0) * t;
+    const ImVec4 end = Mix(col::Accent, col::Accent2, t);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(x0 - th, cy - th), ImVec2(x1 + th, cy + th), U32(ImVec4(0.16f, 0.18f, 0.23f, 1)), th);
+    GradientBar(dl, ImVec2(x0 - th, cy - th), ImVec2(kx + th, cy + th), col::Accent, end);
+    const float dx = x0 + (x1 - x0) * (def - mn) / (mx - mn); // tick at the default
+    dl->AddRectFilled(ImVec2(dx - 1 * S(), cy + th + 5 * S()), ImVec2(dx + 1 * S(), cy + th + 10 * S()), U32(col::Dim, 0.6f));
+    if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+        dl->AddCircleFilled(ImVec2(kx, cy), knob + 8 * S(), U32(end, 0.25f), 32);
+    dl->AddCircleFilled(ImVec2(kx, cy), knob, U32(col::Text), 32);
+    dl->AddCircleFilled(ImVec2(kx, cy), knob - 4.5f * S(), U32(end), 32);
+    ImGui::PopID();
+    ImGui::EndGroup();
+    return changed;
+}
+
+void WristCard(Ui& ui, float width)
+{
+    WristSettings& w = ui.wrist;
+    const WristSettings before = w;
+    BeginCard("wrist", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "WRIST DISPLAY");
+    ImGui::Dummy(ImVec2(0, 2 * S()));
+    Text(g_fonts.semibold, g_fonts.base, col::Text, "Hand");
+    if (Segmented({ "Left", "Right" }, &w.hand, inner) && w.custom)
+        MirrorPose(w.pose); // keep your placement, on the other wrist
+    ImGui::Dummy(ImVec2(0, 8 * S()));
+    Text(g_fonts.semibold, g_fonts.base, col::Text, "Preview");
+    ImGui::SameLine(0, 10 * S());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * S());
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "Shows a sample while you line it up, even with nothing to show.");
+    ImGui::SameLine(inner - 50 * S());
+    Switch("preview", &w.preview);
+    ImGui::Dummy(ImVec2(0, 10 * S()));
+
+    const float gap = 40 * S(), colW = (inner - gap) * 0.5f;
+    const WristSettings def;
+    WristSlider("Size", &w.size, 5, 25, def.size, "%.0f cm", colW);
+    ImGui::SameLine(0, gap);
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + colW);
+    Text(g_fonts.semibold, g_fonts.base * 0.9f, col::Text, "Move it by hand");
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim,
+        "Turn on Preview, then reach over with your other hand, hold grip on the display and move or turn it. Let go to keep it there.");
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    if (GhostButton("Reset position")) {
+        const float hand = w.hand, size = w.size;
+        const bool preview = w.preview;
+        w = WristSettings();
+        w.hand = hand;
+        w.size = size;
+        w.preview = preview;
+    }
+    ImGui::EndGroup();
+    EndCard();
+    const bool placed = before.hand != w.hand || before.size != w.size || before.custom != w.custom ||
+                        std::memcmp(before.pose, w.pose, sizeof(w.pose)) != 0;
+    if (placed || before.preview != w.preview)
+        ++ui.wristVersion;
+    if (placed && ui.addons)
+        SaveWrist(ui.addons->Folder(), w);
+}
+
+void DrawAddonsPage(Ui& ui, float width)
+{
+    if (!ui.addons) {
+        Text(g_fonts.regular, g_fonts.base, col::Dim, "Add-ons run in the SteamVR panel.");
+        return;
+    }
+    addons::Host& host = *ui.addons;
+    BeginCard("addons_intro", width);
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "ADD-ONS");
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+    Text(g_fonts.regular, g_fonts.base, col::Text,
+        "Small Lua scripts that react to what happens in VRChat and show it on your wrist. "
+        "Put .lua files in the add-ons folder: changes load right away.");
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, 6 * S()));
+    if (GhostButton("Open add-ons folder"))
+        ShellExecuteW(nullptr, L"open", host.Folder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (ImGui::IsItemHovered())
+        Hint("Opens it on the desktop. README.md in there explains how to write your own.");
+    ImGui::SameLine(0, 12 * S());
+    const bool reload = GhostButton("Reload all");
+    ImGui::SameLine(0, 18 * S());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10 * S());
+    const std::string following = host.VrchatLogName().empty() ? "No VRChat log yet: start VRChat."
+                                                                : "Following VRChat's " + host.VrchatLogName();
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, following.c_str());
+    EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    WristCard(ui, width);
+
+    if (host.List().empty()) {
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        Text(g_fonts.regular, g_fonts.base, col::Dim, "No add-ons in the folder yet.");
+    }
+    for (const auto& a : host.List()) {
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        ImGui::PushID(a->fileName.c_str());
+        BeginCard("addon", width);
+        const float inner = ImGui::GetContentRegionAvail().x;
+        const ImVec2 start = ImGui::GetCursorPos();
+        Text(g_fonts.semibold, g_fonts.base * 1.1f, a->enabled ? col::Text : col::Dim, a->name.c_str());
+        if (!a->version.empty()) {
+            ImGui::SameLine(0, 10 * S());
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4 * S());
+            Tag(("v" + a->version).c_str(), col::Dim);
+        }
+        Text(g_fonts.regular, g_fonts.base * 0.8f, col::Dim, a->fileName.c_str());
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner - 90 * S());
+        if (!a->description.empty()) {
+            ImGui::Dummy(ImVec2(0, 2 * S()));
+            Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text, a->description.c_str());
+        }
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        if (!a->error.empty())
+            Text(g_fonts.regular, g_fonts.base * 0.85f, col::Bad, ("Stopped: " + a->error).c_str());
+        else
+            Text(g_fonts.semibold, g_fonts.base * 0.8f, a->enabled ? col::Good : col::Dim, a->enabled ? "Running" : "Off");
+        ImGui::PopTextWrapPos();
+        if (a->enabled && !a->hud.empty()) {
+            // What it shows on your wrist right now.
+            ImGui::Dummy(ImVec2(0, 6 * S()));
+            const float pw = 300 * S(), scale = 0.55f * S();
+            const float h = DrawHudContent({ &a->hud }, nullptr, ImVec2(0, 0), pw, scale);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + pw + 28 * S(), p.y + h + 24 * S()), U32(ImVec4(0.055f, 0.06f, 0.08f, 0.94f)), 14 * S());
+            dl->AddRect(p, ImVec2(p.x + pw + 28 * S(), p.y + h + 24 * S()), U32(col::Accent, 0.45f), 14 * S(), 0, 1.5f * S());
+            float y = p.y + 12 * S();
+            for (const addons::HudLine& line : a->hud) { // this add-on's lines only
+                ImFont* font = line.size >= 1.5f ? g_fonts.semibold : g_fonts.regular;
+                const float px = 30.0f * line.size * scale;
+                const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
+                dl->AddText(font, px, ImVec2(p.x + 14 * S() + (pw - ts.x) * 0.5f, y), U32(HudColor(line.color)), line.text.c_str());
+                y += ts.y;
+            }
+            ImGui::Dummy(ImVec2(pw + 28 * S(), y - p.y + 12 * S()));
+        }
+        const ImVec2 end = ImGui::GetCursorPos();
+        ImGui::SetCursorPos(ImVec2(start.x + inner - 50 * S(), start.y + 4 * S()));
+        bool on = a->enabled;
+        if (Switch("on", &on))
+            host.SetEnabled(*a, on);
+        ImGui::SetCursorPos(end);
+        ImGui::Dummy(ImVec2(0, 0)); // the switch was placed out of flow; this restores the card's extent
+        EndCard();
+        ImGui::PopID();
+    }
+    ImGui::Dummy(ImVec2(0, 8 * S()));
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "Writing your own: README.md in the add-ons folder has the whole API and an example.");
+    if (reload)
+        host.ReloadAll(); // after the list: it can add and remove entries
+}
+
 void DrawPanel(DriverLink& link, Ui& ui)
 {
     ui.Record(link);
@@ -2139,7 +2700,9 @@ void DrawPanel(DriverLink& link, Ui& ui)
     const float top = 104 * k;
     ImGui::SetCursorPos(ImVec2(contentX, top));
     ImGui::BeginChild("page", ImVec2(contentW + 14 * k, D.y - top), ImGuiChildFlags_None);
-    if (!link.connected) {
+    if (std::strcmp(kPages[ui.page], "Add-ons") == 0) {
+        DrawAddonsPage(ui, contentW); // works without the driver
+    } else if (!link.connected) {
         Text(g_fonts.regular, g_fonts.base, col::Dim,
             "Can't reach the FragmentsVR driver. Start SteamVR with FragmentsVR as the headset.");
     } else if (ui.page == 0) {
@@ -2185,11 +2748,11 @@ struct Offscreen
 {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> rtv;
-    bool Create(ID3D11Device* device)
+    bool Create(ID3D11Device* device, int width = kPanelWidth, int height = kPanelHeight)
     {
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = kPanelWidth;
-        td.Height = kPanelHeight;
+        td.Width = width;
+        td.Height = height;
         td.MipLevels = 1;
         td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2207,16 +2770,49 @@ void LoadLogo(ID3D11Device* device, Ui& ui)
     ui.logo = keep ? reinterpret_cast<ImTextureID>(keep.Get()) : 0;
 }
 
-void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui)
+// One ImGui frame: the panel (into `rtv`, if given) and the wrist display (into `hudRtv`, if
+// given). `drawPanel` false skips the panel's UI when only the wrist display needs drawing.
+void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui,
+    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true)
 {
     ImGui_ImplDX11_NewFrame();
     ImGui::NewFrame();
-    DrawPanel(link, ui);
+    if (drawPanel)
+        DrawPanel(link, ui);
+    DrawHudWindow(ui);
     ImGui::Render();
-    const float clear[4] = { col::Bg.x, col::Bg.y, col::Bg.z, 1.0f };
-    context->OMSetRenderTargets(1, &rtv, nullptr);
-    context->ClearRenderTargetView(rtv, clear);
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    ImDrawData* all = ImGui::GetDrawData();
+    if (rtv) {
+        ImDrawData panelData; // everything but the wrist display
+        panelData.Valid = true;
+        panelData.DisplayPos = all->DisplayPos;
+        panelData.DisplaySize = all->DisplaySize;
+        panelData.FramebufferScale = all->FramebufferScale;
+        panelData.OwnerViewport = all->OwnerViewport;
+        panelData.Textures = all->Textures;
+        for (ImDrawList* list : all->CmdLists)
+            if (list != ui.hudList)
+                panelData.AddDrawList(list);
+        const float clear[4] = { col::Bg.x, col::Bg.y, col::Bg.z, 1.0f };
+        context->OMSetRenderTargets(1, &rtv, nullptr);
+        context->ClearRenderTargetView(rtv, clear);
+        ImGui_ImplDX11_RenderDrawData(&panelData);
+    }
+    if (hudRtv) {
+        ImDrawData hudData;
+        hudData.Valid = true;
+        hudData.DisplayPos = ImVec2(kHudX, 0);
+        hudData.DisplaySize = ImVec2(static_cast<float>(kHudWidth), static_cast<float>(kHudHeight));
+        hudData.FramebufferScale = ImVec2(1, 1);
+        hudData.OwnerViewport = all->OwnerViewport;
+        hudData.Textures = all->Textures;
+        if (ui.hudList)
+            hudData.AddDrawList(ui.hudList);
+        const float clear[4] = { 0, 0, 0, 0 }; // transparent around the card
+        context->OMSetRenderTargets(1, &hudRtv, nullptr);
+        context->ClearRenderTargetView(hudRtv, clear);
+        ImGui_ImplDX11_RenderDrawData(&hudData);
+    }
     // Submit now. Without this the commands can sit in our queue while we idle, and
     // SteamVR (another process) sees each update up to a second late.
     context->Flush();
@@ -2306,6 +2902,33 @@ int RunOverlay()
     Ui ui;
     LoadLogo(device.Get(), ui);
 
+    // Add-ons and their wrist display: a small overlay on the left controller, like a watch.
+    addons::Host addonHost;
+    addonHost.SetLogger([](const std::string& line) { Log("%s", line.c_str()); });
+    addonHost.Start(ExeDir() / "addons");
+    ui.addons = &addonHost;
+    ui.wrist = LoadWrist(addonHost.Folder());
+    Offscreen hudTexture;
+    hudTexture.Create(device.Get(), kHudWidth, kHudHeight);
+    vr::VROverlayHandle_t hud = vr::k_ulOverlayHandleInvalid;
+    vr::VROverlay()->CreateOverlay(kHudKey, "FragmentsVR add-ons", &hud);
+    uint64_t hudShownVersion = 0, hudShownWrist = 0, wristPlaced = 0;
+    bool hudShown = false;
+    std::error_code ec;
+    auto wristFileTime = std::filesystem::last_write_time(addonHost.Folder() / "wrist.ini", ec);
+    auto lastHudPlace = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    // Grabbing the wrist display (SteamVR menu open): the other hand's grip, from the driver.
+    vr::HmdMatrix34_t grabOffset{};
+    bool gripWasDown = false;
+    const int addonsPage = static_cast<int>(std::find_if(std::begin(kPages), std::end(kPages),
+                                               [](const char* p) { return std::strcmp(p, "Add-ons") == 0; }) - std::begin(kPages));
+    auto submitHud = [&] {
+        vr::Texture_t t{ hudTexture.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+        vr::VROverlay()->SetOverlayTexture(hud, &t);
+        hudShownVersion = addonHost.HudVersion();
+        hudShownWrist = ui.wristVersion;
+    };
+
     DriverLink link;
     link.Start();
     auto last = std::chrono::steady_clock::now();
@@ -2350,9 +2973,107 @@ int RunOverlay()
         if (visible != wasVisible)
             Log(visible ? "tab opened" : "tab closed");
         link.SetWanted(visible);
+
+        addonHost.Update();
+        const bool dashboardOpen = vr::VROverlay()->IsDashboardVisible();
+        const bool adjusting = dashboardOpen && visible && ui.page == addonsPage;
+        if (adjusting != ui.wristAdjusting) {
+            ui.wristAdjusting = adjusting;
+            ++ui.wristVersion;
+        }
+        if (hud != vr::k_ulOverlayHandleInvalid && !ui.wristGrabbed &&
+            (now - lastHudPlace > std::chrono::seconds(1) || ui.wristVersion != wristPlaced)) {
+            lastHudPlace = now;
+            // Changed in the desktop window (another process)? Pick that up.
+            const auto t = std::filesystem::last_write_time(addonHost.Folder() / "wrist.ini", ec);
+            if (!ec && t != wristFileTime) {
+                wristFileTime = t;
+                const bool preview = ui.wrist.preview;
+                ui.wrist = LoadWrist(addonHost.Folder());
+                ui.wrist.preview = preview;
+                ++ui.wristVersion;
+            }
+            wristPlaced = ui.wristVersion;
+            // Follow the chosen hand's controller (it can reconnect under another index);
+            // hide when there's nothing to show.
+            const vr::TrackedDeviceIndex_t hand = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                ui.wrist.hand > 0.5f ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+            const bool want = (addonHost.HasHud() || ui.wrist.preview) && hand != vr::k_unTrackedDeviceIndexInvalid;
+            if (want) {
+                const vr::HmdMatrix34_t pose = WristTransform(ui.wrist);
+                vr::VROverlay()->SetOverlayWidthInMeters(hud, ui.wrist.size / 100.0f);
+                vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(hud, hand, &pose);
+            }
+            if (want != hudShown) {
+                hudShown = want;
+                want ? vr::VROverlay()->ShowOverlay(hud) : vr::VROverlay()->HideOverlay(hud);
+            }
+        }
+        // Grab it with the other hand while the SteamVR menu is open: it follows that hand,
+        // keeping the offset and angle you grabbed it at; letting go saves where it is now,
+        // relative to the wrist.
+        if (hud != vr::k_ulOverlayHandleInvalid && hudShown && dashboardOpen) {
+            const bool right = ui.wrist.hand > 0.5f;
+            const vr::TrackedDeviceIndex_t watch = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                right ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+            const vr::TrackedDeviceIndex_t other = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                right ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+            char reply[64] = {};
+            if (vr::IVRDebug* debug = vr::VRDebug())
+                debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
+            float grips[2] = {};
+            std::sscanf(reply, "%f %f", &grips[0], &grips[1]);
+            const float grip = grips[right ? 0 : 1]; // the other hand's
+            vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount);
+            if (watch < vr::k_unMaxTrackedDeviceCount && other < vr::k_unMaxTrackedDeviceCount && poses[watch].bPoseIsValid &&
+                poses[other].bPoseIsValid) {
+                const vr::HmdMatrix34_t& H = poses[watch].mDeviceToAbsoluteTracking;
+                const vr::HmdMatrix34_t& O = poses[other].mDeviceToAbsoluteTracking;
+                const vr::HmdMatrix34_t W = Mul(H, WristTransform(ui.wrist)); // display in the room
+                const float dx = O.m[0][3] - W.m[0][3], dy = O.m[1][3] - W.m[1][3], dz = O.m[2][3] - W.m[2][3];
+                const bool within = std::sqrt(dx * dx + dy * dy + dz * dz) < 0.18f;
+                const bool down = grip > 0.75f;
+                if (!ui.wristGrabbed && down && !gripWasDown && within) {
+                    ui.wristGrabbed = true;
+                    grabOffset = Mul(Inverse(O), W);
+                    ++ui.wristVersion;
+                } else if (ui.wristGrabbed && grip < 0.4f) {
+                    ui.wristGrabbed = false;
+                    SaveWrist(addonHost.Folder(), ui.wrist);
+                    wristFileTime = std::filesystem::last_write_time(addonHost.Folder() / "wrist.ini", ec);
+                    ++ui.wristVersion;
+                }
+                if (ui.wristGrabbed) {
+                    const vr::HmdMatrix34_t t = Mul(Inverse(H), Mul(O, grabOffset));
+                    std::memcpy(ui.wrist.pose, t.m, sizeof(t.m));
+                    ui.wrist.custom = true;
+                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(hud, watch, &t);
+                }
+                if (within != ui.wristHot) {
+                    ui.wristHot = within;
+                    ++ui.wristVersion;
+                }
+                gripWasDown = down;
+            }
+        } else if (ui.wristGrabbed) { // menu closed mid-grab: keep it where it is
+            ui.wristGrabbed = false;
+            SaveWrist(addonHost.Folder(), ui.wrist);
+            ++ui.wristVersion;
+        }
+
+        const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid &&
+                              (addonHost.HudVersion() != hudShownVersion || ui.wristVersion != hudShownWrist);
+
         if (!visible && drawnOnce) {
             wasVisible = false;
-            Sleep(100); // idle: no rendering at all
+            if (hudDirty) { // only the wrist display changed: draw just that
+                io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
+                last = now;
+                RenderTo(context.Get(), nullptr, link, ui, hudTexture.rtv.Get(), false);
+                submitHud();
+            }
+            Sleep(dashboardOpen && hudShown ? 11 : 50); // smooth while it can be grabbed
             continue;
         }
         const bool refreshed = link.Sync();
@@ -2360,11 +3081,13 @@ int RunOverlay()
             lastInput = now;
         wasVisible = visible;
         const bool recentInput = now - lastInput < std::chrono::milliseconds(300);
-        if (recentInput || refreshed || ImGui::IsAnyItemActive() || !drawnOnce) {
+        if (recentInput || refreshed || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty) {
             drawnOnce = true;
             io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
             last = now;
-            RenderTo(context.Get(), panel.rtv.Get(), link, ui);
+            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr);
+            if (hudDirty)
+                submitHud();
             vr::Texture_t tex{ panel.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
             const vr::EVROverlayError texErr = vr::VROverlay()->SetOverlayTexture(overlay, &tex);
             if (texErr != vr::VROverlayError_None)
@@ -2383,6 +3106,8 @@ int RunOverlay()
 // ---------------------------------------------------------------- screenshot (design check)
 
 // Fake stats for checking layouts without SteamVR (--demo).
+bool g_demoHealthy = false; // --screenshot ... --demo --healthy: no problems to show
+
 void FillDemo(DriverLink& link, int step)
 {
     const float wobble = std::sin(step * 0.7f);
@@ -2393,7 +3118,13 @@ void FillDemo(DriverLink& link, int step)
         { "trackingHz", std::to_string(90.0f + wobble) }, { "gameAudio", "1" }, { "mic", "1" }, { "eyes", "1" }, { "face", "1" },
         { "headsetBattery", "73" }, { "headsetCharging", "0" }, { "wifiLinkMbps", "1201" }, { "wifiMhz", "5220" },
         { "wifiRssi", "-49" }, { "tuneState", "2" }, { "tuneRun", "1" }, { "tuneMaxOkMbps", "180" }, { "tuneFailedAtMbps", "200" },
-        { "tuneRecommendedMbps", "155" }, { "tuneEncodeMs", "7.9" }, { "tuneRttMs", "4" } };
+        { "tuneRecommendedMbps", "155" }, { "tuneEncodeMs", "7.9" }, { "tuneRttMs", "4" }, { "renderFps", "61" },
+        { "frameWaitMs", "9.4" }, { "gpuPriority", "high" }, { "videoLostRecent", "6" }, { "autoBitrate", "1" } };
+    if (g_demoHealthy) {
+        link.stats["renderFps"] = "90";
+        link.stats["frameWaitMs"] = "0.4";
+        link.stats["videoLostRecent"] = "0";
+    }
     link.system.valid = true;
     link.system.gpuName = "NVIDIA GeForce RTX 2060 SUPER";
     // A few fake settings so pages, the restart bar and Undo can be checked without touching real ones.
@@ -2446,6 +3177,14 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     ui.page = page;
     ui.breakdown = breakdown;
     LoadLogo(device.Get(), ui);
+    addons::Host addonHost;
+    if (demo)
+        addonHost.FillDemo();
+    else
+        addonHost.Start(ExeDir() / "addons");
+    ui.addons = &addonHost;
+    Offscreen hudTexture;
+    hudTexture.Create(device.Get(), kHudWidth, kHudHeight);
 
     const bool vr = !demo && InitVr(vr::VRApplication_Background, 1);
     DriverLink link;
@@ -2471,9 +3210,15 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     }
     for (int i = 0; i < 3; ++i) { // a few frames so layout settles
         io.DeltaTime = 1.0f / 60.0f;
-        RenderTo(context.Get(), panel.rtv.Get(), link, ui);
+        addonHost.Update();
+        RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get());
     }
-    const bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);
+    bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);
+    if (addonHost.HasHud()) { // the wrist display too, next to it
+        std::filesystem::path hudOut = out;
+        hudOut.replace_filename(out.stem().string() + "_wrist.png");
+        ok = SavePng(device.Get(), context.Get(), hudTexture.texture.Get(), hudOut) && ok;
+    }
     link.Stop();
     ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();
@@ -2549,6 +3294,11 @@ int RunDesktop(HINSTANCE inst)
         link.SetWanted(true);
         link.Start();
     }
+    addons::Host addonHost;
+    addonHost.SetLogger([](const std::string& line) { Log("%s", line.c_str()); });
+    addonHost.Start(ExeDir() / "addons");
+    ui.addons = &addonHost;
+    ui.wrist = LoadWrist(addonHost.Folder());
     bool running = true;
     while (running) {
         MSG msg;
@@ -2561,6 +3311,7 @@ int RunDesktop(HINSTANCE inst)
         if (!running)
             break;
         link.Sync();
+        addonHost.Update();
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -2928,6 +3679,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
     OpenLog(L"fvr_settings.log");
     if (a.find(L"--desktop") != std::wstring::npos)
         return RunDesktop(inst);
+    const size_t addonTest = a.find(L"--test-addons");
+    if (addonTest != std::wstring::npos) {
+        // --test-addons "<VRChat log>": run the bundled add-ons over it (see addons::Host::TestRun).
+        OpenLog(L"fvr_addon_test.log");
+        std::wstring file = a.substr(addonTest + 13);
+        file.erase(0, file.find_first_not_of(L" \""));
+        file.erase(file.find_last_not_of(L" \"") + 1);
+        addons::Host host;
+        host.SetLogger([](const std::string& line) { Log("%s", line.c_str()); });
+        host.TestRun(ExeDir() / "addons", file);
+        return 0;
+    }
     const size_t shot = a.find(L"--screenshot");
     if (shot != std::wstring::npos) {
         // --screenshot <path> [--page N] [--vr]
@@ -2941,6 +3704,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         const float size = a.find(L"--vr") != std::wstring::npos ? 26.0f : 18.0f;
         const size_t bd = a.find(L"--breakdown");
         const int breakdown = bd == std::wstring::npos ? -1 : std::clamp(_wtoi(a.c_str() + bd + 11), 0, 3);
+        g_demoHealthy = a.find(L"--healthy") != std::wstring::npos;
         return RunScreenshot(path, page, size, a.find(L"--demo") != std::wstring::npos, breakdown);
     }
     return RunOverlay();

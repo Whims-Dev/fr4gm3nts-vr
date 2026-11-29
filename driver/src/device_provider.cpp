@@ -2,6 +2,7 @@
 
 #include "audio_bridge.h"
 #include "controller_device.h"
+#include "virtual_display.h"
 #include "direct_mode.h"
 #include "frame_sink.h"
 #include "hmd_device.h"
@@ -52,8 +53,23 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
 
     m_hmd = std::make_unique<HmdDevice>(m_config, m_sink.get(), m_preview.get(), m_directMode.get());
     HmdDevice* hmdForFrames = m_hmd.get();
+    if (m_settings->Get(Setting::SteamVrCompositor) > 0.5f) {
+        // SteamVR composites (and reprojects when a game is late); we pack and encode.
+        m_virtualDisplay = std::make_unique<VirtualDisplay>(m_directMode.get(), &m_hmd->Vsync(),
+            [hmdForFrames] { return hmdForFrames->NewestPoseTime(); });
+        m_hmd->UseVirtualDisplay(m_virtualDisplay.get());
+    }
     m_directMode->SetPoseMatcher([hmdForFrames](const vr::HmdMatrix34_t& pose) { return hmdForFrames->MatchRenderPose(pose); });
-    m_directMode->SetFramePacer([hmdForFrames] { hmdForFrames->Vsync().WaitForNextVsync(); });
+    m_directMode->SetFramePacer([hmdForFrames] {
+        // SteamVR expects PostPresent to return at the vsync: skipping the wait (tried
+        // 2026-11-28) made it flag every frame as a failed present. Still note frames handed
+        // over early in the interval, for the timing log.
+        const VsyncClock& vsync = hmdForFrames->Vsync();
+        float sinceVsync = 0;
+        vsync.Query(&sinceVsync, nullptr);
+        vsync.WaitForNextVsync();
+        return sinceVsync >= 0.3f * vsync.PeriodSeconds();
+    });
 
     // Network: discovery, the headset's control session, video out, tracking in.
     const proto::StreamConfig stream = BuildStreamConfig();
@@ -124,13 +140,15 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
         m_hmd->SetLevelsProvider([audio] { return audio->LevelLines(); });
         m_hmd->SetCommandHandler([this](const std::string& cmd) { return HandleCommand(cmd); });
         m_hmd->SetStatsProvider([this, net, audio, osc] {
-            uint32_t target;
+            uint32_t target, lost;
             {
                 std::lock_guard l(m_autoRate.mutex);
                 target = m_autoRate.currentMbps;
+                lost = std::max(m_autoRate.lostRecent, m_autoRate.lostWindow);
             }
-            char b[96];
-            snprintf(b, sizeof(b), "autoBitrate=%d\nbitrateTargetMbps=%u\nbitrateMaxMbps=%.0f\n", m_settings->Get(Setting::AutoBitrate) > 0.5f ? 1 : 0, target, m_settings->Get(Setting::BitrateMbps));
+            char b[128];
+            snprintf(b, sizeof(b), "autoBitrate=%d\nbitrateTargetMbps=%u\nbitrateMaxMbps=%.0f\nvideoLostRecent=%u\n",
+                m_settings->Get(Setting::AutoBitrate) > 0.5f ? 1 : 0, target, m_settings->Get(Setting::BitrateMbps), lost);
             return net->StatsLines() + audio->StatsLines() + osc->StatsLines() + b + TuneLines();
         });
         m_hmd->SetStatusProvider([net, audio, osc] {
@@ -293,6 +311,14 @@ constexpr int kTunePeriodsPerStep = 4; // feedback arrives every 0.5 s; the firs
 
 std::string DeviceProvider::HandleCommand(const std::string& cmd)
 {
+    if (cmd == "grips") {
+        // The panel reads these to let you grab its wrist display: overlay apps don't get
+        // controller input while the SteamVR menu has it.
+        char b[64];
+        snprintf(b, sizeof(b), "%.2f %.2f", m_controllers[0] ? m_controllers[0]->GripValue() : 0.0f,
+            m_controllers[1] ? m_controllers[1]->GripValue() : 0.0f);
+        return b;
+    }
     if (cmd == "restart") {
         // SteamVR's own restart flow (it asks the user and restarts cleanly).
         vr::VRServerDriverHost()->RequestRestart("FragmentsVR settings changed: restart SteamVR to apply them.", "", "", "");
@@ -385,6 +411,16 @@ std::string DeviceProvider::TuneLines()
 
 void DeviceProvider::OnStreamFeedback(const proto::StreamFeedback& fb)
 {
+    {
+        std::lock_guard l(m_autoRate.mutex);
+        const double t = VsyncClock::Now();
+        if (t - m_autoRate.windowStart > 10.0) {
+            m_autoRate.lostRecent = m_autoRate.lostWindow;
+            m_autoRate.lostWindow = 0;
+            m_autoRate.windowStart = t;
+        }
+        m_autoRate.lostWindow += fb.framesLost;
+    }
     if (TuneFeedback(fb))
         return; // a connection test is steering the bitrate
     if (m_settings->Get(Setting::AutoBitrate) < 0.5f)
@@ -530,6 +566,7 @@ void DeviceProvider::Cleanup()
     m_preview.reset();
     if (m_directMode)
         m_directMode->Shutdown();
+    m_virtualDisplay.reset();
     m_directMode.reset();
     if (m_sink)
         m_sink->Shutdown();

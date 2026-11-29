@@ -1,0 +1,112 @@
+#pragma once
+
+// Add-ons: small Lua scripts that react to what happens in VRChat (its log file) and
+// show a few lines on the wrist display. They live in Documents\FragmentsVR\Add-ons as
+// .lua files; see addons/README.md for the API. Everything here runs on the panel's
+// main thread.
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct lua_State;
+
+namespace addons {
+
+// One line on the wrist display.
+struct HudLine
+{
+    std::string text;
+    float size = 1.0f;   // 1 = normal, 2 = twice as big
+    uint32_t color = 0;  // 0xRRGGBB, 0 = default text color
+};
+
+struct Addon
+{
+    std::filesystem::path file;
+    std::string fileName;
+    std::string name, description, version; // from the script's `addon` table
+    bool enabled = true;
+    std::string error;                      // last error; the add-on is paused until it reloads
+    std::vector<HudLine> hud;
+    int64_t modified = 0;                   // file time, for reloading on change
+    lua_State* L = nullptr;
+    double callStart = 0;                   // for stopping scripts that hang
+};
+
+class Host
+{
+public:
+    Host();
+    ~Host();
+
+    void SetLogger(std::function<void(const std::string&)> log) { m_log = std::move(log); }
+
+    // Finds the folder, installs the bundled examples (once each) from `bundled`, loads all.
+    void Start(const std::filesystem::path& bundled);
+    // Reads new VRChat log lines, ticks add-ons (~10 Hz) and reloads changed files.
+    // Call often; it throttles itself.
+    void Update();
+
+    std::vector<std::unique_ptr<Addon>>& List() { return m_addons; }
+    const std::vector<std::unique_ptr<Addon>>& List() const { return m_addons; }
+    void SetEnabled(Addon& a, bool enabled);
+    void ReloadAll();
+    const std::filesystem::path& Folder() const { return m_folder; }
+    const std::string& VrchatLogName() const { return m_logName; }
+
+    // Bumped whenever any add-on's wrist lines change (or one is enabled/disabled).
+    uint64_t HudVersion() const { return m_hudVersion; }
+    bool HasHud() const;
+
+    // Fake add-ons for --screenshot --demo.
+    void FillDemo();
+
+    // `fvr_settings --test-addons <VRChat log>`: runs the add-ons in `folder` over a saved
+    // log with the clock following the log's timestamps, and reports every change to the
+    // wrist display. For testing add-ons without playing.
+    void TestRun(const std::filesystem::path& folder, const std::filesystem::path& vrchatLog);
+
+private:
+    friend struct Api;
+    struct LogLine
+    {
+        std::string message, level;
+        double time = 0; // Unix seconds, from the line's timestamp
+    };
+
+    void Scan();
+    void Load(Addon& a);
+    void Unload(Addon& a);
+    bool Call(Addon& a, const char* what, int args); // runs the function + args on top of the stack
+    void Deliver(Addon& a, const LogLine& line);
+    void ReplayTo(Addon& a);
+    void ReadLog();
+    // Splits log text into lines; `last` carries the timestamp for continuation lines,
+    // `partial` (if given) receives an unfinished last line.
+    static std::vector<LogLine> ParseLines(const std::string& text, LogLine* last, std::string* partial);
+    void SaveDisabled();
+    void Log(const std::string& s) { if (m_log) m_log(s); }
+
+    std::function<void(const std::string&)> m_log;
+    std::filesystem::path m_folder;
+    std::vector<std::unique_ptr<Addon>> m_addons;
+    std::vector<std::string> m_disabled;
+    uint64_t m_hudVersion = 1;
+    double m_lastTick = 0, m_lastScan = 0, m_lastLogPoll = 0;
+    bool m_demo = false;
+    double m_testClock = 0; // TestRun: fvr.time() returns this
+
+    // VRChat's log: the newest output_log_*.txt, read as it grows.
+    std::filesystem::path m_logDir, m_logFile;
+    std::string m_logName;
+    uint64_t m_logOffset = 0;
+    std::string m_partial;      // an unfinished last line
+    LogLine m_last;             // for continuation lines (no timestamp of their own)
+    std::string m_world;        // current world, from "Entering Room:"
+};
+
+} // namespace addons

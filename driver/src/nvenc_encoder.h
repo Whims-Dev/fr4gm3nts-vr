@@ -79,6 +79,7 @@ private:
     _NV_ENCODE_API_FUNCTION_LIST* m_api = nullptr;
     void* m_encoder = nullptr;
     void* m_bitstream = nullptr;
+    void* m_doneEvent = nullptr; // async mode: signaled when a frame is encoded (HANDLE)
     EncoderSettings m_settings;
     std::vector<Registered> m_registered;
 };

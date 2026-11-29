@@ -59,6 +59,10 @@ private:
     void UpdateSkeleton(const proto::ControllerState& s);
     vr::DriverPose_t m_lastPose{};
     std::atomic<bool> m_connected{ false };
+    std::atomic<float> m_grip{ 0.0f }; // latest squeeze, for the settings panel (grab to move)
+
+public:
+    float GripValue() const { return m_connected ? m_grip.load() : 0.0f; }
 };
 
 } // namespace fvr

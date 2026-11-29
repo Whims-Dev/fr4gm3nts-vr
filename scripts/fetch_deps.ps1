@@ -5,6 +5,7 @@
 #   nv-codec-headers    FFmpeg, MIT        NVENC API header (encoder ships with the GPU driver)
 #   Dear ImGui          Omar Cornut, MIT   settings panel UI (SteamVR dashboard tab)
 #   OpenXR loader AAR   Khronos, Apache-2  Quest app: OpenXR headers + libopenxr_loader.so
+#   Lua 5.4.9           PUC-Rio, MIT       settings panel add-ons (scripts in Documents\FragmentsVR\Add-ons)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $tp = Join-Path $root 'third_party'
@@ -36,4 +37,24 @@ if (-not (Test-Path (Join-Path $xr 'aar\prefab'))) {
     Write-Host 'OpenXR loader 1.1.65 (checksum verified)'
 } else {
     Write-Host 'OpenXR loader already present'
+}
+
+$lua = Join-Path $tp 'lua'
+if (-not (Test-Path (Join-Path $lua 'src\lua.h'))) {
+    $tmp = Join-Path $tp 'lua-download'
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $tgz = Join-Path $tmp 'lua-5.4.9.tar.gz'
+    Invoke-WebRequest 'https://www.lua.org/ftp/lua-5.4.9.tar.gz' -OutFile $tgz
+    $sha = (Get-FileHash $tgz -Algorithm SHA256).Hash.ToLower()
+    if ($sha -ne '2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6') { Remove-Item -Recurse $tmp; throw "Lua checksum mismatch ($sha)" }
+    tar -xzf $tgz -C $tmp
+    New-Item -ItemType Directory -Force (Join-Path $lua 'src') | Out-Null
+    # The library only: lua.c / luac.c are the standalone interpreter and compiler.
+    Get-ChildItem (Join-Path $tmp 'lua-5.4.9\src') -Include *.c, *.h, *.hpp -Recurse |
+        Where-Object { $_.Name -notin 'lua.c', 'luac.c' } | Copy-Item -Destination (Join-Path $lua 'src')
+    Copy-Item (Join-Path $tmp 'lua-5.4.9\README') $lua
+    Remove-Item -Recurse $tmp
+    Write-Host 'Lua 5.4.9 (checksum verified)'
+} else {
+    Write-Host 'Lua already present'
 }

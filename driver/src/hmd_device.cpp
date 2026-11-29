@@ -236,8 +236,9 @@ vr::EVRInitError HmdDevice::Activate(uint32_t objectId)
 
     props->SetBoolProperty(c, vr::Prop_IsOnDesktop_Bool, false);
     props->SetBoolProperty(c, vr::Prop_HasDisplayComponent_Bool, true);
-    props->SetBoolProperty(c, vr::Prop_HasDriverDirectModeComponent_Bool, true);
-    props->SetBoolProperty(c, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, true);
+    props->SetBoolProperty(c, vr::Prop_HasDriverDirectModeComponent_Bool, m_virtualDisplay == nullptr);
+    props->SetBoolProperty(c, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, m_virtualDisplay == nullptr);
+    props->SetBoolProperty(c, vr::Prop_HasVirtualDisplayComponent_Bool, m_virtualDisplay != nullptr);
     props->SetBoolProperty(c, vr::Prop_DisplayAllowNightMode_Bool, false);
     props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, true); // values arrive with HeadsetStatus
     props->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
@@ -284,9 +285,26 @@ void* HmdDevice::GetComponent(const char* name)
 {
     if (std::strcmp(name, vr::IVRDisplayComponent_Version) == 0)
         return static_cast<vr::IVRDisplayComponent*>(this);
+    if (m_virtualDisplay)
+        return std::strcmp(name, vr::IVRVirtualDisplay_Version) == 0 ? m_virtualDisplay : nullptr;
     if (std::strcmp(name, vr::IVRDriverDirectModeComponent_Version) == 0)
         return static_cast<vr::IVRDriverDirectModeComponent*>(m_directMode);
     return nullptr;
+}
+
+void HmdDevice::UseVirtualDisplay(vr::IVRVirtualDisplay* display)
+{
+    m_virtualDisplay = display;
+    std::lock_guard l(m_displayMutex);
+    m_compositeWidth = ScaledRender(m_renderWidth);
+    m_compositeHeight = ScaledRender(m_renderHeight);
+    Log("presenting through SteamVR's compositor (reprojection on), %ux%u per eye", m_compositeWidth, m_compositeHeight);
+}
+
+uint64_t HmdDevice::NewestPoseTime()
+{
+    std::lock_guard l(m_historyMutex);
+    return m_history[(m_historyNext + kPoseHistory - 1) % kPoseHistory].sampleTimeUs;
 }
 
 // Control channel for tools/fvrctl:  "status", "keyframe", "record <seconds>".
@@ -416,6 +434,12 @@ void HmdDevice::GetWindowBounds(int32_t* x, int32_t* y, uint32_t* width, uint32_
 {
     *x = 0;
     *y = 0;
+    if (m_virtualDisplay) {
+        // SteamVR's compositor renders into a backbuffer this size: both eyes side by side.
+        *width = m_compositeWidth * 2;
+        *height = m_compositeHeight;
+        return;
+    }
     *width = m_config.outputWidth;
     *height = m_config.outputHeight;
 }
@@ -429,11 +453,11 @@ void HmdDevice::GetRecommendedRenderTargetSize(uint32_t* width, uint32_t* height
 
 void HmdDevice::GetEyeOutputViewport(vr::EVREye eye, uint32_t* x, uint32_t* y, uint32_t* width, uint32_t* height)
 {
-    const uint32_t eyeWidth = m_config.outputWidth / 2;
+    const uint32_t eyeWidth = m_virtualDisplay ? m_compositeWidth : m_config.outputWidth / 2;
     *x = (eye == vr::Eye_Left) ? 0 : eyeWidth;
     *y = 0;
     *width = eyeWidth;
-    *height = m_config.outputHeight;
+    *height = m_virtualDisplay ? m_compositeHeight : m_config.outputHeight;
 }
 
 void HmdDevice::GetProjectionRaw(vr::EVREye eye, float* left, float* right, float* top, float* bottom)
@@ -469,7 +493,8 @@ void HmdDevice::VsyncThreadMain()
 {
     while (m_running) {
         m_vsync.WaitForNextVsync();
-        vr::VRServerDriverHost()->VsyncEvent(0.0);
+        if (!m_virtualDisplay) // a virtual display reports timing through GetTimeSinceLastVsync
+            vr::VRServerDriverHost()->VsyncEvent(0.0);
     }
 }
 

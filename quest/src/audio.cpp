@@ -348,6 +348,72 @@ bool ReadWifi(android_app* app, float* linkMbps, float* frequencyMhz, float* rss
     return ok;
 }
 
+void* AcquireWifiLock(android_app* app)
+{
+    // WifiManager.createWifiLock(WIFI_MODE_FULL_LOW_LATENCY, tag).acquire(): while held,
+    // Android keeps Wi-Fi out of power save and holds off background scans, either of which
+    // can stall the link for a few hundred ms and lose a burst of video.
+    JNIEnv* env = Env(app);
+    jobject activity = app->activity->clazz;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID getService = env->GetMethodID(cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    jstring name = env->NewStringUTF("wifi");
+    jobject wifi = env->CallObjectMethod(activity, getService, name);
+    jobject global = nullptr;
+    if (!env->ExceptionCheck() && wifi) {
+        jclass wifiCls = env->GetObjectClass(wifi);
+        jmethodID create = env->GetMethodID(wifiCls, "createWifiLock", "(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;");
+        jstring tag = env->NewStringUTF("FragmentsVR streaming");
+        const int kLowLatency = 4, kHighPerf = 3; // WIFI_MODE_FULL_LOW_LATENCY (Android 10+), WIFI_MODE_FULL_HIGH_PERF
+        for (int mode : { kLowLatency, kHighPerf }) {
+            jobject lock = create ? env->CallObjectMethod(wifi, create, mode, tag) : nullptr;
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                continue;
+            }
+            if (!lock)
+                continue;
+            jclass lockCls = env->GetObjectClass(lock);
+            jmethodID acquire = env->GetMethodID(lockCls, "acquire", "()V");
+            env->CallVoidMethod(lock, acquire);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else {
+                global = env->NewGlobalRef(lock);
+                LOGI("Wi-Fi lock held (%s)", mode == kLowLatency ? "low latency" : "high performance");
+            }
+            env->DeleteLocalRef(lockCls);
+            env->DeleteLocalRef(lock);
+            if (global)
+                break;
+        }
+        if (!global)
+            LOGE("couldn't take a Wi-Fi lock");
+        env->DeleteLocalRef(tag);
+        env->DeleteLocalRef(wifiCls);
+        env->DeleteLocalRef(wifi);
+    }
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    env->DeleteLocalRef(name);
+    env->DeleteLocalRef(cls);
+    return global;
+}
+
+void ReleaseWifiLock(android_app* app, void* lock)
+{
+    if (!lock)
+        return;
+    JNIEnv* env = Env(app);
+    auto obj = static_cast<jobject>(lock);
+    jclass cls = env->GetObjectClass(obj);
+    env->CallVoidMethod(obj, env->GetMethodID(cls, "release", "()V"));
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+    env->DeleteGlobalRef(obj);
+}
+
 void RequestPermissions(android_app* app, const std::vector<const char*>& permissions)
 {
     if (permissions.empty())

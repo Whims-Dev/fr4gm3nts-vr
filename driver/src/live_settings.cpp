@@ -30,6 +30,11 @@ const SettingInfo kSettings[] = {
       "How much extra detail the center of each lens gets compared to the edges." },
     { Setting::FoveationCenterSize, "foveationCenterSize", "Picture", "Foveation: center size", "", SettingInfo::Float, 0.3f, 0.8f, 0.5f, false,
       "How much of the view counts as the sharp center." },
+    // Experimental (2026-11-28): presents through SteamVR's compositor (IVRVirtualDisplay).
+    // Runs at 90, but head tracking felt shaky / trailing and VRChat drops weren't smoothed;
+    // Motion Smoothing still showed as unsupported. Off until that's understood.
+    { Setting::SteamVrCompositor, "steamvrCompositor", "Picture", "Smooth over game hiccups (experimental)", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, false,
+      "Experimental: SteamVR composites every frame and fills in ones a game misses. Head tracking can feel shaky in this mode for now." },
     { Setting::EncoderPreset, "encoderPreset", "Picture", "Encoder quality (1 fastest - 7 best)", "", SettingInfo::Int, 1.0f, 7.0f, 1.0f, false,
       "Higher looks a little better but takes the PC longer per frame (adds latency)." },
     { Setting::ShowPreviewWindow, "showPreviewWindow", "Picture", "PC preview window (uses ~45 MB VRAM)", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, false,

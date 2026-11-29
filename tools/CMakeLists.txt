@@ -14,8 +14,15 @@ add_custom_command(TARGET fvrctl POST_BUILD
 # Settings panel: SteamVR dashboard tab (and --desktop window). Built next to the driver
 # DLL, which starts it whenever SteamVR starts.
 set(IMGUI_DIR ${FRAGMENTS_THIRD_PARTY}/imgui)
+
+# Lua 5.4, for add-on scripts (see addons/README.md). The library only.
+file(GLOB LUA_SOURCES ${FRAGMENTS_THIRD_PARTY}/lua/src/*.c)
+add_library(lua54 STATIC ${LUA_SOURCES})
+target_include_directories(lua54 PUBLIC ${FRAGMENTS_THIRD_PARTY}/lua/src)
+target_compile_definitions(lua54 PRIVATE _CRT_SECURE_NO_WARNINGS)
 add_executable(fvr_settings WIN32
     fvr_settings/main.cpp
+    fvr_settings/addons.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
@@ -26,7 +33,7 @@ add_executable(fvr_settings WIN32
 target_include_directories(fvr_settings SYSTEM PRIVATE
     ${FRAGMENTS_THIRD_PARTY}/openvr/headers ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(fvr_settings PRIVATE d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh
+target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh shell32
     ${FRAGMENTS_THIRD_PARTY}/openvr/lib/win64/openvr_api.lib)
 set(FVR_SETTINGS_DIR ${FRAGMENTS_DRIVER_PACKAGE}/bin/win64)
 set_target_properties(fvr_settings PROPERTIES
@@ -40,4 +47,6 @@ add_custom_command(TARGET fvr_settings POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/icon.png ${FVR_SETTINGS_DIR}/fvr_settings_icon.png
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/logo.png ${FVR_SETTINGS_DIR}/fvr_settings_logo.png)
+        ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/logo.png ${FVR_SETTINGS_DIR}/fvr_settings_logo.png
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_SOURCE_DIR}/addons ${FVR_SETTINGS_DIR}/addons)

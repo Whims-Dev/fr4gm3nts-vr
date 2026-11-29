@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FragmentsVR LANGUAGES CXX)
+project(FragmentsVR LANGUAGES CXX C) # C: Lua, for settings panel add-ons
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

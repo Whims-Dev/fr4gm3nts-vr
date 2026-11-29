@@ -79,4 +79,9 @@ bool ReadBattery(android_app* app, float* level, bool* charging);
 // The current Wi-Fi link: speed (Mbps), frequency (MHz), signal (dBm). False if unknown.
 bool ReadWifi(android_app* app, float* linkMbps, float* frequencyMhz, float* rssiDbm);
 
+// Keeps Wi-Fi in low-latency mode (no power save, no background scans) while held.
+// Returns the lock to pass to ReleaseWifiLock, or null if it couldn't be taken.
+void* AcquireWifiLock(android_app* app);
+void ReleaseWifiLock(android_app* app, void* lock);
+
 } // namespace fvr

@@ -24,6 +24,7 @@ enum class Setting : int
     Sharpening,      // live (headset)
     FoveationDensity,    // after SteamVR restart
     FoveationCenterSize, // after SteamVR restart
+    SteamVrCompositor,   // after SteamVR restart: present through SteamVR's compositor (reprojection)
     EncoderPreset,       // after SteamVR restart
     ShowPreviewWindow,   // after SteamVR restart
     FollowEyes,          // live: sharp area follows eye tracking

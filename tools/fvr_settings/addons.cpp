@@ -1,0 +1,688 @@
+#include "addons.h"
+
+#include <lua.hpp>
+
+#include <windows.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <sstream>
+
+namespace fs = std::filesystem;
+
+namespace addons {
+
+namespace {
+
+Host* g_host = nullptr; // the one host; Lua callbacks reach it through here
+
+double Now()
+{
+    using namespace std::chrono;
+    return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+fs::path KnownFolder(REFKNOWNFOLDERID id)
+{
+    PWSTR p = nullptr;
+    fs::path out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)))
+        out = p;
+    CoTaskMemFree(p);
+    return out;
+}
+
+int64_t FileTime(const fs::path& p)
+{
+    std::error_code ec;
+    const auto t = fs::last_write_time(p, ec);
+    return ec ? 0 : static_cast<int64_t>(t.time_since_epoch().count());
+}
+
+std::string ReadFile(const fs::path& p)
+{
+    std::ifstream f(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+Addon* Self(lua_State* L)
+{
+    return *static_cast<Addon**>(lua_getextraspace(L));
+}
+
+// A script that loops forever (or just takes too long) would freeze the panel and the
+// wrist display: stop any single call after 250 ms.
+void Watchdog(lua_State* L, lua_Debug*)
+{
+    const Addon* a = Self(L);
+    if (a && a->callStart > 0 && Now() - a->callStart > 0.25)
+        luaL_error(L, "took longer than 250 ms, stopped");
+}
+
+uint32_t ParseColor(lua_State* L, int idx)
+{
+    if (lua_type(L, idx) == LUA_TNUMBER)
+        return static_cast<uint32_t>(lua_tointeger(L, idx)) & 0xFFFFFFu;
+    if (lua_type(L, idx) == LUA_TSTRING) {
+        const char* s = lua_tostring(L, idx);
+        if (*s == '#')
+            ++s;
+        return static_cast<uint32_t>(std::strtoul(s, nullptr, 16)) & 0xFFFFFFu;
+    }
+    return 0;
+}
+
+// The line's "2026.11.28 21:49:41 Debug      -  message" header, if it has one.
+bool ParseHeader(const std::string& line, double* time, std::string* level, std::string* message)
+{
+    if (line.size() < 22 || line[4] != '.' || line[7] != '.' || line[10] != ' ' || line[13] != ':' || line[16] != ':')
+        return false;
+    std::tm tm{};
+    if (std::sscanf(line.c_str(), "%4d.%2d.%2d %2d:%2d:%2d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
+            &tm.tm_sec) != 6)
+        return false;
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    tm.tm_isdst = -1;
+    const size_t dash = line.find(" -  ", 19);
+    if (dash == std::string::npos)
+        return false;
+    *time = static_cast<double>(std::mktime(&tm));
+    *level = line.substr(20, dash - 20);
+    level->erase(level->find_last_not_of(' ') + 1);
+    *message = line.substr(dash + 4);
+    return true;
+}
+
+} // namespace
+
+// The functions scripts call: fvr.* and hud.*
+struct Api
+{
+    static int Time(lua_State* L)
+    {
+        lua_pushnumber(L, g_host->m_testClock > 0 ? g_host->m_testClock : Now());
+        return 1;
+    }
+    static int LogFn(lua_State* L)
+    {
+        std::string s;
+        for (int i = 1, n = lua_gettop(L); i <= n; ++i) {
+            if (i > 1)
+                s += ' ';
+            s += luaL_tolstring(L, i, nullptr);
+            lua_pop(L, 1);
+        }
+        g_host->Log("[" + Self(L)->fileName + "] " + s);
+        return 0;
+    }
+    static int FormatDuration(lua_State* L)
+    {
+        const long long total = static_cast<long long>(std::max(0.0, luaL_checknumber(L, 1)));
+        char b[32];
+        if (total >= 3600)
+            snprintf(b, sizeof(b), "%lld:%02lld:%02lld", total / 3600, total / 60 % 60, total % 60);
+        else
+            snprintf(b, sizeof(b), "%lld:%02lld", total / 60, total % 60);
+        lua_pushstring(L, b);
+        return 1;
+    }
+    static int World(lua_State* L)
+    {
+        lua_pushstring(L, g_host->m_world.c_str());
+        return 1;
+    }
+    static int HudSet(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        std::vector<HudLine> lines;
+        const lua_Integer n = luaL_len(L, 1);
+        for (lua_Integer i = 1; i <= n && i <= 12; ++i) {
+            lua_geti(L, 1, i);
+            HudLine line;
+            if (lua_type(L, -1) == LUA_TTABLE) {
+                lua_getfield(L, -1, "text");
+                line.text = luaL_tolstring(L, -1, nullptr);
+                lua_pop(L, 2);
+                lua_getfield(L, -1, "size");
+                if (lua_isnumber(L, -1))
+                    line.size = std::clamp(static_cast<float>(lua_tonumber(L, -1)), 0.5f, 3.0f);
+                lua_pop(L, 1);
+                lua_getfield(L, -1, "color");
+                line.color = ParseColor(L, -1);
+                lua_pop(L, 1);
+            } else {
+                line.text = luaL_tolstring(L, -1, nullptr);
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+            if (line.text.size() > 200)
+                line.text.resize(200);
+            lines.push_back(std::move(line));
+        }
+        Addon* a = Self(L);
+        bool same = lines.size() == a->hud.size();
+        for (size_t i = 0; same && i < lines.size(); ++i)
+            same = lines[i].text == a->hud[i].text && lines[i].size == a->hud[i].size && lines[i].color == a->hud[i].color;
+        if (!same) {
+            a->hud = std::move(lines);
+            ++g_host->m_hudVersion;
+        }
+        return 0;
+    }
+    static int HudClear(lua_State* L)
+    {
+        Addon* a = Self(L);
+        if (!a->hud.empty()) {
+            a->hud.clear();
+            ++g_host->m_hudVersion;
+        }
+        return 0;
+    }
+};
+
+Host::Host()
+{
+    g_host = this;
+}
+
+Host::~Host()
+{
+    for (auto& a : m_addons)
+        Unload(*a);
+    g_host = nullptr;
+}
+
+void Host::Start(const fs::path& bundled)
+{
+    m_folder = KnownFolder(FOLDERID_Documents) / "FragmentsVR" / "Add-ons";
+    std::error_code ec;
+    fs::create_directories(m_folder, ec);
+
+    // Install the bundled examples once each: never over a file the user changed, and
+    // never again after they delete one.
+    const fs::path marker = m_folder / ".installed-examples";
+    std::string installed = ReadFile(marker);
+    bool markerChanged = false;
+    for (const auto& e : fs::directory_iterator(bundled, ec)) {
+        const std::string name = e.path().filename().string();
+        if (e.path().extension() != ".lua" && name != "README.md")
+            continue;
+        if (installed.find(name + "\n") != std::string::npos)
+            continue;
+        if (!fs::exists(m_folder / name))
+            fs::copy_file(e.path(), m_folder / name, ec);
+        installed += name + "\n";
+        markerChanged = true;
+        Log("add-ons: installed example " + name);
+    }
+    if (markerChanged)
+        std::ofstream(marker, std::ios::binary) << installed;
+
+    std::istringstream disabled(ReadFile(m_folder / "disabled.txt"));
+    for (std::string line; std::getline(disabled, line);) {
+        line.erase(line.find_last_not_of("\r ") + 1);
+        if (!line.empty())
+            m_disabled.push_back(line);
+    }
+
+    // Start reading VRChat's current log at its end; each add-on gets what's already in
+    // it replayed when it loads (so a round already in progress is picked up).
+    m_logDir = KnownFolder(FOLDERID_LocalAppDataLow) / "VRChat" / "VRChat";
+    ReadLog();
+    Scan();
+}
+
+void Host::Scan()
+{
+    m_lastScan = Now();
+    std::error_code ec;
+    std::vector<fs::path> files;
+    for (const auto& e : fs::directory_iterator(m_folder, ec))
+        if (e.path().extension() == ".lua")
+            files.push_back(e.path());
+    std::sort(files.begin(), files.end());
+
+    // Gone: unload.
+    for (auto it = m_addons.begin(); it != m_addons.end();) {
+        if (std::find(files.begin(), files.end(), (*it)->file) == files.end()) {
+            Unload(**it);
+            it = m_addons.erase(it);
+            ++m_hudVersion;
+        } else {
+            ++it;
+        }
+    }
+    // New or changed: (re)load.
+    for (const fs::path& f : files) {
+        auto it = std::find_if(m_addons.begin(), m_addons.end(), [&](const auto& a) { return a->file == f; });
+        if (it == m_addons.end()) {
+            auto a = std::make_unique<Addon>();
+            a->file = f;
+            a->fileName = f.filename().string();
+            a->name = f.stem().string();
+            a->enabled = std::find(m_disabled.begin(), m_disabled.end(), a->fileName) == m_disabled.end();
+            a->modified = FileTime(f);
+            if (a->enabled)
+                Load(*a);
+            m_addons.push_back(std::move(a));
+        } else if (FileTime(f) != (*it)->modified) {
+            (*it)->modified = FileTime(f);
+            if ((*it)->enabled) {
+                Log("add-ons: " + (*it)->fileName + " changed, reloading");
+                Unload(**it);
+                Load(**it);
+            }
+        }
+    }
+    std::sort(m_addons.begin(), m_addons.end(), [](const auto& a, const auto& b) { return a->fileName < b->fileName; });
+}
+
+void Host::Load(Addon& a)
+{
+    a.error.clear();
+    const std::string code = ReadFile(a.file);
+    lua_State* L = luaL_newstate();
+    if (!L) {
+        a.error = "out of memory";
+        return;
+    }
+    a.L = L;
+    *static_cast<Addon**>(lua_getextraspace(L)) = &a;
+
+    // Sandbox: the language and its pure libraries only. No files, programs, network or
+    // loading other code; os is cut down to its clock and date functions.
+    const luaL_Reg libs[] = { { LUA_GNAME, luaopen_base }, { LUA_TABLIBNAME, luaopen_table },
+        { LUA_STRLIBNAME, luaopen_string }, { LUA_MATHLIBNAME, luaopen_math }, { LUA_UTF8LIBNAME, luaopen_utf8 },
+        { LUA_COLIBNAME, luaopen_coroutine } };
+    for (const luaL_Reg& lib : libs) {
+        luaL_requiref(L, lib.name, lib.func, 1);
+        lua_pop(L, 1);
+    }
+    for (const char* unsafe : { "dofile", "loadfile", "load" }) {
+        lua_pushnil(L);
+        lua_setglobal(L, unsafe);
+    }
+    luaL_requiref(L, "os_full", luaopen_os, 0);
+    lua_newtable(L);
+    for (const char* keep : { "time", "clock", "date", "difftime" }) {
+        lua_getfield(L, -2, keep);
+        lua_setfield(L, -2, keep);
+    }
+    lua_setglobal(L, "os");
+    lua_pop(L, 1);
+
+    const luaL_Reg fvr[] = { { "time", Api::Time }, { "log", Api::LogFn }, { "format_duration", Api::FormatDuration },
+        { "world", Api::World }, { nullptr, nullptr } };
+    luaL_newlib(L, fvr);
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "replaying");
+    lua_setglobal(L, "fvr");
+    const luaL_Reg hud[] = { { "set", Api::HudSet }, { "clear", Api::HudClear }, { nullptr, nullptr } };
+    luaL_newlib(L, hud);
+    lua_setglobal(L, "hud");
+
+    lua_sethook(L, Watchdog, LUA_MASKCOUNT, 10000);
+
+    // Text only: precompiled Lua bytecode can crash the interpreter.
+    if (luaL_loadbufferx(L, code.data(), code.size(), ("@" + a.fileName).c_str(), "t") != LUA_OK) {
+        a.error = lua_tostring(L, -1);
+        Log("add-ons: " + a.error);
+        Unload(a);
+        return;
+    }
+    if (!Call(a, "loading", 0))
+        return;
+
+    if (lua_getglobal(L, "addon") == LUA_TTABLE) {
+        auto field = [&](const char* key, std::string* out) {
+            if (lua_getfield(L, -1, key) == LUA_TSTRING)
+                *out = lua_tostring(L, -1);
+            lua_pop(L, 1);
+        };
+        field("name", &a.name);
+        field("description", &a.description);
+        field("version", &a.version);
+    }
+    lua_pop(L, 1);
+
+    if (lua_getglobal(L, "on_load") == LUA_TFUNCTION) {
+        if (!Call(a, "on_load", 0))
+            return;
+    } else {
+        lua_pop(L, 1);
+    }
+    ReplayTo(a);
+    Log("add-ons: loaded " + a.fileName + (a.error.empty() ? "" : " (" + a.error + ")"));
+}
+
+void Host::Unload(Addon& a)
+{
+    if (a.L) {
+        lua_close(a.L);
+        a.L = nullptr;
+    }
+    if (!a.hud.empty()) {
+        a.hud.clear();
+        ++m_hudVersion;
+    }
+}
+
+// Runs the function and its `args` arguments sitting on top of the stack. On an error
+// the add-on is paused (unloaded) with the message shown on its card until it reloads.
+bool Host::Call(Addon& a, const char* what, int args)
+{
+    a.callStart = Now();
+    const int r = lua_pcall(a.L, args, 0, 0);
+    a.callStart = 0;
+    if (r == LUA_OK)
+        return true;
+    const char* msg = lua_tostring(a.L, -1);
+    a.error = std::string(msg ? msg : "error") + " (in " + what + ")";
+    Log("add-ons: " + a.fileName + ": " + a.error);
+    Unload(a);
+    return false;
+}
+
+void Host::Deliver(Addon& a, const LogLine& line)
+{
+    if (!a.L)
+        return;
+    static const char kRoom[] = "[Behaviour] Entering Room: ";
+    if (line.message.compare(0, sizeof(kRoom) - 1, kRoom) == 0) {
+        if (lua_getglobal(a.L, "on_world") == LUA_TFUNCTION) {
+            lua_pushstring(a.L, line.message.c_str() + sizeof(kRoom) - 1);
+            lua_pushnumber(a.L, line.time);
+            if (!Call(a, "on_world", 2))
+                return;
+        } else {
+            lua_pop(a.L, 1);
+        }
+    }
+    if (lua_getglobal(a.L, "on_vrchat_log") == LUA_TFUNCTION) {
+        lua_pushlstring(a.L, line.message.data(), line.message.size());
+        lua_pushnumber(a.L, line.time);
+        lua_pushlstring(a.L, line.level.data(), line.level.size());
+        Call(a, "on_vrchat_log", 3);
+    } else {
+        lua_pop(a.L, 1);
+    }
+}
+
+// Everything already in the current VRChat log, so an add-on loaded mid-session knows
+// what happened before (fvr.replaying is true meanwhile).
+void Host::ReplayTo(Addon& a)
+{
+    if (!a.L || m_logFile.empty())
+        return;
+    std::string text = ReadFile(m_logFile);
+    text.resize(std::min<size_t>(text.size(), m_logOffset));
+    const size_t lastNewline = text.rfind('\n');
+    text.resize(lastNewline == std::string::npos ? 0 : lastNewline + 1);
+    LogLine last;
+    const auto lines = ParseLines(text, &last, nullptr);
+    lua_getglobal(a.L, "fvr");
+    lua_pushboolean(a.L, 1);
+    lua_setfield(a.L, -2, "replaying");
+    lua_pop(a.L, 1);
+    for (const LogLine& line : lines) {
+        if (!a.L)
+            return; // an error stopped it
+        Deliver(a, line);
+    }
+    if (a.L) {
+        lua_getglobal(a.L, "fvr");
+        lua_pushboolean(a.L, 0);
+        lua_setfield(a.L, -2, "replaying");
+        lua_pop(a.L, 1);
+    }
+}
+
+std::vector<Host::LogLine> Host::ParseLines(const std::string& text, LogLine* last, std::string* partial)
+{
+    std::vector<LogLine> out;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) {
+            if (partial)
+                *partial = text.substr(start);
+            break;
+        }
+        std::string line = text.substr(start, nl - start);
+        start = nl + 1;
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.empty())
+            continue;
+        LogLine l;
+        if (ParseHeader(line, &l.time, &l.level, &l.message)) {
+            *last = l;
+        } else {
+            l.time = last->time; // a continuation of a multi-line entry
+            l.message = std::move(line);
+        }
+        out.push_back(std::move(l));
+    }
+    return out;
+}
+
+void Host::ReadLog()
+{
+    m_lastLogPoll = Now();
+    std::error_code ec;
+    fs::path newest;
+    fs::file_time_type newestTime{};
+    for (const auto& e : fs::directory_iterator(m_logDir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("output_log_", 0) != 0 || e.path().extension() != ".txt")
+            continue;
+        const auto t = e.last_write_time(ec);
+        if (newest.empty() || t > newestTime) {
+            newest = e.path();
+            newestTime = t;
+        }
+    }
+    if (newest.empty())
+        return;
+    const uint64_t size = fs::file_size(newest, ec);
+    if (ec)
+        return;
+    if (newest != m_logFile) {
+        const bool first = m_logFile.empty();
+        m_logFile = newest;
+        m_logName = newest.filename().string();
+        m_partial.clear();
+        // At startup, skip what's already there (replayed per add-on instead); a log that
+        // appears later is a new VRChat session: read it from the start.
+        m_logOffset = first ? size : 0;
+        if (first) {
+            LogLine last;
+            for (const LogLine& l : ParseLines(ReadFile(m_logFile).substr(0, size), &last, nullptr))
+                if (l.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
+                    m_world = l.message.substr(27);
+        }
+        Log("add-ons: reading VRChat log " + m_logName);
+    }
+    if (size < m_logOffset)
+        m_logOffset = 0; // replaced
+    if (size == m_logOffset)
+        return;
+
+    std::ifstream f(m_logFile, std::ios::binary);
+    f.seekg(static_cast<std::streamoff>(m_logOffset));
+    std::string chunk(static_cast<size_t>(size - m_logOffset), '\0');
+    f.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    chunk.resize(static_cast<size_t>(f.gcount()));
+    m_logOffset += chunk.size();
+
+    std::string text = m_partial + chunk;
+    m_partial.clear();
+    for (const LogLine& line : ParseLines(text, &m_last, &m_partial)) {
+        if (line.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
+            m_world = line.message.substr(27);
+        for (auto& a : m_addons)
+            if (a->enabled)
+                Deliver(*a, line);
+    }
+}
+
+void Host::Update()
+{
+    if (m_demo)
+        return; // fake add-ons for screenshots: nothing to scan or run
+    const double now = Now();
+    if (now - m_lastScan > 1.0)
+        Scan(); // new, changed or removed files
+    if (now - m_lastLogPoll > 0.25)
+        ReadLog();
+    if (now - m_lastTick >= 0.1) {
+        const double dt = m_lastTick > 0 ? std::min(now - m_lastTick, 1.0) : 0.1;
+        m_lastTick = now;
+        for (auto& a : m_addons) {
+            if (!a->enabled || !a->L)
+                continue;
+            if (lua_getglobal(a->L, "on_update") == LUA_TFUNCTION) {
+                lua_pushnumber(a->L, dt);
+                Call(*a, "on_update", 1);
+            } else {
+                lua_pop(a->L, 1);
+            }
+        }
+    }
+}
+
+void Host::SetEnabled(Addon& a, bool enabled)
+{
+    if (a.enabled == enabled)
+        return;
+    a.enabled = enabled;
+    m_disabled.erase(std::remove(m_disabled.begin(), m_disabled.end(), a.fileName), m_disabled.end());
+    if (!enabled)
+        m_disabled.push_back(a.fileName);
+    SaveDisabled();
+    if (enabled)
+        Load(a);
+    else
+        Unload(a);
+    ++m_hudVersion;
+}
+
+void Host::ReloadAll()
+{
+    for (auto& a : m_addons) {
+        Unload(*a);
+        a->modified = FileTime(a->file);
+        if (a->enabled)
+            Load(*a);
+    }
+    Scan();
+}
+
+void Host::SaveDisabled()
+{
+    std::ofstream f(m_folder / "disabled.txt", std::ios::binary);
+    f << "# Add-ons turned off in the FragmentsVR panel, one file name per line.\n";
+    for (const std::string& d : m_disabled)
+        f << d << "\n";
+}
+
+bool Host::HasHud() const
+{
+    for (const auto& a : m_addons)
+        if (a->enabled && !a->hud.empty())
+            return true;
+    return false;
+}
+
+void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog)
+{
+    m_folder = folder;
+    m_demo = true; // no live log reading
+    LogLine last;
+    const auto lines = ParseLines(ReadFile(vrchatLog), &last, nullptr);
+    if (lines.empty()) {
+        Log("no lines in " + vrchatLog.string());
+        return;
+    }
+    m_testClock = lines.front().time;
+    Scan();
+    for (const auto& a : m_addons)
+        Log("loaded " + a->fileName + (a->error.empty() ? "" : ": " + a->error));
+    auto report = [&](double t) {
+        static uint64_t shown = 0;
+        if (shown == m_hudVersion)
+            return;
+        shown = m_hudVersion;
+        char stamp[32];
+        const time_t tt = static_cast<time_t>(t);
+        std::strftime(stamp, sizeof(stamp), "%H:%M:%S", std::localtime(&tt));
+        std::string s = std::string(stamp) + "  wrist:";
+        for (const auto& a : m_addons)
+            for (const HudLine& l : a->hud)
+                s += " | " + l.text;
+        Log(s);
+    };
+    double nextTick = m_testClock;
+    for (const LogLine& line : lines) {
+        // Ticks in between, as if time passed (every 10 s, enough to see timers move).
+        while (nextTick + 10 <= line.time) {
+            nextTick += 10;
+            m_testClock = nextTick;
+            for (auto& a : m_addons) {
+                if (a->L && lua_getglobal(a->L, "on_update") == LUA_TFUNCTION) {
+                    lua_pushnumber(a->L, 10.0);
+                    Call(*a, "on_update", 1);
+                } else if (a->L) {
+                    lua_pop(a->L, 1);
+                }
+            }
+            report(m_testClock);
+        }
+        m_testClock = std::max(m_testClock, line.time);
+        if (line.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
+            m_world = line.message.substr(27);
+        for (auto& a : m_addons)
+            if (a->enabled)
+                Deliver(*a, line);
+        report(line.time);
+    }
+    for (const auto& a : m_addons)
+        if (!a->error.empty())
+            Log(a->fileName + " stopped: " + a->error);
+}
+
+void Host::FillDemo()
+{
+    m_demo = true;
+    m_folder = "C:\\Users\\you\\Documents\\FragmentsVR\\Add-ons";
+    m_logName = "output_log_2026-11-28_21-48-20.txt";
+    auto a = std::make_unique<Addon>();
+    a->fileName = "slashco.lua";
+    a->name = "SlashCo";
+    a->description = "Round timer and the round's special items, on your wrist. The final time stays up for a minute after a round ends.";
+    a->version = "1.1";
+    a->hud = { { "SLASHCO ROUND", 0.8f, 0x9AA3B5 }, { "7:42", 2.4f, 0 }, { "The Rock  Â·  The Baby x2", 0.8f, 0xF5BE4F },
+        { "Deathward  Â·  Airport Jungle Juice", 0.8f, 0xF5BE4F } };
+    m_addons.push_back(std::move(a));
+    auto b = std::make_unique<Addon>();
+    b->fileName = "my_test.lua";
+    b->name = "my_test";
+    b->error = "my_test.lua:12: attempt to call a nil value (global 'hud_set') (in on_vrchat_log)";
+    m_addons.push_back(std::move(b));
+    auto c = std::make_unique<Addon>();
+    c->fileName = "world_clock.lua";
+    c->name = "World clock";
+    c->description = "How long you've been in the current world.";
+    c->enabled = false;
+    m_addons.push_back(std::move(c));
+    ++m_hudVersion;
+}
+
+} // namespace addons

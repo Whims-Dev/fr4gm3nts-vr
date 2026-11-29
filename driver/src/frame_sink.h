@@ -153,6 +153,9 @@ private:
     double m_lastEncodeFps = 0.0;
     double m_lastPresentFps = 0.0;
     uint64_t m_lastKeyframes = 0;
+    double m_lastFrameWaitMs = 0.0;   // present -> encoder start: waiting on the GPU
+    uint64_t m_lastSkipped = 0;       // frames dropped because every slot was busy
+    const char* m_gpuPriority = "unchanged";
     int m_windowsSinceLog = 0;
 };
 

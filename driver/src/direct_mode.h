@@ -4,6 +4,7 @@
 #include <openvr_driver.h>
 
 #include <d3d11.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 
 #include <cstdint>
@@ -24,7 +25,8 @@ class DirectModeCompositor final : public vr::IVRDriverDirectModeComponent
 {
 public:
     using PoseMatcher = std::function<uint64_t(const vr::HmdMatrix34_t&)>;
-    using FramePacer = std::function<void()>;
+    // Waits until the frame's vsync; returns false if the frame came in late and it didn't wait.
+    using FramePacer = std::function<bool()>;
     // Fills where each eye's dense area should be centered this frame: left x, left y,
     // right x, right y, as 0..1 of that eye's image (y down). Called once per frame.
     using FoveaSource = std::function<void(float centers[4])>;
@@ -47,6 +49,11 @@ public:
     void Present(vr::SharedTextureHandle_t syncTexture) override;
     void PostPresent(const Throttling_t* throttling) override;
 
+    // Virtual-display path (see VirtualDisplay): SteamVR's compositor already combined the
+    // layers, reprojecting when the game was late, into one side-by-side backbuffer. Pack
+    // it like a layer and encode it, tagged with the headset sample it was composed for.
+    void PresentComposited(vr::SharedTextureHandle_t backbuffer, uint64_t trackingTime);
+
 private:
     struct SwapTexture
     {
@@ -66,8 +73,18 @@ private:
         vr::HmdMatrix34_t pose;
     };
 
+    struct Backbuffer
+    {
+        SwapTexture tex;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex; // if SteamVR shares it with one
+    };
+
     bool CreatePipeline();
     void DrawLayerEye(const SwapTexture& tex, const vr::VRTextureBounds_t& bounds, int eye, bool blend);
+    // Shared by both paths (under m_mutex): picks this frame's foveation, takes an encoder
+    // slot and binds the packing pipeline to it. Null if the encoder has no free slot.
+    ID3D11Texture2D* BeginPacking(int* slot, uint16_t centers[4]);
+    void EndPacking();
 
     FrameSink* m_sink = nullptr;
     ID3D11Device* m_device = nullptr;
@@ -80,6 +97,8 @@ private:
     std::vector<SwapSet> m_sets;
     std::vector<Layer> m_layers; // submitted for the current frame
     std::map<vr::SharedTextureHandle_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> m_syncTextures;
+    std::map<vr::SharedTextureHandle_t, Backbuffer> m_backbuffers; // virtual display
+    uint64_t m_backbufferBusy = 0; // virtual display: frames skipped, backbuffer still locked
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_ps;
@@ -99,6 +118,12 @@ private:
 
     PoseMatcher m_matchPose;
     FramePacer m_pace;
+    uint64_t m_pacedFrames = 0, m_lateFrames = 0; // PostPresent: frames handed over early in the interval
+    struct HandoffTiming
+    {
+        double lockWait = 0, acquire = 0, hold = 0, gap = 0; // worst cases, seconds (under m_mutex)
+        double lastPresent = 0;
+    } m_timing;
     uint64_t m_frameCounter = 0;
     uint64_t m_unmatchedFrames = 0;
     bool m_loggedFormats = false;

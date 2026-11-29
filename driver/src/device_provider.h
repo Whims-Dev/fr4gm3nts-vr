@@ -19,6 +19,7 @@ class LiveSettings;
 enum class Setting : int;
 class DirectModeCompositor;
 class HmdDevice;
+class VirtualDisplay;
 class NetworkServer;
 class PreviewWindow;
 
@@ -46,6 +47,7 @@ private:
     std::unique_ptr<FrameSink> m_sink;
     std::unique_ptr<PreviewWindow> m_preview;
     std::unique_ptr<DirectModeCompositor> m_directMode;
+    std::unique_ptr<VirtualDisplay> m_virtualDisplay; // when presenting through SteamVR's compositor
     std::unique_ptr<HmdDevice> m_hmd;
     std::unique_ptr<ControllerDevice> m_controllers[2];
     std::unique_ptr<NetworkServer> m_network;
@@ -71,6 +73,9 @@ private:
         std::mutex mutex;
         uint32_t currentMbps = 0;
         double lastLoss = -1e9, lastRaise = -1e9;
+        // Frames the headset reported lost, per ~10 s window (for the panel's troubleshooting).
+        uint32_t lostWindow = 0, lostRecent = 0;
+        double windowStart = 0;
     } m_autoRate;
     void OnStreamFeedback(const proto::StreamFeedback& fb);
 
