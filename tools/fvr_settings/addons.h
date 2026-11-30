@@ -22,14 +22,17 @@ struct HudLine
     std::string text;
     float size = 1.0f;   // 1 = normal, 2 = twice as big
     uint32_t color = 0;  // 0xRRGGBB, 0 = default text color
-    std::string style;   // "" (plain), "label", "badge", "chips" or "meter" (see addons/README.md)
+    std::string style;   // "" (plain), "label", "badge", "chips", "meter", "button" or "item" (see addons/README.md)
     std::vector<std::string> chips; // style "chips"
     float value = 0, max = 0, change = 0; // style "meter": filled, out of, just gained (+) / lost (-)
+    std::string id;      // style "button": passed to the add-on's on_button(id) when pressed
+    std::string right;   // style "item": text at the row's right end
+    std::string icon;    // style "item": "+", "-" or a short symbol in a dot at its left
 
     bool operator==(const HudLine& o) const
     {
         return text == o.text && size == o.size && color == o.color && style == o.style && chips == o.chips &&
-            value == o.value && max == o.max && change == o.change;
+            value == o.value && max == o.max && change == o.change && id == o.id && right == o.right && icon == o.icon;
     }
 };
 
@@ -41,6 +44,11 @@ struct Addon
     bool enabled = true;
     std::string error;                      // last error; the add-on is paused until it reloads
     std::vector<HudLine> hud;
+    // Its own panel (panel.show): a card above the watch, or popped out into the room.
+    bool panelOpen = false;
+    uint64_t panelOpenedAt = 0;             // the watch shows the most recently opened one
+    std::string panelTitle;
+    std::vector<HudLine> panel;
     int64_t modified = 0;                   // file time, for reloading on change
     lua_State* L = nullptr;
     double callStart = 0;                   // for stopping scripts that hang
@@ -53,6 +61,12 @@ public:
     ~Host();
 
     void SetLogger(std::function<void(const std::string&)> log) { m_log = std::move(log); }
+    // Every VRChat log line as it's read (the panel's own features use them too, like the
+    // join/leave feed). At startup the current log's earlier lines arrive first.
+    void SetLineListener(std::function<void(const std::string& message, double time)> listener)
+    {
+        m_lineListener = std::move(listener);
+    }
 
     // Finds the folder, installs the bundled examples (once each) from `bundled`, loads all.
     void Start(const std::filesystem::path& bundled);
@@ -67,9 +81,14 @@ public:
     const std::filesystem::path& Folder() const { return m_folder; }
     const std::string& VrchatLogName() const { return m_logName; }
 
-    // Bumped whenever any add-on's wrist lines change (or one is enabled/disabled).
+    // Bumped whenever any add-on's wrist lines or panel change (or one is enabled/disabled).
     uint64_t HudVersion() const { return m_hudVersion; }
     bool HasHud() const;
+    // Add-on buttons and panels (see addons/README.md): a button was pressed; the user
+    // closed a panel; the panel to show (the most recently opened one), or null.
+    void PressButton(Addon& a, const std::string& id);
+    void ClosePanel(Addon& a);
+    Addon* OpenPanel();
 
     // Fake add-ons for --screenshot --demo.
     void FillDemo();
@@ -102,10 +121,12 @@ private:
     void Log(const std::string& s) { if (m_log) m_log(s); }
 
     std::function<void(const std::string&)> m_log;
+    std::function<void(const std::string&, double)> m_lineListener;
     std::filesystem::path m_folder;
     std::vector<std::unique_ptr<Addon>> m_addons;
     std::vector<std::string> m_disabled;
     uint64_t m_hudVersion = 1;
+    uint64_t m_panelCounter = 0; // orders panels by when they were opened
     double m_lastTick = 0, m_lastScan = 0, m_lastLogPoll = 0;
     bool m_demo = false;
     double m_testClock = 0; // TestRun: fvr.time() returns this

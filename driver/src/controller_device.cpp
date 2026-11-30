@@ -116,6 +116,9 @@ void ControllerDevice::Update(const proto::ControllerState& s)
 {
     m_grip = s.grip;
     m_trigger = s.trigger;
+    m_stickX = s.stickX;
+    m_stickY = s.stickY;
+    m_buttons = s.buttons;
     if (m_objectId == vr::k_unTrackedDeviceIndexInvalid)
         return;
     if (!(s.flags & proto::ControllerActive)) {
@@ -173,18 +176,24 @@ void ControllerDevice::Update(const proto::ControllerState& s)
             input->UpdateBooleanComponent(m_bools[id], v, 0.0);
     };
     const auto f = [&](Scalar id, float v) { input->UpdateScalarComponent(m_scalars[id], v, 0.0); };
-    f(Trigger, s.trigger);
-    f(Grip, s.grip);
-    f(StickX, s.stickX);
-    f(StickY, s.stickY);
-    b(TriggerTouch, (s.buttons & proto::ButtonTriggerTouch) != 0);
-    b(GripTouch, s.grip > 0.05f);
-    b(StickClick, (s.buttons & proto::ButtonStickClick) != 0);
-    b(StickTouch, (s.buttons & proto::ButtonStickTouch) != 0);
-    b(AClick, (s.buttons & proto::ButtonAClick) != 0);
-    b(ATouch, (s.buttons & proto::ButtonATouch) != 0);
-    b(BClick, (s.buttons & proto::ButtonBClick) != 0);
-    b(BTouch, (s.buttons & proto::ButtonBTouch) != 0);
+    // Parts the settings panel is using right now (see Hold) look idle to games: e.g. the
+    // stick moving a floating panel shouldn't also walk you forward.
+    const bool holdStick = Held(0), holdTrigger = Held(1), holdGrip = Held(2), holdButtons = Held(3);
+    const uint32_t buttons = holdButtons ? s.buttons & ~(proto::ButtonAClick | proto::ButtonATouch | proto::ButtonBClick | proto::ButtonBTouch |
+                                                           proto::ButtonStickClick | proto::ButtonStickTouch)
+                                         : s.buttons;
+    f(Trigger, holdTrigger ? 0.0f : s.trigger);
+    f(Grip, holdGrip ? 0.0f : s.grip);
+    f(StickX, holdStick ? 0.0f : s.stickX);
+    f(StickY, holdStick ? 0.0f : s.stickY);
+    b(TriggerTouch, !holdTrigger && (s.buttons & proto::ButtonTriggerTouch) != 0);
+    b(GripTouch, !holdGrip && s.grip > 0.05f);
+    b(StickClick, (buttons & proto::ButtonStickClick) != 0);
+    b(StickTouch, (buttons & proto::ButtonStickTouch) != 0);
+    b(AClick, (buttons & proto::ButtonAClick) != 0);
+    b(ATouch, (buttons & proto::ButtonATouch) != 0);
+    b(BClick, (buttons & proto::ButtonBClick) != 0);
+    b(BTouch, (buttons & proto::ButtonBTouch) != 0);
     b(SystemClick, (s.buttons & proto::ButtonMenuClick) != 0);
     b(SystemTouch, (s.buttons & proto::ButtonMenuClick) != 0);
     b(ThumbrestTouch, (s.buttons & proto::ButtonThumbrestTouch) != 0);

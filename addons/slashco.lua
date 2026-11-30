@@ -24,7 +24,7 @@ addon = {
         .. "when the helicopter was called and when you died. "
         .. "The final time stays up for a minute after a round ends. If you join mid-round, it also "
         .. "shows that round's slasher (you're waiting it out in the lobby, so it spoils nothing).",
-    version = "1.4",
+    version = "1.7",
 }
 
 local SHOW_FINAL_FOR = 60 -- seconds the result stays up after a round
@@ -37,6 +37,8 @@ local SHOW_CHANGE_FOR = 4 -- seconds a hit or heal shows next to your health
 
 local in_slashco = false
 local round_start = nil   -- Unix time the round started (from the log line's timestamp)
+local setup_at = nil      -- when "SLASHCO Game setup." came (items are assigned right after)
+local starting = false    -- set up, but the round's clock hasn't started yet (see below)
 local round_end = nil
 local joined_late = false
 local slasher = nil       -- only known when joining mid-round (see below)
@@ -55,6 +57,7 @@ end
 
 local function reset()
     round_start, round_end, joined_late = nil, nil, false
+    setup_at, starting = nil, false
     special_count, items, slasher = 0, {}, nil
     forget_round_events()
     hud.clear()
@@ -120,7 +123,9 @@ function on_vrchat_log(message, time)
     end
     if message == "SLASHCO Game setup." then
         -- A round you're in: never carry over a slasher name from one you waited out.
+        -- Its clock starts a few seconds later, when the slasher is placed (below).
         round_start, round_end, joined_late = time, nil, false
+        setup_at, starting = time, true
         special_count, items, slasher = 0, {}, nil
         forget_round_events()
         arrived = false
@@ -148,6 +153,9 @@ function on_vrchat_log(message, time)
         end
         return
     end
+    -- (Generator progress isn't shown: SlashCo logs a fuel pour or battery only on the client
+    -- controlling that item at the time, so one round showed every pour and no battery,
+    -- another every battery and no pour. The helicopter call below is the reliable signal.)
     if message:find("^Helicopter escape processing") then
         if round_start and not round_end and not heli_at then
             heli_at = time
@@ -161,7 +169,7 @@ function on_vrchat_log(message, time)
     end
     local id, kind = message:match("^Assigning item SC_Item(%d+) as: (.+)$")
     if id then
-        if round_start and not joined_late and not round_end and time - round_start <= ITEM_WINDOW
+        if round_start and not joined_late and not round_end and time - (setup_at or round_start) <= ITEM_WINDOW
             and kind ~= "Fuel" and kind ~= "Battery" then
             items[tonumber(id)] = kind
         end
@@ -179,6 +187,15 @@ function on_vrchat_log(message, time)
         end
         return
     end
+    if message == "Initializing Slashers." and starting then
+        -- The slasher being placed, ~3 s after setup: that's when SlashCo's own round clock
+        -- starts (checked in game against its clock).
+        if time - setup_at <= 15 then
+            round_start = time
+        end
+        starting = false
+        return
+    end
     if message == "Initializing Slashers." and arrived and not round_start then
         -- A round was already running when we arrived. (The line also turns up later in a
         -- session, e.g. near a round's end: only the first one after arriving counts.)
@@ -187,6 +204,7 @@ function on_vrchat_log(message, time)
         arrived = false
     elseif message == "SLASHCO Client STOP GAME" then
         arrived = false -- any round after this one starts with setup, which we'll see
+        starting = false
         if round_start then
             round_end = time
         end
@@ -211,7 +229,7 @@ function on_update()
     else
         lines = {
             { text = joined_late and "Since you joined" or "SlashCo round", size = 0.75, style = "label" },
-            { text = fvr.format_duration(fvr.time() - round_start) .. plus, size = 2.6 },
+            { text = fvr.format_duration(starting and 0 or math.max(0, fvr.time() - round_start)) .. plus, size = 2.6 },
         }
     end
     if heli_at and not round_end then

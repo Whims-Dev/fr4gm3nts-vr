@@ -318,19 +318,39 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
     if (cmd == "grips") {
         // The panel reads these to let you grab its wrist display: overlay apps don't get
         // controller input while the SteamVR menu has it.
-        // Then the triggers, for pressing the wrist watch's buttons.
-        char b[64];
-        snprintf(b, sizeof(b), "%.2f %.2f %.2f %.2f", m_controllers[0] ? m_controllers[0]->GripValue() : 0.0f,
-            m_controllers[1] ? m_controllers[1]->GripValue() : 0.0f, m_controllers[0] ? m_controllers[0]->TriggerValue() : 0.0f,
-            m_controllers[1] ? m_controllers[1]->TriggerValue() : 0.0f);
+        // Everything the panel's wrist watch and floating panels use, in one go (fields only
+        // ever get added at the end, so older panels keep working):
+        //   gripL gripR trigL trigR stickLx stickLy stickRx stickRy buttonsL buttonsR
+        // buttons = proto::Button* bits (A/X, B/Y, stick click/touch, menu, thumbrest...).
+        char b[160];
+        auto v = [&](int hand, float (ControllerDevice::*get)() const) {
+            return m_controllers[hand] ? (m_controllers[hand].get()->*get)() : 0.0f;
+        };
+        snprintf(b, sizeof(b), "%.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %u %u", v(0, &ControllerDevice::GripValue),
+            v(1, &ControllerDevice::GripValue), v(0, &ControllerDevice::TriggerValue), v(1, &ControllerDevice::TriggerValue),
+            v(0, &ControllerDevice::StickXValue), v(0, &ControllerDevice::StickYValue), v(1, &ControllerDevice::StickXValue),
+            v(1, &ControllerDevice::StickYValue), m_controllers[0] ? m_controllers[0]->ButtonBits() : 0u,
+            m_controllers[1] ? m_controllers[1]->ButtonBits() : 0u);
         return b;
     }
+    if (cmd.rfind("hold ", 0) == 0) {
+        // "hold <hand> <mask> [ms]": hide parts of a controller from games for a moment while
+        // the panel uses them (mask: 1 stick, 2 trigger, 4 grip, 8 buttons; default 300 ms,
+        // renewed while in use; see ControllerDevice::Hold).
+        int hand = 0, ms = 300;
+        unsigned mask = 0;
+        if (std::sscanf(cmd.c_str() + 5, "%d %u %d", &hand, &mask, &ms) >= 2 && hand >= 0 && hand <= 1 && m_controllers[hand])
+            m_controllers[hand]->Hold(mask, ms);
+        return "ok";
+    }
     if (cmd.rfind("buzz ", 0) == 0) {
-        // "buzz 0" / "buzz 1": a short tick on that hand, when you press a button on the
-        // panel's wrist watch.
-        const int hand = cmd[5] == '1' ? 1 : 0;
-        if (m_network)
-            m_network->SendHaptic(hand, 0.03f, 160.0f, 0.6f);
+        // "buzz <hand> [seconds frequency amplitude]": a vibration on that hand for the
+        // panel's wrist watch and floating panels. Default: a short tick.
+        int hand = 0;
+        float seconds = 0.03f, frequency = 160.0f, amplitude = 0.6f;
+        std::sscanf(cmd.c_str() + 5, "%d %f %f %f", &hand, &seconds, &frequency, &amplitude);
+        if (m_network && (hand == 0 || hand == 1))
+            m_network->SendHaptic(hand, std::clamp(seconds, 0.0f, 2.0f), std::max(frequency, 0.0f), std::clamp(amplitude, 0.0f, 1.0f));
         return "ok";
     }
     if (cmd == "restart") {

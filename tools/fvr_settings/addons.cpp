@@ -138,13 +138,14 @@ struct Api
         lua_pushstring(L, g_host->m_world.c_str());
         return 1;
     }
-    static int HudSet(lua_State* L)
+    // Lines for hud.set / panel.show from the table at stack index `index`.
+    static std::vector<HudLine> ReadLines(lua_State* L, int index, int maxLines)
     {
-        luaL_checktype(L, 1, LUA_TTABLE);
+        luaL_checktype(L, index, LUA_TTABLE);
         std::vector<HudLine> lines;
-        const lua_Integer n = luaL_len(L, 1);
-        for (lua_Integer i = 1; i <= n && i <= 12; ++i) {
-            lua_geti(L, 1, i);
+        const lua_Integer n = luaL_len(L, index);
+        for (lua_Integer i = 1; i <= n && i <= maxLines; ++i) {
+            lua_geti(L, index, i);
             HudLine line;
             if (lua_type(L, -1) == LUA_TTABLE) {
                 lua_getfield(L, -1, "text");
@@ -160,10 +161,22 @@ struct Api
                 lua_getfield(L, -1, "style");
                 if (lua_type(L, -1) == LUA_TSTRING) {
                     const std::string style = lua_tostring(L, -1);
-                    if (style == "label" || style == "badge" || style == "chips" || style == "meter")
+                    if (style == "label" || style == "badge" || style == "chips" || style == "meter" || style == "button" || style == "item")
                         line.style = style;
                 }
                 lua_pop(L, 1);
+                auto text = [&](const char* key, size_t limit) {
+                    std::string s;
+                    if (lua_getfield(L, -1, key) == LUA_TSTRING || lua_isnumber(L, -1))
+                        s = lua_tostring(L, -1);
+                    lua_pop(L, 1);
+                    if (s.size() > limit)
+                        s.resize(limit);
+                    return s;
+                };
+                line.id = text("id", 64);       // style "button": what on_button(id) gets
+                line.right = text("right", 40); // style "item": text at the right end
+                line.icon = text("icon", 8);    // style "item": "+", "-", or a short symbol
                 lua_getfield(L, -1, "chips");
                 if (lua_type(L, -1) == LUA_TTABLE) {
                     const lua_Integer count = luaL_len(L, -1);
@@ -195,12 +208,50 @@ struct Api
                 line.text.resize(200);
             lines.push_back(std::move(line));
         }
+        return lines;
+    }
+    static int HudSet(lua_State* L)
+    {
+        std::vector<HudLine> lines = ReadLines(L, 1, 12);
         Addon* a = Self(L);
         if (lines != a->hud) {
             a->hud = std::move(lines);
             ++g_host->m_hudVersion;
         }
         return 0;
+    }
+    // panel.show(title, lines): this add-on's own panel (a card above the watch, which can
+    // be popped out into the room). Opens it if closed; call again to update it.
+    static int PanelShow(lua_State* L)
+    {
+        std::string title = luaL_checkstring(L, 1);
+        if (title.size() > 60)
+            title.resize(60);
+        std::vector<HudLine> lines = ReadLines(L, 2, 16);
+        Addon* a = Self(L);
+        if (!a->panelOpen || title != a->panelTitle || lines != a->panel) {
+            if (!a->panelOpen)
+                a->panelOpenedAt = ++g_host->m_panelCounter;
+            a->panelOpen = true;
+            a->panelTitle = std::move(title);
+            a->panel = std::move(lines);
+            ++g_host->m_hudVersion;
+        }
+        return 0;
+    }
+    static int PanelHide(lua_State* L)
+    {
+        Addon* a = Self(L);
+        if (a->panelOpen) {
+            a->panelOpen = false;
+            ++g_host->m_hudVersion;
+        }
+        return 0;
+    }
+    static int PanelIsOpen(lua_State* L)
+    {
+        lua_pushboolean(L, Self(L)->panelOpen);
+        return 1;
     }
     static int HudClear(lua_State* L)
     {
@@ -353,6 +404,9 @@ void Host::Load(Addon& a)
     const luaL_Reg hud[] = { { "set", Api::HudSet }, { "clear", Api::HudClear }, { nullptr, nullptr } };
     luaL_newlib(L, hud);
     lua_setglobal(L, "hud");
+    const luaL_Reg panel[] = { { "show", Api::PanelShow }, { "hide", Api::PanelHide }, { "is_open", Api::PanelIsOpen }, { nullptr, nullptr } };
+    luaL_newlib(L, panel);
+    lua_setglobal(L, "panel");
 
     lua_sethook(L, Watchdog, LUA_MASKCOUNT, 10000);
 
@@ -394,10 +448,50 @@ void Host::Unload(Addon& a)
         lua_close(a.L);
         a.L = nullptr;
     }
-    if (!a.hud.empty()) {
+    if (!a.hud.empty() || a.panelOpen) {
         a.hud.clear();
+        a.panelOpen = false;
+        a.panel.clear();
         ++m_hudVersion;
     }
+}
+
+// The user pressed one of the add-on's buttons (style "button") on the wrist.
+void Host::PressButton(Addon& a, const std::string& id)
+{
+    if (!a.L || !a.enabled)
+        return;
+    if (lua_getglobal(a.L, "on_button") == LUA_TFUNCTION) {
+        lua_pushlstring(a.L, id.data(), id.size());
+        Call(a, "on_button", 1);
+    } else {
+        lua_pop(a.L, 1);
+    }
+}
+
+// The user closed the add-on's panel (its x button): it's told, so it can stop updating it.
+void Host::ClosePanel(Addon& a)
+{
+    if (!a.panelOpen)
+        return;
+    a.panelOpen = false;
+    ++m_hudVersion;
+    if (!a.L || !a.enabled)
+        return;
+    if (lua_getglobal(a.L, "on_panel_closed") == LUA_TFUNCTION)
+        Call(a, "on_panel_closed", 0);
+    else
+        lua_pop(a.L, 1);
+}
+
+// The add-on whose panel the watch shows: the most recently opened one.
+Addon* Host::OpenPanel()
+{
+    Addon* best = nullptr;
+    for (auto& a : m_addons)
+        if (a->enabled && a->panelOpen && (!best || a->panelOpenedAt > best->panelOpenedAt))
+            best = a.get();
+    return best;
 }
 
 // Runs the function and its `args` arguments sitting on top of the stack. On an error
@@ -530,9 +624,12 @@ void Host::ReadLog()
         m_logOffset = first ? size : 0;
         if (first) {
             LogLine last;
-            for (const LogLine& l : ParseLines(ReadFile(m_logFile).substr(0, size), &last, nullptr))
+            for (const LogLine& l : ParseLines(ReadFile(m_logFile).substr(0, size), &last, nullptr)) {
                 if (l.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
                     m_world = l.message.substr(27);
+                if (m_lineListener)
+                    m_lineListener(l.message, l.time);
+            }
         }
         Log("add-ons: reading VRChat log " + m_logName);
     }
@@ -553,6 +650,8 @@ void Host::ReadLog()
     for (const LogLine& line : ParseLines(text, &m_last, &m_partial)) {
         if (line.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
             m_world = line.message.substr(27);
+        if (m_lineListener)
+            m_lineListener(line.message, line.time);
         for (auto& a : m_addons)
             if (a->enabled)
                 Deliver(*a, line);
@@ -679,6 +778,8 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double unt
         m_testClock = std::max(m_testClock, line.time);
         if (line.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
             m_world = line.message.substr(27);
+        if (m_lineListener)
+            m_lineListener(line.message, line.time);
         for (auto& a : m_addons)
             if (a->enabled)
                 Deliver(*a, line);
