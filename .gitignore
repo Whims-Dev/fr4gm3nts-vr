@@ -7,3 +7,7 @@
 /bin/
 /quest/debug.keystore
 __pycache__/
+
+# local handoff notes
+/NOTES.md
+/CLAUDE.md
