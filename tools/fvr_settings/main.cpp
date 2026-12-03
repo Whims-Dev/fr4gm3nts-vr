@@ -51,6 +51,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -112,6 +113,13 @@ constexpr float kStatsX = 700.0f;
 constexpr int kStatsWidth = 640;
 constexpr int kStatsHeight = 400;
 constexpr char kStatsKey[] = "fragmentsvr.stats";
+// The watch's cards, each with its own overlay and texture (all kStatsWidth x kStatsHeight),
+// drawn at these spots of the ImGui display.
+// kCardAddon shows an add-on's own panel (panel.show), the most recently opened one.
+enum { kCardStats = 0, kCardAddon = 1, kCardCount = 2 };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f };
+constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel" };
+constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
 constexpr char kHudKey[] = "fragmentsvr.hud";
@@ -153,19 +161,32 @@ void SetupStyle(float baseSize)
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // nothing to remember about window layout
     g_fonts.base = baseSize;
-    const char* regular = "C:\\Windows\\Fonts\\segoeui.ttf";
-    const char* semibold = "C:\\Windows\\Fonts\\seguisb.ttf";
-    if (std::filesystem::exists(regular))
-        g_fonts.regular = io.Fonts->AddFontFromFileTTF(regular, baseSize);
-    if (std::filesystem::exists(semibold))
-        g_fonts.semibold = io.Fonts->AddFontFromFileTTF(semibold, baseSize);
+    // Segoe UI, with Windows' Japanese, Chinese, Korean and symbol fonts behind it for
+    // characters it lacks (VRChat names are full of them). Glyphs load only when used.
+    auto addFont = [&](const char* path) -> ImFont* {
+        if (!std::filesystem::exists(path))
+            return nullptr;
+        ImFont* font = io.Fonts->AddFontFromFileTTF(path, baseSize);
+        if (!font)
+            return nullptr;
+        for (const char* fallback : { "C:\\Windows\\Fonts\\seguisym.ttf", "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\msyh.ttc",
+                 "C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\seguiemj.ttf" }) {
+            if (!std::filesystem::exists(fallback))
+                continue;
+            ImFontConfig merge;
+            merge.MergeMode = true;
+            merge.DstFont = font;
+            io.Fonts->AddFontFromFileTTF(fallback, baseSize, &merge);
+        }
+        return font;
+    };
+    g_fonts.regular = addFont("C:\\Windows\\Fonts\\segoeui.ttf");
+    g_fonts.semibold = addFont("C:\\Windows\\Fonts\\seguisb.ttf");
     if (!g_fonts.regular)
         g_fonts.regular = io.Fonts->AddFontDefault();
     if (!g_fonts.semibold)
         g_fonts.semibold = g_fonts.regular;
-    const char* bold = "C:\\Windows\\Fonts\\segoeuib.ttf";
-    if (std::filesystem::exists(bold))
-        g_fonts.bold = io.Fonts->AddFontFromFileTTF(bold, baseSize);
+    g_fonts.bold = addFont("C:\\Windows\\Fonts\\segoeuib.ttf");
     if (!g_fonts.bold)
         g_fonts.bold = g_fonts.semibold;
 
@@ -740,7 +761,15 @@ struct WristSettings
     bool media = true;
     bool batteries = true;
     bool lookToShow = true; // fade in only while you look at it
-    bool stats = false;     // the performance card is open (its button on the watch)
+    // The watch's cards (kCardStats, kCardAddon): open above the watch, or popped out to
+    // float in the room (world pose, standing space; width in meters).
+    struct Card
+    {
+        bool open = false;
+        bool floating = false;
+        float pose[3][4] = {};
+        float width = 0.30f;
+    } cards[2];
     // Placed by grabbing it (see RunOverlay): the full pose relative to the controller,
     // used instead of along/up/side/tilt.
     bool custom = false;
@@ -799,15 +828,43 @@ struct Ui
     struct WatchState
     {
         std::string time, date;
+        std::string session; // time in VR so far ("1h 23m"), empty when unknown
         media::NowPlaying media;
         std::vector<Battery> batteries;
     } watch;
     media::Player* player = nullptr;
     // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
     // stats); zero-size when not shown. watchHover/watchPress: which one the pointer is on.
-    ImVec4 watchButtons[4] = {};
+    ImVec4 watchButtons[4] = {}; // ... 3 the performance card
     perf::Stats perf;                   // the performance card's numbers
-    ImDrawList* statsList = nullptr;    // this frame's performance card (see DrawStatsWindow)
+    // Each watch card this frame: its draw list (see DrawCardWindow), its rectangle and its
+    // header buttons (0 pop out / put back on the wrist, 1 close) in its texture's pixels,
+    // and the pointer on it.
+    struct CardView
+    {
+        ImDrawList* list = nullptr;
+        ImVec4 rect{}, buttons[2]{};
+        // A pointer dot per hand ([0] left, [1] right), and the header button it's on.
+        bool cursorOn[2] = {};
+        ImVec2 cursor[2]{};
+        float cursorDepth[2] = {};
+        int handHover[2] = { -1, -1 };
+        int hover = -1, press = -1; // a header button either hand is on (lit) / just pressed
+    } cards[kCardCount];
+    // Add-on buttons (style "button") drawn this frame, on the wrist display (surface 0) or
+    // the add-on panel card (surface 1), in that surface's pixels; and which one the
+    // pointer is on / was just pressed (indexes into this list).
+    struct AddonButton
+    {
+        int surface = 0;
+        ImVec4 rect{};
+        addons::Addon* addon = nullptr;
+        std::string id;
+    };
+    std::vector<AddonButton> addonButtons;
+    int addonHover[2] = { -1, -1 }; // per hand
+    int addonPress = -1;
+    bool AddonButtonLit(int index) const { return index >= 0 && (addonHover[0] == index || addonHover[1] == index); }
     int watchHover = -1, watchPress = -1;
     // Where the other controller's tip lines up with the wrist display (pixels) and how far
     // in front of it (meters), while it's close: drawn as a pointer dot.
@@ -2314,7 +2371,19 @@ ImVec4 HudColor(uint32_t rgb)
     return ImVec4(((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, 1.0f);
 }
 
-using HudGroups = std::vector<const std::vector<addons::HudLine>*>;
+// Each add-on's lines, with the add-on they're from (so its buttons reach it).
+using HudGroups = std::vector<std::pair<addons::Addon*, const std::vector<addons::HudLine>*>>;
+
+// Where add-on buttons being drawn right now are recorded (pressing them needs to know where
+// they are): the surface (0 the wrist display, 1 the add-on panel card) and its origin in
+// ImGui's display. ui null: only drawn (the Add-ons page preview).
+struct ButtonSink
+{
+    Ui* ui = nullptr;
+    int surface = 0;
+    ImVec2 origin{};
+    addons::Addon* addon = nullptr;
+} g_buttonSink;
 
 // What the wrist display shows: each enabled add-on's lines, or a sample while previewing.
 HudGroups WristContent(const Ui& ui)
@@ -2323,13 +2392,13 @@ HudGroups WristContent(const Ui& ui)
     if (ui.addons)
         for (const auto& a : ui.addons->List())
             if (a->enabled && !a->hud.empty())
-                groups.push_back(&a->hud);
+                groups.push_back({ a.get(), &a->hud });
     static const std::vector<addons::HudLine> sample = { { "WRIST DISPLAY", 0.75f, 0, "label" }, { "12:34", 2.6f, 0 },
         { "Adjust it on the Add-ons page", 0.8f, 0x9AA3B5 } };
     static const std::vector<addons::HudLine> grabHint = { { "WRIST DISPLAY", 0.75f, 0, "label" }, { "12:34", 2.6f, 0 },
         { "Grip it with your other hand to move it", 0.8f, 0x9AA3B5 } };
     if (groups.empty() && ui.wrist.preview && !ui.wrist.watch) // the sample: with the grab hint while it can be grabbed
-        groups.push_back(ui.wristAdjusting ? &grabHint : &sample);
+        groups.push_back({ nullptr, ui.wristAdjusting ? &grabHint : &sample });
     return groups;
 }
 
@@ -2359,12 +2428,68 @@ void AddSpacedText(ImDrawList* dl, ImFont* font, float px, ImVec2 p, ImU32 color
     }
 }
 
+std::string Ellipsize(ImFont* font, float px, const std::string& text, float width);
+
 // One wrist line, centered in `width` at `y`. Returns its height; with `dl` null it only
 // measures. The styles are documented in addons/README.md.
 float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, float y, float width, float s)
 {
     const float px = 30.0f * line.size * s;
     const ImVec4 color = HudColor(line.color);
+    if (line.style == "button") {
+        // A pill button; pressing it (pointer + trigger) calls the add-on's on_button(id).
+        const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
+        const float padX = 22 * s, padY = 7 * s, w = ts.x + 2 * padX, h = ts.y + 2 * padY;
+        const float above = 16 * s; // room from the text above it
+        const ImVec2 a(x + (width - w) * 0.5f, y + above), b(a.x + w, a.y + h);
+        if (dl) {
+            int index = -1;
+            if (Ui* ui = g_buttonSink.ui; ui && g_buttonSink.addon) {
+                index = static_cast<int>(ui->addonButtons.size());
+                ui->addonButtons.push_back({ g_buttonSink.surface,
+                    ImVec4(a.x - g_buttonSink.origin.x, a.y - g_buttonSink.origin.y, b.x - g_buttonSink.origin.x, b.y - g_buttonSink.origin.y),
+                    g_buttonSink.addon, line.id });
+            }
+            const bool hover = index >= 0 && g_buttonSink.ui->AddonButtonLit(index);
+            const bool pressed = index >= 0 && g_buttonSink.ui->addonPress == index;
+            const ImVec4 c = line.color ? color : col::Accent;
+            dl->AddRectFilled(a, b, U32(c, pressed ? 0.4f : hover ? 0.26f : 0.14f), h * 0.5f);
+            dl->AddRect(a, b, U32(c, hover || pressed ? 0.95f : 0.5f), h * 0.5f, 0, hover || pressed ? 2.5f : 1.5f);
+            dl->AddText(g_fonts.semibold, px, ImVec2(a.x + padX, a.y + padY), U32(c), line.text.c_str());
+        }
+        return above + h + 6 * s;
+    }
+    if (line.style == "item") {
+        // A list row: an icon dot ("+" green, "-" red, else the symbol), the text, and
+        // `right` (e.g. "2m") at the right end.
+        const float rowH = px * 1.4f, dotR = px * 0.45f;
+        if (dl) {
+            const ImVec4 c = line.icon == "+" ? col::Good : line.icon == "-" ? col::Bad : col::Accent;
+            float tx = x;
+            if (!line.icon.empty()) {
+                const ImVec2 dot(x + dotR, y + rowH * 0.5f);
+                dl->AddCircleFilled(dot, dotR, U32(c, 0.18f), 20);
+                const float arm = dotR * 0.45f;
+                if (line.icon == "+" || line.icon == "-") {
+                    dl->AddLine(ImVec2(dot.x - arm, dot.y), ImVec2(dot.x + arm, dot.y), U32(c), 2.5f * s);
+                    if (line.icon == "+")
+                        dl->AddLine(ImVec2(dot.x, dot.y - arm), ImVec2(dot.x, dot.y + arm), U32(c), 2.5f * s);
+                } else {
+                    const ImVec2 is = g_fonts.semibold->CalcTextSizeA(px * 0.7f, FLT_MAX, 0.0f, line.icon.c_str());
+                    dl->AddText(g_fonts.semibold, px * 0.7f, ImVec2(dot.x - is.x * 0.5f, dot.y - is.y * 0.5f), U32(c), line.icon.c_str());
+                }
+                tx = x + dotR * 2 + 12 * s;
+            }
+            const float rw = line.right.empty() ? 0 : g_fonts.semibold->CalcTextSizeA(px * 0.85f, FLT_MAX, 0.0f, line.right.c_str()).x;
+            const std::string text = Ellipsize(g_fonts.semibold, px, line.text, x + width - tx - rw - 14 * s);
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, "A");
+            dl->AddText(g_fonts.semibold, px, ImVec2(tx, y + (rowH - ts.y) * 0.5f), U32(line.color ? color : col::Text), text.c_str());
+            if (!line.right.empty())
+                dl->AddText(g_fonts.semibold, px * 0.85f, ImVec2(x + width - rw, y + (rowH - ts.y * 0.85f) * 0.5f), U32(col::Dim),
+                    line.right.c_str());
+        }
+        return rowH;
+    }
     if (line.style == "label") {
         // SMALL CAPS, spaced out, between two short fading rules.
         std::string upper = line.text;
@@ -2495,16 +2620,18 @@ float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float wi
 {
     float y = p.y;
     bool first = true;
-    for (const auto* lines : groups) {
+    for (const auto& [addon, lines] : groups) {
         if (!first) {
             if (dl)
                 dl->AddLine(ImVec2(p.x + width * 0.25f, y + 9 * scale), ImVec2(p.x + width * 0.75f, y + 9 * scale), U32(col::Line), 2 * scale);
             y += 18 * scale;
         }
         first = false;
+        g_buttonSink.addon = addon;
         for (const addons::HudLine& line : *lines)
             y += DrawHudLine(line, dl, p.x, y, width, scale);
     }
+    g_buttonSink.addon = nullptr;
     return y - p.y;
 }
 
@@ -2632,8 +2759,19 @@ float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
         const float r = 27;
         const ImVec2 c(p.x + width - r, (p.y + y) * 0.5f);
         ui.watchButtons[3] = ImVec4(c.x - r, c.y - r, c.x + r, c.y + r);
+        if (dl && !w.session.empty()) {
+            // Time in VR this session, right-aligned just left of the button:
+            //   IN VR
+            //   1h 23m
+            const float labelPx = 15, valuePx = 28, right = c.x - r - 16;
+            const float lw = SpacedTextWidth(g_fonts.semibold, labelPx, "IN VR", labelPx * 0.16f);
+            const ImVec2 vs = g_fonts.semibold->CalcTextSizeA(valuePx, FLT_MAX, 0.0f, w.session.c_str());
+            const float top = c.y - (labelPx * 1.25f + vs.y) * 0.5f;
+            AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(right - lw, top), U32(col::Dim), "IN VR", labelPx * 0.16f);
+            dl->AddText(g_fonts.semibold, valuePx, ImVec2(right - vs.x, top + labelPx * 1.25f), U32(col::Text, 0.9f), w.session.c_str());
+        }
         if (dl) {
-            const bool open = ui.wrist.stats, hover = ui.watchHover == 3, pressed = ui.watchPress == 3;
+            const bool open = ui.wrist.cards[kCardStats].open, hover = ui.watchHover == 3, pressed = ui.watchPress == 3;
             const ImVec4 tint = open ? col::Accent : col::Text;
             dl->AddCircleFilled(c, r, U32(tint, pressed ? 0.4f : open ? 0.2f : hover ? 0.14f : 0.06f), 40);
             dl->AddCircle(c, r, U32(tint, hover || pressed ? 0.9f : 0.45f), 40, hover || pressed ? 3.0f : 1.8f);
@@ -2780,23 +2918,29 @@ void DrawHudWindow(Ui& ui)
         const float top = next < 0 ? kHudAnchorY - h * 0.5f - inner : next;
         DrawHudCard(dl, ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, top + h + 2 * inner), ui);
         ui.hudCards[1] = ImVec4(pad, top, W - pad, top + h + 2 * inner);
+        g_buttonSink = { &ui, 0, ImVec2(kHudX, 0), nullptr }; // add-on buttons can be pressed
         DrawHudContent(groups, dl, ImVec2(kHudX + pad + inner, top + inner), contentW, scale);
+        g_buttonSink = ButtonSink();
     }
     if (ui.cursorOn) {
         // The other controller's tip: a ring that closes in and brightens as it gets nearer,
         // around a dot; touching turns it solid.
         const ImVec2 c(kHudX + ui.cursor.x, ui.cursor.y);
         const float closeness = std::clamp(1.0f - ui.cursorDepth / kPointerRange, 0.0f, 1.0f); // 0 at the range's end, 1 touching
-        const bool touching = ui.watchHover >= 0; // on a button: pull the trigger to press it
+        const bool touching = ui.watchHover >= 0 || ui.AddonButtonLit(ui.addonHover[0]) || ui.AddonButtonLit(ui.addonHover[1]);
         const ImVec4 color = touching ? col::Accent2 : col::Accent;
-        // Toward the image's edges it shrinks and fades out instead of being cut off.
-        const float room = std::min({ ui.cursor.x, W - ui.cursor.x, ui.cursor.y, H - ui.cursor.y });
-        const float fade = std::clamp((room - 4) / 22.0f, 0.0f, 1.0f);
-        const float ring = std::min(24 - 14 * closeness, std::max(1.0f, room - 3));
-        const float dot = std::min(touching ? 8.0f : 5.0f, std::max(1.0f, room - 3));
-        dl->AddCircleFilled(c, ring, U32(color, (0.10f + 0.15f * closeness) * fade), 32);
-        dl->AddCircle(c, ring, U32(color, (0.45f + 0.5f * closeness) * fade), 32, 3.0f);
-        dl->AddCircleFilled(c, dot, U32(touching ? color : col::Text, 0.95f * fade), 20);
+        // Clipped to the card it's on, so it never spills past the card's edge.
+        for (const ImVec4& r : ui.hudCards) {
+            if (!(r.z > r.x && ui.cursor.x > r.x && ui.cursor.x < r.z && ui.cursor.y > r.y && ui.cursor.y < r.w))
+                continue;
+            dl->PushClipRect(ImVec2(kHudX + r.x, r.y), ImVec2(kHudX + r.z, r.w), true);
+            const float ring = 24 - 14 * closeness;
+            dl->AddCircleFilled(c, ring, U32(color, 0.10f + 0.15f * closeness), 32);
+            dl->AddCircle(c, ring, U32(color, 0.45f + 0.5f * closeness), 32, 3.0f);
+            dl->AddCircleFilled(c, touching ? 8.0f : 5.0f, U32(touching ? color : col::Text, 0.95f), 20);
+            dl->PopClipRect();
+            break;
+        }
     }
     ImGui::End();
 }
@@ -2835,16 +2979,6 @@ float DrawStats(const Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     const float budget = s.targetFps > 0 ? 1000.0f / s.targetFps : 0;
     float y = p.y;
     char t[96];
-    // PERFORMANCE                                  90 Hz
-    const float labelPx = 17;
-    if (dl) {
-        AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(p.x, y), U32(col::Dim), "PERFORMANCE", labelPx * 0.16f);
-        snprintf(t, sizeof(t), "%.0f Hz", s.targetFps);
-        const float tw = g_fonts.semibold->CalcTextSizeA(labelPx, FLT_MAX, 0.0f, t).x;
-        if (s.targetFps > 0)
-            dl->AddText(g_fonts.semibold, labelPx, ImVec2(p.x + width - tw, y), U32(col::Dim), t);
-    }
-    y += 26;
     // 51 fps                                    avg 60.1
     const float fpsPx = 58;
     const ImVec4 fpsColor = s.targetFps <= 0 || s.fps <= 0 ? col::Text
@@ -2911,33 +3045,122 @@ float DrawStats(const Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     return y - p.y;
 }
 
-// The performance card: its own window off to the side, rendered to its own texture and
+// A card's header: TITLE ............ info  [pop out / back to wrist] [close]
+// Returns its height; records the buttons (window-relative) in `view`.
+float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float width, ImVec2 origin)
+{
+    const float labelPx = 17, r = 17, gap = 8;
+    char info[48] = "";
+    std::string title = "PERFORMANCE";
+    if (kind == kCardStats && ui.perf.targetFps > 0)
+        snprintf(info, sizeof(info), "%.0f Hz", ui.perf.targetFps);
+    if (kind == kCardAddon) {
+        const addons::Addon* a = ui.addons ? ui.addons->OpenPanel() : nullptr;
+        title = a ? a->panelTitle : "";
+        for (char& c : title)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    Ui::CardView& view = ui.cards[kind];
+    const bool floating = ui.wrist.cards[kind].floating;
+    const float cy = p.y + r - 4;
+    for (int i = 0; i < 2; ++i) {
+        const ImVec2 c(p.x + width - r - (1 - i) * (2 * r + gap), cy); // [0] pop/attach, [1] close (rightmost)
+        view.buttons[i] = ImVec4(c.x - r - origin.x, c.y - r - origin.y, c.x + r - origin.x, c.y + r - origin.y);
+        if (!dl)
+            continue;
+        const bool hover = view.hover == i, pressed = view.press == i;
+        dl->AddCircleFilled(c, r, U32(col::Text, pressed ? 0.3f : hover ? 0.16f : 0.06f), 28);
+        dl->AddCircle(c, r, U32(col::Text, hover || pressed ? 0.85f : 0.35f), 28, hover || pressed ? 2.5f : 1.5f);
+        const ImU32 ic = U32(col::Text, 0.9f);
+        if (i == 1) { // close: x
+            dl->AddLine(ImVec2(c.x - 6, c.y - 6), ImVec2(c.x + 6, c.y + 6), ic, 2.2f);
+            dl->AddLine(ImVec2(c.x - 6, c.y + 6), ImVec2(c.x + 6, c.y - 6), ic, 2.2f);
+        } else if (!floating) { // pop out: a frame with an arrow leaving it up and right
+            dl->AddRect(ImVec2(c.x - 7, c.y - 3), ImVec2(c.x + 3, c.y + 7), ic, 2, 0, 2.0f);
+            dl->AddLine(ImVec2(c.x - 1, c.y + 1), ImVec2(c.x + 7, c.y - 7), ic, 2.2f);
+            dl->AddLine(ImVec2(c.x + 1, c.y - 7), ImVec2(c.x + 7, c.y - 7), ic, 2.2f);
+            dl->AddLine(ImVec2(c.x + 7, c.y - 7), ImVec2(c.x + 7, c.y - 1), ic, 2.2f);
+        } else { // back to the wrist: an arrow down into a bar
+            dl->AddLine(ImVec2(c.x, c.y - 7), ImVec2(c.x, c.y + 3), ic, 2.2f);
+            dl->AddLine(ImVec2(c.x - 5, c.y - 2), ImVec2(c.x, c.y + 3), ic, 2.2f);
+            dl->AddLine(ImVec2(c.x + 5, c.y - 2), ImVec2(c.x, c.y + 3), ic, 2.2f);
+            dl->AddLine(ImVec2(c.x - 7, c.y + 7), ImVec2(c.x + 7, c.y + 7), ic, 2.2f);
+        }
+    }
+    if (dl) {
+        AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(p.x, cy - labelPx * 0.6f), U32(col::Dim), title, labelPx * 0.16f);
+        if (info[0]) {
+            const float tw = g_fonts.semibold->CalcTextSizeA(labelPx, FLT_MAX, 0.0f, info).x;
+            dl->AddText(g_fonts.semibold, labelPx, ImVec2(p.x + width - 2 * (2 * r + gap) - tw, cy - labelPx * 0.6f), U32(col::Dim), info);
+        }
+    }
+    return 2 * r + 10;
+}
+
+// One watch card: its own window off to the side (kCardY), rendered to its own texture and
 // overlay (see RenderTo, RunOverlay). The card sits at the texture's bottom edge, so the
 // overlay can be placed with that edge just above the watch.
-void DrawStatsWindow(Ui& ui)
+void DrawCardWindow(Ui& ui, int kind)
 {
-    ui.statsList = nullptr;
-    if (!ui.wrist.watch || !ui.wrist.stats)
+    Ui::CardView& view = ui.cards[kind];
+    view.list = nullptr;
+    view.rect = ImVec4(0, 0, 0, 0);
+    if (!ui.wrist.watch || !ui.wrist.cards[kind].open)
         return;
-    ImGui::SetNextWindowPos(ImVec2(kStatsX, 0));
+    const ImVec2 origin(kStatsX, kCardY[kind]);
+    ImGui::SetNextWindowPos(origin);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight)));
-    ImGui::Begin("##stats", nullptr,
+    ImGui::Begin(kind == kCardStats ? "##card_stats" : "##card_addon", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ui.statsList = dl;
+    view.list = dl;
     const float pad = 26, inner = 26, W = static_cast<float>(kStatsWidth), H = static_cast<float>(kStatsHeight);
     const float contentW = W - 2 * (pad + inner);
-    const float h = DrawStats(ui, nullptr, ImVec2(0, 0), contentW);
-    const float bottom = H - pad, top = bottom - h - 2 * inner;
-    DrawHudCard(dl, ImVec2(kStatsX + pad, top), ImVec2(kStatsX + W - pad, bottom), ui);
-    DrawStats(ui, dl, ImVec2(kStatsX + pad + inner, top + inner), contentW);
+    addons::Addon* addon = kind == kCardAddon && ui.addons ? ui.addons->OpenPanel() : nullptr;
+    auto body = [&](ImDrawList* d, ImVec2 at) {
+        if (kind == kCardStats)
+            return DrawStats(ui, d, at, contentW);
+        if (!addon)
+            return 0.0f;
+        g_buttonSink = { &ui, 1, origin, nullptr }; // its buttons press like the wrist's
+        const float h = DrawHudContent({ { addon, &addon->panel } }, d, at, contentW, 1.0f);
+        g_buttonSink = ButtonSink();
+        return h;
+    };
+    const float headH = DrawCardHeader(ui, kind, nullptr, ImVec2(0, 0), contentW, ImVec2(0, 0));
+    const float h = headH + body(nullptr, ImVec2(0, 0));
+    // On the wrist it sits at the bottom edge (just above the watch); floating, in the
+    // middle, so resizing (which scales around the middle) grows it in place.
+    const bool floating = ui.wrist.cards[kind].floating;
+    const float bottom = floating ? origin.y + (H + h) * 0.5f + inner : origin.y + H - pad, top = bottom - h - 2 * inner;
+    DrawHudCard(dl, ImVec2(origin.x + pad, top), ImVec2(origin.x + W - pad, bottom), ui);
+    view.rect = ImVec4(pad, top - origin.y, W - pad, bottom - origin.y);
+    DrawCardHeader(ui, kind, dl, ImVec2(origin.x + pad + inner, top + inner), contentW, origin);
+    body(dl, ImVec2(origin.x + pad + inner, top + inner + headH));
+    for (int h = 0; h < 2; ++h) { // each hand's pointer, as on the watch
+        if (!view.cursorOn[h])
+            continue;
+        const ImVec2 c(origin.x + view.cursor[h].x, origin.y + view.cursor[h].y);
+        const float range = ui.wrist.cards[kind].floating ? kFloatRange : kPointerRange;
+        const float closeness = std::clamp(1.0f - view.cursorDepth[h] / range, 0.0f, 1.0f);
+        const int ab = ui.addonHover[h];
+        const bool onButton = view.handHover[h] >= 0 || (ab >= 0 && ab < static_cast<int>(ui.addonButtons.size()) && ui.addonButtons[ab].surface == 1);
+        const ImVec4 color = onButton ? col::Accent2 : col::Accent;
+        const float ring = 22 - 12 * closeness;
+        dl->PushClipRect(ImVec2(origin.x + view.rect.x, origin.y + view.rect.y), ImVec2(origin.x + view.rect.z, origin.y + view.rect.w), true);
+        dl->AddCircleFilled(c, ring, U32(color, 0.10f + 0.15f * closeness), 32);
+        dl->AddCircle(c, ring, U32(color, 0.45f + 0.5f * closeness), 32, 3.0f);
+        dl->AddCircleFilled(c, onButton ? 7.0f : 5.0f, U32(onButton ? color : col::Text, 0.95f), 20);
+        dl->PopClipRect(); // never past the card's edge
+    }
     ImGui::End();
 }
 
 WristSettings LoadWrist(const std::filesystem::path& folder)
 {
     WristSettings w;
+    w.cards[kCardAddon].floating = true; // add-on panels open in front of you unless sent to the wrist
     std::ifstream f(folder / "wrist.ini");
     for (std::string line; std::getline(f, line);) {
         const size_t eq = line.find('=');
@@ -2955,7 +3178,20 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "media") w.media = v > 0.5f;
         else if (k == "batteries") w.batteries = v > 0.5f;
         else if (k == "look_to_show") w.lookToShow = v > 0.5f;
-        else if (k == "stats") w.stats = v > 0.5f;
+        else if (k == "stats") w.cards[0].open = v > 0.5f; // (before cards had their own keys)
+        else if (k.rfind("card", 0) == 0 && k.size() > 5 && (k[4] == '0' || k[4] == '1')) {
+            WristSettings::Card& c = w.cards[k[4] - '0'];
+            const std::string field = k.substr(6); // "card0_open" -> "open"
+            if (field == "open") c.open = v > 0.5f;
+            else if (field == "floating") c.floating = v > 0.5f;
+            else if (field == "width") c.width = std::clamp(v, 0.12f, 2.5f);
+            else if (field == "pose") {
+                float* m = &c.pose[0][0];
+                if (std::sscanf(line.c_str() + eq + 1, "%f %f %f %f %f %f %f %f %f %f %f %f", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
+                        &m[6], &m[7], &m[8], &m[9], &m[10], &m[11]) != 12)
+                    c.floating = false;
+            }
+        }
         else if (k == "pose") {
             float* m = &w.pose[0][0];
             w.custom = std::sscanf(line.c_str() + eq + 1, "%f %f %f %f %f %f %f %f %f %f %f %f", &m[0], &m[1], &m[2], &m[3], &m[4],
@@ -2971,7 +3207,15 @@ void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
     f << "# FragmentsVR wrist display (set on the Add-ons page)\n"
       << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
       << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries
-      << "\nlook_to_show=" << w.lookToShow << "\nstats=" << w.stats << "\n";
+      << "\nlook_to_show=" << w.lookToShow << "\n";
+    for (int i = 0; i < 2; ++i) {
+        const WristSettings::Card& c = w.cards[i];
+        f << "card" << i << "_open=" << c.open << "\ncard" << i << "_floating=" << c.floating << "\ncard" << i << "_width=" << c.width
+          << "\ncard" << i << "_pose=";
+        for (int r = 0; r < 3; ++r)
+            for (int col = 0; col < 4; ++col)
+                f << c.pose[r][col] << (r == 2 && col == 3 ? "\n" : " ");
+    }
     if (w.custom) {
         f << "pose=";
         for (int r = 0; r < 3; ++r)
@@ -3130,6 +3374,7 @@ void WristCard(Ui& ui, float width)
         fresh.media = w.media;
         fresh.batteries = w.batteries;
         fresh.lookToShow = w.lookToShow;
+        std::copy(std::begin(w.cards), std::end(w.cards), std::begin(fresh.cards));
         w = fresh;
     }
     ImGui::EndGroup();
@@ -3245,13 +3490,13 @@ void DrawAddonsPage(Ui& ui, float width)
             // What it shows on your wrist right now.
             ImGui::Dummy(ImVec2(0, 6 * S()));
             const float pw = 300 * S(), scale = 0.55f * S();
-            const float h = DrawHudContent({ &a->hud }, nullptr, ImVec2(0, 0), pw, scale);
+            const float h = DrawHudContent({ { a.get(), &a->hud } }, nullptr, ImVec2(0, 0), pw, scale);
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImDrawList* dl = ImGui::GetWindowDrawList();
             dl->AddRectFilled(p, ImVec2(p.x + pw + 28 * S(), p.y + h + 24 * S()), U32(ImVec4(0.055f, 0.06f, 0.08f, 0.94f)), 14 * S());
             dl->AddRect(p, ImVec2(p.x + pw + 28 * S(), p.y + h + 24 * S()), U32(col::Accent, 0.45f), 14 * S(), 0, 1.5f * S());
             // This add-on's lines only.
-            const float y = p.y + 12 * S() + DrawHudContent({ &a->hud }, dl, ImVec2(p.x + 14 * S(), p.y + 12 * S()), pw, scale);
+            const float y = p.y + 12 * S() + DrawHudContent({ { a.get(), &a->hud } }, dl, ImVec2(p.x + 14 * S(), p.y + 12 * S()), pw, scale);
             ImGui::Dummy(ImVec2(pw + 28 * S(), y - p.y + 12 * S()));
         }
         const ImVec2 end = ImGui::GetCursorPos();
@@ -3448,14 +3693,16 @@ void LoadLogo(ID3D11Device* device, Ui& ui)
 // One ImGui frame: the panel (into `rtv`, if given) and the wrist display (into `hudRtv`, if
 // given). `drawPanel` false skips the panel's UI when only the wrist display needs drawing.
 void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui,
-    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* statsRtv = nullptr)
+    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* const* cardRtvs = nullptr)
 {
     ImGui_ImplDX11_NewFrame();
     ImGui::NewFrame();
     if (drawPanel)
         DrawPanel(link, ui);
+    ui.addonButtons.clear(); // re-recorded as the wrist display and cards draw
     DrawHudWindow(ui);
-    DrawStatsWindow(ui);
+    for (int k = 0; k < kCardCount; ++k)
+        DrawCardWindow(ui, k);
     ImGui::Render();
     ImDrawData* all = ImGui::GetDrawData();
     if (rtv) {
@@ -3467,7 +3714,7 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
         panelData.OwnerViewport = all->OwnerViewport;
         panelData.Textures = all->Textures;
         for (ImDrawList* list : all->CmdLists)
-            if (list != ui.hudList && list != ui.statsList)
+            if (list != ui.hudList && std::none_of(std::begin(ui.cards), std::end(ui.cards), [&](const Ui::CardView& c) { return c.list == list; }))
                 panelData.AddDrawList(list);
         const float clear[4] = { col::Bg.x, col::Bg.y, col::Bg.z, 1.0f };
         context->OMSetRenderTargets(1, &rtv, nullptr);
@@ -3489,20 +3736,23 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
         context->ClearRenderTargetView(hudRtv, clear);
         ImGui_ImplDX11_RenderDrawData(&hudData);
     }
-    if (statsRtv) {
-        ImDrawData statsData;
-        statsData.Valid = true;
-        statsData.DisplayPos = ImVec2(kStatsX, 0);
-        statsData.DisplaySize = ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight));
-        statsData.FramebufferScale = ImVec2(1, 1);
-        statsData.OwnerViewport = all->OwnerViewport;
-        statsData.Textures = all->Textures;
-        if (ui.statsList)
-            statsData.AddDrawList(ui.statsList);
+    for (int k = 0; cardRtvs && k < kCardCount; ++k) {
+        ID3D11RenderTargetView* target = cardRtvs[k];
+        if (!target)
+            continue;
+        ImDrawData cardData;
+        cardData.Valid = true;
+        cardData.DisplayPos = ImVec2(kStatsX, kCardY[k]);
+        cardData.DisplaySize = ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight));
+        cardData.FramebufferScale = ImVec2(1, 1);
+        cardData.OwnerViewport = all->OwnerViewport;
+        cardData.Textures = all->Textures;
+        if (ui.cards[k].list)
+            cardData.AddDrawList(ui.cards[k].list);
         const float clear[4] = { 0, 0, 0, 0 };
-        context->OMSetRenderTargets(1, &statsRtv, nullptr);
-        context->ClearRenderTargetView(statsRtv, clear);
-        ImGui_ImplDX11_RenderDrawData(&statsData);
+        context->OMSetRenderTargets(1, &target, nullptr);
+        context->ClearRenderTargetView(target, clear);
+        ImGui_ImplDX11_RenderDrawData(&cardData);
     }
     // Submit now. Without this the commands can sit in our queue while we idle, and
     // SteamVR (another process) sees each update up to a second late.
@@ -3570,6 +3820,23 @@ void FormatClock(std::string* time, std::string* date)
     *date = Utf8String(d) + " " + Utf8String(day);
 }
 
+// How far ahead the frame being made now will be on screen (the usual OpenVR estimate:
+// the rest of this frame plus the display's own delay).
+float SecondsToPhotons()
+{
+    vr::IVRSystem* sys = vr::VRSystem();
+    if (!sys)
+        return 0.0f;
+    float sinceVsync = 0;
+    uint64_t frame = 0;
+    if (!sys->GetTimeSinceLastVsync(&sinceVsync, &frame))
+        return 0.0f;
+    const float hz = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_DisplayFrequency_Float);
+    const float toPhotons = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_SecondsFromVsyncToPhotons_Float);
+    const float frameTime = hz > 1 ? 1.0f / hz : 1.0f / 90.0f;
+    return std::clamp(frameTime - sinceVsync + toPhotons, 0.0f, 0.1f);
+}
+
 // Where a controller's laser starts and points, relative to the controller: its render
 // model's "tip" component (-Z = the pointing direction), as SteamVR's own pointer uses.
 bool ControllerTip(vr::TrackedDeviceIndex_t device, bool right, vr::HmdMatrix34_t* out)
@@ -3596,6 +3863,46 @@ bool ControllerTip(vr::TrackedDeviceIndex_t device, bool right, vr::HmdMatrix34_
         return true;
     }
     return false;
+}
+
+// When this SteamVR session began: vrserver's start time (the panel itself can restart
+// mid-session). 0 if it can't be found.
+uint64_t SteamVrStartTime()
+{
+    uint64_t start = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return 0;
+    PROCESSENTRY32W e{ sizeof(e) };
+    for (BOOL ok = Process32FirstW(snap, &e); ok && !start; ok = Process32NextW(snap, &e)) {
+        if (_wcsicmp(e.szExeFile, L"vrserver.exe") != 0)
+            continue;
+        if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID)) {
+            FILETIME created, exited, kernel, user;
+            if (GetProcessTimes(h, &created, &exited, &kernel, &user))
+                start = (uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+            CloseHandle(h);
+        }
+    }
+    CloseHandle(snap);
+    return start;
+}
+
+// "23m", "1h 05m".
+std::string SessionLength(uint64_t startFileTime)
+{
+    if (!startFileTime)
+        return {};
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t n = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    const uint64_t minutes = n > startFileTime ? (n - startFileTime) / 600000000ull : 0; // 100 ns units
+    char b[32];
+    if (minutes < 60)
+        snprintf(b, sizeof(b), "%llum", static_cast<unsigned long long>(minutes));
+    else
+        snprintf(b, sizeof(b), "%lluh %02llum", static_cast<unsigned long long>(minutes / 60), static_cast<unsigned long long>(minutes % 60));
+    return b;
 }
 
 // Every SteamVR device that reports a battery: headset first, then left and right
@@ -3704,24 +4011,52 @@ int RunOverlay()
     player.Start();
     ui.player = &player;
     uint64_t mediaSeen = 0, watchVersion = 1, hudShownWatch = 0;
-    // The performance card: its own overlay, texture and (light) probe.
-    Offscreen statsTexture;
-    statsTexture.Create(device.Get(), kStatsWidth, kStatsHeight);
-    vr::VROverlayHandle_t statsOverlay = vr::k_ulOverlayHandleInvalid;
-    vr::VROverlay()->CreateOverlay(kStatsKey, "FragmentsVR performance", &statsOverlay);
+    const uint64_t sessionStart = SteamVrStartTime(); // the watch's "in VR" timer counts from here
+    // The watch's cards (performance, people): each its own overlay and texture, above the
+    // watch or popped out into the room.
+    struct CardRuntime
+    {
+        Offscreen texture;
+        vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid;
+        bool shown = false;
+        uint64_t version = 1, shownVersion = 0;
+        float placedTop = -1;     // attached: the watch card top it was placed for
+        uint64_t placedFor = 0;   // ... and the wrist settings version
+        bool placedFloating = false, moved = true;
+        int holder = -1, scaler = -1; // hands dragging / resizing it
+        vr::TrackedDeviceIndex_t holderDevice = vr::k_unTrackedDeviceIndexInvalid; // it rides this controller while held
+        bool onHand = false;          // placed relative to that controller right now
+        // Two hands holding: the spot each hand gripped, fixed in that hand's coordinates
+        // (where its pointer was on the card), and the card as it was when the second hand
+        // gripped. The card moves, turns and scales so both spots stay under their pointers.
+        float pin[2][3] = {};
+        float pinStart[2][3] = {};
+        vr::HmdMatrix34_t twoHandStart{};
+        float twoHandStartWidth = 0;
+        vr::HmdMatrix34_t grabOffset{};
+        float scaleStartDist = 0, scaleStartWidth = 0;
+    } cardRt[kCardCount];
+    for (int k = 0; k < kCardCount; ++k) {
+        cardRt[k].texture.Create(device.Get(), kStatsWidth, kStatsHeight);
+        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : "FragmentsVR people", &cardRt[k].overlay);
+    }
     perf::Probe probe;
-    bool statsShown = false;
-    uint64_t statsVersion = 1, statsShownVersion = 0;
-    float statsPlacedTop = -1;
+    uint64_t addonPanelSeen = 0;                     // add-on panel content, as last drawn
+    const addons::Addon* addonPanelWas = nullptr;    // to notice a panel opening
     auto lastBatteryPoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     float hudAlpha = -1; // faded in while you look at it (lookToShow)
-    bool triggerWasDown = false;
-    // The pointing controller's laser tip, relative to the controller (see ControllerTip).
-    vr::TrackedDeviceIndex_t tipDevice = vr::k_unTrackedDeviceIndexInvalid;
-    vr::HmdMatrix34_t tipOffset = { { { 1, 0, 0, 0 }, { 0, 1, 0, -0.01f }, { 0, 0, 1, -0.10f } } };
-    bool tipFound = false;
+    bool triggerWasDown[2] = {}, gripWasDownHand[2] = {};
+    // Each controller's laser tip, relative to the controller (see ControllerTip).
+    vr::TrackedDeviceIndex_t tipDevice[2] = { vr::k_unTrackedDeviceIndexInvalid, vr::k_unTrackedDeviceIndexInvalid };
+    vr::HmdMatrix34_t tipOffset[2] = { { { { 1, 0, 0, 0 }, { 0, 1, 0, -0.01f }, { 0, 0, 1, -0.10f } } },
+        { { { 1, 0, 0, 0 }, { 0, 1, 0, -0.01f }, { 0, 0, 1, -0.10f } } } };
+    bool tipFound[2] = {};
     auto tipTried = std::chrono::steady_clock::now();
-    auto pressedAt = std::chrono::steady_clock::now(), lastFade = pressedAt;
+    auto pressedAt = std::chrono::steady_clock::now(), lastFade = pressedAt, cardPressedAt = pressedAt;
+    auto saveWrist = [&] {
+        SaveWrist(addonHost.Folder(), ui.wrist);
+        wristFileTime = std::filesystem::last_write_time(addonHost.Folder() / "wrist.ini", ec);
+    };
     auto submitHud = [&] {
         vr::Texture_t t{ hudTexture.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
         vr::VROverlay()->SetOverlayTexture(hud, &t);
@@ -3782,9 +4117,11 @@ int RunOverlay()
         if (ui.wrist.watch) {
             std::string time, date;
             FormatClock(&time, &date);
-            if (time != ui.watch.time || date != ui.watch.date) {
+            std::string session = SessionLength(sessionStart);
+            if (time != ui.watch.time || date != ui.watch.date || session != ui.watch.session) {
                 ui.watch.time = time;
                 ui.watch.date = date;
+                ui.watch.session = std::move(session);
                 ++watchVersion;
             }
             if (player.Version() != mediaSeen) {
@@ -3842,7 +4179,7 @@ int RunOverlay()
                 right ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
             const vr::TrackedDeviceIndex_t other = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
                 right ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
-            char reply[64] = {};
+            char reply[256] = {};
             if (vr::IVRDebug* debug = vr::VRDebug())
                 debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
             float grips[2] = {};
@@ -3894,187 +4231,624 @@ int RunOverlay()
             gripWasDown = false;
         }
 
-        // Fade in while you look at it, and press its buttons by touching them with the
-        // other hand's controller.
-        if (hud != vr::k_ulOverlayHandleInvalid && hudShown) {
-            const bool right = ui.wrist.hand > 0.5f;
-            const vr::TrackedDeviceIndex_t wearer = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
-                right ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
-            const vr::TrackedDeviceIndex_t other = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
-                right ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+        // ---- The wrist display and the watch's cards: fading in, the controllers' lasers,
+        // trigger presses, and dragging / pushing / resizing popped-out cards.
+        // The add-on panel card is open while some add-on has its panel open (panel.show).
+        // One opening on the wrist puts the performance card away there (they share the spot).
+        addons::Addon* addonPanel = addonHost.OpenPanel();
+        if (addonPanel && !addonPanelWas && ui.wrist.cards[kCardAddon].floating) {
+            // A panel opening appears in front of you: straight ahead (by where you face, not
+            // your head's tilt), 70 cm away and 25 cm below your eyes so it's out of your line
+            // of sight, upright and turned to face you. (If you last sent it to the wrist, it
+            // opens there instead: that's remembered.)
+            vr::TrackedDevicePose_t head{};
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &head, 1);
+            if (head.bPoseIsValid) {
+                const vr::HmdMatrix34_t& E = head.mDeviceToAbsoluteTracking;
+                float fx = -E.m[0][2], fz = -E.m[2][2]; // where you face, flattened
+                const float len = std::sqrt(fx * fx + fz * fz);
+                if (len > 0.1f) {
+                    fx /= len;
+                    fz /= len;
+                    const float dist = 0.7f, below = 0.25f;
+                    const float px = E.m[0][3] + fx * dist, py = E.m[1][3] - below, pz = E.m[2][3] + fz * dist;
+                    // Its +Z (the side you see) points back at your eyes; +Y stays mostly up.
+                    float zx = E.m[0][3] - px, zy = E.m[1][3] - py, zz = E.m[2][3] - pz;
+                    const float zl = std::sqrt(zx * zx + zy * zy + zz * zz);
+                    zx /= zl, zy /= zl, zz /= zl;
+                    float xx = zz, xz = -zx; // x = up x z, kept level
+                    const float xl = std::sqrt(xx * xx + xz * xz);
+                    xx /= xl, xz /= xl;
+                    const float yx = zy * xz - 0 * zz, yy = zz * xx - zx * xz, yz = zx * 0 - zy * xx; // y = z x x
+                    WristSettings::Card& c = ui.wrist.cards[kCardAddon];
+                    const float pose[3][4] = { { xx, yx, zx, px }, { 0, yy, zy, py }, { xz, yz, zz, pz } };
+                    std::memcpy(c.pose, pose, sizeof(pose));
+                    c.width = 0.42f;
+                    c.floating = true;
+                    cardRt[kCardAddon].moved = true;
+                    saveWrist();
+                }
+            }
+        }
+        if (addonPanel && addonPanel != addonPanelWas && !ui.wrist.cards[kCardAddon].floating && ui.wrist.cards[kCardStats].open &&
+            !ui.wrist.cards[kCardStats].floating) {
+            ui.wrist.cards[kCardStats].open = false;
+            saveWrist();
+        }
+        addonPanelWas = addonPanel;
+        ui.wrist.cards[kCardAddon].open = addonPanel != nullptr;
+        {
+            const int wearHand = ui.wrist.hand > 0.5f ? 1 : 0;
+            vr::TrackedDeviceIndex_t handDev[2] = {
+                vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(vr::TrackedControllerRole_LeftHand),
+                vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(vr::TrackedControllerRole_RightHand),
+            };
+            // Where everything will be when this frame reaches your eyes, as SteamVR draws the
+            // controllers: so pointers and resizing keep up instead of trailing.
             vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
-            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount);
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, SecondsToPhotons(), poses, vr::k_unMaxTrackedDeviceCount);
+            auto valid = [&](vr::TrackedDeviceIndex_t d) { return d < vr::k_unMaxTrackedDeviceCount && poses[d].bPoseIsValid; };
+            const vr::TrackedDeviceIndex_t wearer = handDev[wearHand];
+            const vr::HmdMatrix34_t H = valid(wearer) ? poses[wearer].mDeviceToAbsoluteTracking : vr::HmdMatrix34_t{};
+            bool anyFloating = false;
+            for (int k = 0; k < kCardCount; ++k)
+                anyFloating |= ui.wrist.watch && ui.wrist.cards[k].open && ui.wrist.cards[k].floating;
+
+            // Controller input from our driver, only while something here can use it.
+            float in[8] = {};
+            unsigned buttons[2] = {};
+            if (hudShown || anyFloating) {
+                char reply[256] = {};
+                if (vr::IVRDebug* debug = vr::VRDebug())
+                    debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
+                std::sscanf(reply, "%f %f %f %f %f %f %f %f %u %u", &in[0], &in[1], &in[2], &in[3], &in[4], &in[5], &in[6], &in[7], &buttons[0],
+                    &buttons[1]);
+            }
+            const float grip[2] = { in[0], in[1] }, trigger[2] = { in[2], in[3] }, stickY[2] = { in[5], in[7] };
+            auto driver = [](const char* cmd) {
+                char reply[16];
+                if (vr::IVRDebug* debug = vr::VRDebug())
+                    debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, cmd, reply, sizeof(reply));
+            };
+            auto buzz = [&](int hand) { driver(hand ? "buzz 1" : "buzz 0"); };
+
+            // Fade in while you look at it (always shown while the SteamVR menu is open).
             float target = 1.0f;
-            int hover = -1;
-            bool cursorSeen = false;
-            if (wearer < vr::k_unMaxTrackedDeviceCount && poses[wearer].bPoseIsValid && poses[vr::k_unTrackedDeviceIndex_Hmd].bPoseIsValid) {
-                const vr::HmdMatrix34_t& H = poses[wearer].mDeviceToAbsoluteTracking;
+            if (hudShown && valid(wearer) && valid(vr::k_unTrackedDeviceIndex_Hmd) && ui.wrist.lookToShow && !dashboardOpen) {
                 const vr::HmdMatrix34_t anchor = Mul(H, WristTransform(ui.wrist));
                 const vr::HmdMatrix34_t& E = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
-                if (ui.wrist.lookToShow && !dashboardOpen) {
-                    // Facing your eyes within ~55 degrees.
-                    float v[3] = { E.m[0][3] - anchor.m[0][3], E.m[1][3] - anchor.m[1][3], E.m[2][3] - anchor.m[2][3] };
-                    const float len = std::max(1e-4f, std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
-                    const float facing = (anchor.m[0][2] * v[0] + anchor.m[1][2] * v[1] + anchor.m[2][2] * v[2]) / len;
-                    target = facing > 0.57f ? 1.0f : 0.0f;
+                float v[3] = { E.m[0][3] - anchor.m[0][3], E.m[1][3] - anchor.m[1][3], E.m[2][3] - anchor.m[2][3] };
+                const float len = std::max(1e-4f, std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+                const float facing = (anchor.m[0][2] * v[0] + anchor.m[1][2] * v[1] + anchor.m[2][2] * v[2]) / len;
+                target = facing > 0.57f ? 1.0f : 0.0f; // facing your eyes within ~55 degrees
+            }
+            if (hudShown) {
+                const float dt = std::min(0.1f, std::chrono::duration<float>(now - lastFade).count());
+                const float before = hudAlpha;
+                hudAlpha = hudAlpha < 0 ? target : target > hudAlpha ? std::min(target, hudAlpha + dt * 6.0f) : std::max(target, hudAlpha - dt * 4.0f);
+                if (std::fabs(hudAlpha - before) > 0.001f)
+                    vr::VROverlay()->SetOverlayAlpha(hud, hudAlpha);
+            }
+            const float dt = std::min(0.1f, std::chrono::duration<float>(now - lastFade).count());
+            lastFade = now;
+
+            // What can be pointed at: [0] the wrist display, [1 + k] card k.
+            struct Target
+            {
+                bool on = false;
+                vr::HmdMatrix34_t world{};
+                float widthM = 0, texW = 0, texH = 0, range = 0;
+                int onlyHand = -1; // the hand not wearing the watch, for things on the wrist
+            } targets[1 + kCardCount];
+            targets[0] = { hudShown && valid(wearer) && hudAlpha > 0.5f, Mul(H, HudOverlayTransform(ui.wrist)), ui.wrist.size / 100.0f,
+                static_cast<float>(kHudWidth), static_cast<float>(kHudHeight), kPointerRange, 1 - wearHand };
+            for (int k = 0; k < kCardCount; ++k) {
+                const WristSettings::Card& c = ui.wrist.cards[k];
+                Target& t = targets[1 + k];
+                if (!cardRt[k].shown || !c.open || !ui.wrist.watch)
+                    continue;
+                t.texW = static_cast<float>(kStatsWidth);
+                t.texH = static_cast<float>(kStatsHeight);
+                if (c.floating) {
+                    t.on = true;
+                    std::memcpy(t.world.m, c.pose, sizeof(c.pose));
+                    t.widthM = c.width;
+                    t.range = kFloatRange;
+                } else {
+                    t.on = valid(wearer) && hudAlpha > 0.5f && cardRt[k].placedTop >= 0;
+                    t.world = Mul(H, StatsOverlayTransform(ui.wrist, cardRt[k].placedTop));
+                    t.widthM = ui.wrist.size / 100.0f * kStatsWidth / kHudWidth;
+                    t.range = kPointerRange;
+                    t.onlyHand = 1 - wearHand;
                 }
-                if (other < vr::k_unMaxTrackedDeviceCount && poses[other].bPoseIsValid && hudAlpha > 0.5f) {
-                    // A laser from the other controller's tip, the way SteamVR's own pointer
-                    // aims (its render model's "tip" component, pointing along -Z), hitting the
-                    // display's plane.
-                    if (other != tipDevice || (!tipFound && now - tipTried > std::chrono::seconds(3))) {
-                        tipDevice = other;
-                        tipTried = now;
-                        tipFound = ControllerTip(other, !right, &tipOffset);
-                        Log("watch: pointer aims from %s", tipFound ? "the controller's laser tip" : "the controller's front (no tip found)");
-                    }
-                    const vr::HmdMatrix34_t T = Mul(poses[other].mDeviceToAbsoluteTracking, tipOffset);
-                    const vr::HmdMatrix34_t L = Inverse(Mul(H, HudOverlayTransform(ui.wrist)));
-                    float o[3], d[3]; // ray origin and direction in the display's coordinates
+            }
+
+            // Each hand's laser: the nearest thing it points at.
+            struct Hit
+            {
+                int target = -1;
+                float u = 0, v = 0, t = 0;
+            } hit[2];
+            vr::HmdMatrix34_t handPose[2]{};
+            for (int h = 0; h < 2; ++h) {
+                if (!valid(handDev[h]))
+                    continue;
+                handPose[h] = poses[handDev[h]].mDeviceToAbsoluteTracking;
+                if (handDev[h] != tipDevice[h] || (!tipFound[h] && now - tipTried > std::chrono::seconds(3))) {
+                    tipDevice[h] = handDev[h];
+                    tipTried = now;
+                    tipFound[h] = ControllerTip(handDev[h], h == 1, &tipOffset[h]);
+                    Log("watch: %s pointer aims from %s", h ? "right" : "left",
+                        tipFound[h] ? "the controller's laser tip" : "the controller's front (no tip found)");
+                }
+                const vr::HmdMatrix34_t T = Mul(handPose[h], tipOffset[h]);
+                for (int i = 0; i < 1 + kCardCount; ++i) {
+                    const Target& tg = targets[i];
+                    if (!tg.on || (tg.onlyHand >= 0 && tg.onlyHand != h))
+                        continue;
+                    const vr::HmdMatrix34_t L = Inverse(tg.world);
+                    float o[3], d[3]; // the ray in the target's own coordinates
                     for (int r = 0; r < 3; ++r) {
                         o[r] = L.m[r][0] * T.m[0][3] + L.m[r][1] * T.m[1][3] + L.m[r][2] * T.m[2][3] + L.m[r][3];
                         d[r] = -(L.m[r][0] * T.m[0][2] + L.m[r][1] * T.m[1][2] + L.m[r][2] * T.m[2][2]);
                     }
-                    // In front of the display and aiming at it: how far along the ray it hits.
-                    const float hitT = o[2] > -0.03f && d[2] < -0.05f ? -o[2] / d[2] : -1.0f;
-                    const float hx = o[0] + d[0] * hitT, hy = o[1] + d[1] * hitT;
-                    const float widthM = ui.wrist.size / 100.0f, heightM = widthM * kHudHeight / kHudWidth;
-                    const float u = (hx / widthM + 0.5f) * kHudWidth, vpx = (0.5f - hy / heightM) * kHudHeight;
-                    const float depth = hitT; // distance from the tip to where it points on the display
-                    // The pointer dot: while aiming at the display from within kPointerRange.
-                    // Anywhere on the display's image (it fades out toward the image's edges).
-                    const bool on = hitT > -0.03f && hitT < kPointerRange && u > 0 && u < kHudWidth && vpx > 0 && vpx < kHudHeight;
-                    if (on != ui.cursorOn || (on && (std::fabs(u - ui.cursor.x) > 1.0f || std::fabs(vpx - ui.cursor.y) > 1.0f ||
-                                                        std::fabs(depth - ui.cursorDepth) > 0.002f))) {
-                        ui.cursorOn = on;
-                        ui.cursor = ImVec2(u, vpx);
-                        ui.cursorDepth = depth;
-                        ++watchVersion;
-                    }
-                    cursorSeen = true;
-                    for (int i = 0; i < 4; ++i) {
-                        const ImVec4& b = ui.watchButtons[i];
-                        const float m = 5; // a little forgiving around the circle (buttons are 12 px apart)
-                        if (b.z > b.x && on && u > b.x - m && u < b.z + m && vpx > b.y - m && vpx < b.w + m)
-                            hover = i;
-                    }
-                    // Press: pull the trigger with the dot on a button.
-                    // (Read whenever the dot shows, so a trigger already held while sliding onto a
-                    // button doesn't count as a pull.)
-                    bool triggerPulled = false;
-                    if (on) {
-                        char reply[64] = {};
-                        if (vr::IVRDebug* debug = vr::VRDebug())
-                            debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
-                        float in[4] = {};
-                        std::sscanf(reply, "%f %f %f %f", &in[0], &in[1], &in[2], &in[3]);
-                        const float trigger = in[right ? 2 : 3]; // the pointing hand's
-                        triggerPulled = hover >= 0 && trigger > 0.7f && !triggerWasDown;
-                        triggerWasDown = trigger > 0.7f || (triggerWasDown && trigger > 0.3f);
-                    } else {
-                        triggerWasDown = false;
-                    }
-                    if (triggerPulled && ui.player) { // (not by touch: brushing past it pressed buttons)
-                        static const char* const kNames[] = { "previous", "play/pause", "next", "stats" };
-                        Log("watch: pressed %s", kNames[hover]);
-                        if (hover == 3) { // the performance card, open or closed (remembered)
-                            ui.wrist.stats = !ui.wrist.stats;
-                            SaveWrist(addonHost.Folder(), ui.wrist);
-                            wristFileTime = std::filesystem::last_write_time(addonHost.Folder() / "wrist.ini", ec);
-                        } else {
-                            ui.player->Send(hover == 0 ? media::Command::Previous : hover == 1 ? media::Command::PlayPause : media::Command::Next);
-                        }
-                        if (hover == 1) // show the new state right away; the real one follows
-                            ui.watch.media.playing = !ui.watch.media.playing;
-                        ui.watchPress = hover;
-                        pressedAt = now;
-                        char reply[16];
-                        if (vr::IVRDebug* debug = vr::VRDebug())
-                            debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, right ? "buzz 0" : "buzz 1", reply, sizeof(reply));
-                        ++watchVersion;
-                    }
+                    if (!(o[2] > -0.03f && d[2] < -0.05f))
+                        continue; // behind it, or not aiming at it
+                    const float t = -o[2] / d[2];
+                    const float heightM = tg.widthM * tg.texH / tg.texW;
+                    const float u = ((o[0] + d[0] * t) / tg.widthM + 0.5f) * tg.texW, v = (0.5f - (o[1] + d[1] * t) / heightM) * tg.texH;
+                    // Only over a card itself (the rest of the image is see-through): the
+                    // watch's / add-ons' cards on the wrist display, or this card.
+                    auto over = [&](const ImVec4& r) { return r.z > r.x && u > r.x && u < r.z && v > r.y && v < r.w; };
+                    const bool inside = i > 0 ? over(ui.cards[i - 1].rect) : over(ui.hudCards[0]) || over(ui.hudCards[1]);
+                    if (inside && t > -0.03f && t < tg.range && (hit[h].target < 0 || t < hit[h].t))
+                        hit[h] = { i, u, v, t };
                 }
             }
-            if (!cursorSeen && ui.cursorOn) { // other hand gone, or the watch faded out
-                ui.cursorOn = false;
-                ++watchVersion;
+            auto pointedBy = [&](int i) { // the hand pointing at target i (the nearer if both), or -1
+                int best = -1;
+                for (int h = 0; h < 2; ++h)
+                    if (hit[h].target == i && (best < 0 || hit[h].t < hit[best].t))
+                        best = h;
+                return best;
+            };
+            auto inButton = [](const ImVec4& b, float u, float v, float margin) {
+                return b.z > b.x && u > b.x - margin && u < b.z + margin && v > b.y - margin && v < b.w + margin;
+            };
+
+            // The pointer dots and what they're on: the watch's own buttons, the cards' header
+            // buttons, and add-on buttons (on the wrist display: surface 0; on the add-on
+            // panel card: surface 1). Each hand has its own dot and presses what it's on.
+            auto findAddonButton = [&](int surface, float u, float v) {
+                for (size_t j = 0; j < ui.addonButtons.size(); ++j)
+                    if (ui.addonButtons[j].surface == surface && inButton(ui.addonButtons[j].rect, u, v, 4))
+                        return static_cast<int>(j);
+                return -1;
+            };
+            int handButton[2] = { -1, -1 }; // the watch / card header button each hand is on
+            int handAddon[2] = { -1, -1 };  // the add-on button each hand is on
+            {
+                // The wrist display: only the hand not wearing it points there, so one dot.
+                const int h = pointedBy(0);
+                const bool on = h >= 0;
+                const float u = on ? hit[h].u : 0, v = on ? hit[h].v : 0, depth = on ? hit[h].t : 0;
+                if (on != ui.cursorOn || (on && (std::fabs(u - ui.cursor.x) > 1.0f || std::fabs(v - ui.cursor.y) > 1.0f ||
+                                                    std::fabs(depth - ui.cursorDepth) > 0.002f))) {
+                    ui.cursorOn = on;
+                    ui.cursor = ImVec2(u, v);
+                    ui.cursorDepth = depth;
+                    ++watchVersion;
+                }
+                int hover = -1;
+                for (int b = 0; on && b < 4; ++b)
+                    if (inButton(ui.watchButtons[b], u, v, 5))
+                        hover = b;
+                if (hover != ui.watchHover) {
+                    ui.watchHover = hover;
+                    ++watchVersion;
+                }
+                if (on) {
+                    handButton[h] = hover;
+                    if (hover < 0)
+                        handAddon[h] = findAddonButton(0, u, v);
+                }
             }
-            if (ui.watchPress >= 0 && now - pressedAt > std::chrono::milliseconds(250)) {
-                ui.watchPress = -1;
-                ++watchVersion;
+            for (int k = 0; k < kCardCount; ++k) {
+                Ui::CardView& view = ui.cards[k];
+                int anyHover = -1;
+                for (int h = 0; h < 2; ++h) {
+                    const bool on = hit[h].target == 1 + k;
+                    const float u = on ? hit[h].u : 0, v = on ? hit[h].v : 0, depth = on ? hit[h].t : 0;
+                    if (on != view.cursorOn[h] || (on && (std::fabs(u - view.cursor[h].x) > 1.0f || std::fabs(v - view.cursor[h].y) > 1.0f ||
+                                                             std::fabs(depth - view.cursorDepth[h]) > 0.004f))) {
+                        view.cursorOn[h] = on;
+                        view.cursor[h] = ImVec2(u, v);
+                        view.cursorDepth[h] = depth;
+                        ++cardRt[k].version;
+                    }
+                    int hover = -1;
+                    for (int b = 0; on && b < 2; ++b)
+                        if (inButton(view.buttons[b], u, v, 4))
+                            hover = b;
+                    if (hover != view.handHover[h]) {
+                        view.handHover[h] = hover;
+                        ++cardRt[k].version;
+                    }
+                    if (on) {
+                        handButton[h] = hover;
+                        if (hover < 0 && k == kCardAddon)
+                            handAddon[h] = findAddonButton(1, u, v);
+                    }
+                    if (hover >= 0)
+                        anyHover = hover;
+                }
+                view.hover = anyHover;
             }
-            if (hover != ui.watchHover) {
-                if (hover >= 0)
-                    Log("watch: pointing at %s, %.1f cm away",
-                        hover == 0 ? "previous" : hover == 1 ? "play/pause" : hover == 2 ? "next" : "stats", ui.cursorDepth * 100.0f);
-                ui.watchHover = hover;
+            for (int h = 0; h < 2; ++h)
+                if (handAddon[h] != ui.addonHover[h]) {
+                    ui.addonHover[h] = handAddon[h];
+                    ++watchVersion;
+                    ++cardRt[kCardAddon].version;
+                }
+
+            // Opening a card on the wrist puts any other wrist card away (they share the spot).
+            auto openCard = [&](int k, bool open) {
+                if (k == kCardAddon) { // the add-on's own: closing it tells the add-on
+                    if (!open && addonPanel)
+                        addonHost.ClosePanel(*addonPanel);
+                } else {
+                    ui.wrist.cards[k].open = open;
+                }
+                if (open && !ui.wrist.cards[k].floating)
+                    for (int j = 0; j < kCardCount; ++j)
+                        if (j != k && !ui.wrist.cards[j].floating && ui.wrist.cards[j].open) {
+                            if (j == kCardAddon && addonPanel)
+                                addonHost.ClosePanel(*addonPanel);
+                            else
+                                ui.wrist.cards[j].open = false;
+                        }
+                saveWrist();
                 ++watchVersion;
+            };
+
+            // Trigger presses: each hand acts on what its own laser is on. While it's on one
+            // of our buttons, games don't see that trigger (no shooting while changing songs).
+            for (int h = 0; h < 2; ++h) {
+                const bool pulled = trigger[h] > 0.7f && !triggerWasDown[h];
+                triggerWasDown[h] = trigger[h] > 0.7f || (triggerWasDown[h] && trigger[h] > 0.3f);
+                const int i = hit[h].target;
+                const int button = handButton[h];
+                const bool onAddonButton = handAddon[h] >= 0;
+                if (i < 0 || (button < 0 && !onAddonButton))
+                    continue;
+                driver(h ? "hold 1 2" : "hold 0 2");
+                if (!pulled)
+                    continue;
+                buzz(h);
+                if (onAddonButton) { // the add-on's own button: its on_button(id) runs
+                    const Ui::AddonButton b = ui.addonButtons[handAddon[h]];
+                    Log("watch: pressed %s's \"%s\"", b.addon->fileName.c_str(), b.id.c_str());
+                    addonHost.PressButton(*b.addon, b.id);
+                    ui.addonPress = handAddon[h];
+                    pressedAt = now;
+                    ++watchVersion;
+                    ++cardRt[kCardAddon].version;
+                } else if (i == 0) {
+                    static const char* const kNames[] = { "previous", "play/pause", "next", "performance" };
+                    Log("watch: pressed %s", kNames[button]);
+                    if (button == 3) {
+                        openCard(kCardStats, !ui.wrist.cards[kCardStats].open);
+                    } else if (ui.player) {
+                        ui.player->Send(button == 0 ? media::Command::Previous : button == 1 ? media::Command::PlayPause : media::Command::Next);
+                        if (button == 1) // show the new state right away; the real one follows
+                            ui.watch.media.playing = !ui.watch.media.playing;
+                    }
+                    ui.watchPress = button;
+                    pressedAt = now;
+                    ++watchVersion;
+                } else {
+                    const int k = i - 1;
+                    WristSettings::Card& c = ui.wrist.cards[k];
+                    Log("watch: %s card: %s", k == kCardStats ? "performance" : "add-on",
+                        button == 1 ? "closed" : c.floating ? "back on the wrist" : "popped out");
+                    if (button == 1) {
+                        openCard(k, false);
+                    } else if (!c.floating) { // pop out: stays exactly where it is, now in the room
+                        // Floating cards are drawn in the middle of their image, not at its
+                        // bottom: move the overlay down by that much so the card stays put.
+                        const ImVec4& r = ui.cards[k].rect;
+                        const float shiftM = ((r.y + r.w) * 0.5f - kStatsHeight * 0.5f) * targets[i].widthM / kStatsWidth;
+                        const vr::HmdMatrix34_t down = { { { 1, 0, 0, 0 }, { 0, 1, 0, -shiftM }, { 0, 0, 1, 0 } } };
+                        const vr::HmdMatrix34_t placed = Mul(targets[i].world, down);
+                        std::memcpy(c.pose, placed.m, sizeof(c.pose));
+                        c.width = targets[i].widthM;
+                        c.floating = true;
+                        saveWrist();
+                    } else {
+                        c.floating = false;
+                        openCard(k, true);
+                    }
+                    cardRt[k].moved = true;
+                    ui.cards[k].press = button;
+                    cardPressedAt = now;
+                    ++cardRt[k].version;
+                }
             }
-            const float dt = std::min(0.1f, std::chrono::duration<float>(now - lastFade).count());
-            lastFade = now;
-            const float before = hudAlpha;
-            hudAlpha = hudAlpha < 0 ? target : target > hudAlpha ? std::min(target, hudAlpha + dt * 6.0f) : std::max(target, hudAlpha - dt * 4.0f);
-            if (std::fabs(hudAlpha - before) > 0.001f)
-                vr::VROverlay()->SetOverlayAlpha(hud, hudAlpha);
+            if ((ui.watchPress >= 0 || ui.addonPress >= 0) && now - pressedAt > std::chrono::milliseconds(250)) {
+                ui.watchPress = ui.addonPress = -1;
+                ++watchVersion;
+                ++cardRt[kCardAddon].version;
+            }
+            for (int k = 0; k < kCardCount; ++k)
+                if (ui.cards[k].press >= 0 && now - cardPressedAt > std::chrono::milliseconds(250)) {
+                    ui.cards[k].press = -1;
+                    ++cardRt[k].version;
+                }
+
+            // Grip a popped-out card while pointing at it to drag it; the stick pushes it away
+            // or pulls it in along the laser. Gripping it with the other hand too: each hand
+            // pins the spot its pointer is on, and the card moves, turns and scales so both
+            // spots stay under their pointers.
+            auto toHand = [](const vr::HmdMatrix34_t& hand, const float world[3], float out[3]) { // a world point, in hand coordinates
+                const vr::HmdMatrix34_t inv = Inverse(hand);
+                for (int r = 0; r < 3; ++r)
+                    out[r] = inv.m[r][0] * world[0] + inv.m[r][1] * world[1] + inv.m[r][2] * world[2] + inv.m[r][3];
+            };
+            auto toWorld = [](const vr::HmdMatrix34_t& m, const float p[3], float out[3]) {
+                for (int r = 0; r < 3; ++r)
+                    out[r] = m.m[r][0] * p[0] + m.m[r][1] * p[1] + m.m[r][2] * p[2] + m.m[r][3];
+            };
+            auto hitPoint = [&](int h, float out[3]) { // where hand h's pointer is on its target, in the room
+                const Target& tg = targets[hit[h].target];
+                const float heightM = tg.widthM * tg.texH / tg.texW;
+                const float local[3] = { (hit[h].u / tg.texW - 0.5f) * tg.widthM, (0.5f - hit[h].v / tg.texH) * heightM, 0.0f };
+                toWorld(tg.world, local, out);
+            };
+            auto startTwoHands = [&](CardRuntime& rt, const WristSettings::Card& c) {
+                std::memcpy(rt.twoHandStart.m, c.pose, sizeof(c.pose));
+                rt.twoHandStartWidth = c.width;
+                toWorld(handPose[rt.holder], rt.pin[rt.holder], rt.pinStart[rt.holder]);
+                toWorld(handPose[rt.scaler], rt.pin[rt.scaler], rt.pinStart[rt.scaler]);
+            };
+            for (int h = 0; h < 2; ++h) {
+                const bool gripped = grip[h] > 0.75f && !gripWasDownHand[h];
+                gripWasDownHand[h] = grip[h] > 0.75f || (gripWasDownHand[h] && grip[h] > 0.4f);
+                const int i = hit[h].target;
+                if (!gripped || i < 1 || !ui.wrist.cards[i - 1].floating)
+                    continue;
+                const int k = i - 1;
+                CardRuntime& rt = cardRt[k];
+                float spot[3];
+                hitPoint(h, spot);
+                if (rt.holder < 0) {
+                    rt.holder = h;
+                    rt.holderDevice = handDev[h];
+                    rt.grabOffset = Mul(Inverse(handPose[h]), targets[i].world);
+                    toHand(handPose[h], spot, rt.pin[h]);
+                    buzz(h);
+                } else if (rt.holder != h && rt.scaler < 0) {
+                    rt.scaler = h;
+                    toHand(handPose[h], spot, rt.pin[h]);
+                    // The holder's pin: where its pointer is now (or, if it's off the card,
+                    // where it gripped).
+                    if (hit[rt.holder].target == i) {
+                        float other[3];
+                        hitPoint(rt.holder, other);
+                        toHand(handPose[rt.holder], other, rt.pin[rt.holder]);
+                    }
+                    startTwoHands(rt, ui.wrist.cards[k]);
+                    buzz(h);
+                }
+            }
+            for (int k = 0; k < kCardCount; ++k) {
+                CardRuntime& rt = cardRt[k];
+                WristSettings::Card& c = ui.wrist.cards[k];
+                if (rt.holder < 0)
+                    continue;
+                if (!c.floating || !c.open) {
+                    rt.holder = rt.scaler = -1;
+                    continue;
+                }
+                // One of two hands letting go: the other keeps holding it, from where it is now.
+                if (rt.scaler >= 0 && (grip[rt.scaler] < 0.4f || !valid(handDev[rt.scaler])))
+                    rt.scaler = -1;
+                if (grip[rt.holder] < 0.4f || !valid(handDev[rt.holder])) {
+                    if (rt.scaler < 0) { // let go: stays there
+                        rt.holder = -1;
+                        rt.moved = true; // back to a fixed spot in the room
+                        saveWrist();
+                        continue;
+                    }
+                    rt.holder = rt.scaler;
+                    rt.scaler = -1;
+                    rt.holderDevice = handDev[rt.holder];
+                    vr::HmdMatrix34_t now_;
+                    std::memcpy(now_.m, c.pose, sizeof(c.pose));
+                    rt.grabOffset = Mul(Inverse(handPose[rt.holder]), now_); // the other hand carries on from here
+                }
+                const int h = rt.holder;
+                if (rt.scaler < 0) {
+                    // One hand: it rides that hand (see the placement below).
+                    rt.holderDevice = handDev[h];
+                    // The stick pushes / pulls along where the laser points (its direction in
+                    // the hand's own coordinates), and games don't see that stick meanwhile.
+                    driver(h ? "hold 1 1" : "hold 0 1");
+                    const float s = std::fabs(stickY[h]) > 0.15f ? stickY[h] : 0.0f;
+                    if (s != 0.0f) {
+                        const float dir[3] = { -tipOffset[h].m[0][2], -tipOffset[h].m[1][2], -tipOffset[h].m[2][2] };
+                        const float step = s * 1.5f * dt; // up to 1.5 m/s
+                        float p[3] = { rt.grabOffset.m[0][3] + dir[0] * step, rt.grabOffset.m[1][3] + dir[1] * step,
+                            rt.grabOffset.m[2][3] + dir[2] * step };
+                        const float dist = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+                        if ((dist > 0.12f || s > 0) && (dist < 5.0f || s < 0)) {
+                            for (int r = 0; r < 3; ++r) {
+                                rt.pin[h][r] += p[r] - rt.grabOffset.m[r][3]; // the grabbed spot moves with it
+                                rt.grabOffset.m[r][3] = p[r];
+                            }
+                        }
+                    }
+                    const vr::HmdMatrix34_t held = Mul(handPose[h], rt.grabOffset);
+                    std::memcpy(c.pose, held.m, sizeof(c.pose));
+                    rt.moved = true;
+                    continue;
+                }
+                // Two hands: from the card as it was when both gripped, turn by how the line
+                // between the two pinned spots turned, scale by how much it stretched, and
+                // anchor at the holder's spot. Both spots then land exactly under their hands.
+                const int g = rt.scaler;
+                float a[3], b[3];
+                toWorld(handPose[h], rt.pin[h], a);
+                toWorld(handPose[g], rt.pin[g], b);
+                const float* a0 = rt.pinStart[h];
+                const float* b0 = rt.pinStart[g];
+                float v0[3] = { b0[0] - a0[0], b0[1] - a0[1], b0[2] - a0[2] }, v[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                const float l0 = std::sqrt(v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2]);
+                const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                if (l0 < 0.01f || l < 0.01f)
+                    continue;
+                const float scale = std::clamp(l / l0, 0.12f / rt.twoHandStartWidth, 2.5f / rt.twoHandStartWidth);
+                for (float& x : v0)
+                    x /= l0;
+                for (float& x : v)
+                    x /= l;
+                // The rotation taking v0 onto v (Rodrigues).
+                const float axis[3] = { v0[1] * v[2] - v0[2] * v[1], v0[2] * v[0] - v0[0] * v[2], v0[0] * v[1] - v0[1] * v[0] };
+                const float sn = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+                const float cs = v0[0] * v[0] + v0[1] * v[1] + v0[2] * v[2];
+                float R[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+                if (sn > 1e-5f) {
+                    const float kx = axis[0] / sn, ky = axis[1] / sn, kz = axis[2] / sn;
+                    const float K[3][3] = { { 0, -kz, ky }, { kz, 0, -kx }, { -ky, kx, 0 } };
+                    float K2[3][3];
+                    for (int r = 0; r < 3; ++r)
+                        for (int col2 = 0; col2 < 3; ++col2)
+                            K2[r][col2] = K[r][0] * K[0][col2] + K[r][1] * K[1][col2] + K[r][2] * K[2][col2];
+                    for (int r = 0; r < 3; ++r)
+                        for (int col2 = 0; col2 < 3; ++col2)
+                            R[r][col2] += sn * K[r][col2] + (1 - cs) * K2[r][col2];
+                }
+                const vr::HmdMatrix34_t& P0 = rt.twoHandStart;
+                vr::HmdMatrix34_t P{};
+                for (int r = 0; r < 3; ++r) {
+                    for (int col2 = 0; col2 < 3; ++col2)
+                        P.m[r][col2] = R[r][0] * P0.m[0][col2] + R[r][1] * P0.m[1][col2] + R[r][2] * P0.m[2][col2];
+                    const float d[3] = { P0.m[0][3] - a0[0], P0.m[1][3] - a0[1], P0.m[2][3] - a0[2] };
+                    P.m[r][3] = a[r] + scale * (R[r][0] * d[0] + R[r][1] * d[1] + R[r][2] * d[2]);
+                }
+                std::memcpy(c.pose, P.m, sizeof(c.pose));
+                c.width = rt.twoHandStartWidth * scale;
+                // When one hand lets go, the other carries on holding it from here.
+                rt.grabOffset = Mul(Inverse(handPose[h]), P);
+                rt.moved = true;
+            }
         }
 
-        // The performance card: measured and shown only while open and the watch is in view.
-        const bool statsWanted = statsOverlay != vr::k_ulOverlayHandleInvalid && hudShown && ui.wrist.watch && ui.wrist.stats &&
-                                 hudAlpha > 0.05f;
-        if (statsWanted) {
-            if (probe.Update()) {
+        // The cards: shown, placed and measured only while open (and, on the wrist, while
+        // the watch is in view).
+        bool cardDirty[kCardCount] = {};
+        for (int k = 0; k < kCardCount; ++k) {
+            CardRuntime& rt = cardRt[k];
+            const WristSettings::Card& c = ui.wrist.cards[k];
+            if (rt.overlay == vr::k_ulOverlayHandleInvalid)
+                continue;
+            const bool wanted = ui.wrist.watch && c.open && (c.floating || (hudShown && hudAlpha > 0.05f));
+            if (wanted && k == kCardStats && probe.Update()) {
                 ui.perf = probe.Get();
-                ++statsVersion;
+                ++rt.version;
             }
-            // Just above the watch card (re-placed when the watch's size or position changes).
-            static uint64_t placedFor = 0;
-            if (ui.hudCards[0].w > 0 && (ui.hudCards[0].y != statsPlacedTop || placedFor != ui.wristVersion)) {
-                statsPlacedTop = ui.hudCards[0].y;
-                placedFor = ui.wristVersion;
-                const vr::TrackedDeviceIndex_t hand = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
-                    ui.wrist.hand > 0.5f ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
-                const vr::HmdMatrix34_t pose = StatsOverlayTransform(ui.wrist, statsPlacedTop);
-                vr::VROverlay()->SetOverlayWidthInMeters(statsOverlay, ui.wrist.size / 100.0f * kStatsWidth / kHudWidth);
-                vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(statsOverlay, hand, &pose);
+            if (k == kCardAddon && addonHost.HudVersion() != addonPanelSeen) { // the add-on changed it
+                addonPanelSeen = addonHost.HudVersion();
+                ++rt.version;
             }
-            vr::VROverlay()->SetOverlayAlpha(statsOverlay, hudAlpha);
+            if (wanted) {
+                if (c.floating && rt.holder >= 0 && rt.scaler < 0) {
+                    // Held in one hand: it rides the controller, so SteamVR moves it in lockstep
+                    // with your hand (no lag); the stick's push / pull updates it here. (Held in
+                    // two, it's placed in the room each frame from both hands, below.)
+                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width);
+                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, rt.holderDevice, &rt.grabOffset);
+                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    rt.onHand = true;
+                    rt.placedFloating = false;
+                } else if (c.floating) {
+                    if (rt.moved || !rt.placedFloating || rt.onHand) {
+                        rt.onHand = false;
+                        vr::HmdMatrix34_t pose;
+                        std::memcpy(pose.m, c.pose, sizeof(c.pose));
+                        vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width);
+                        vr::VROverlay()->SetOverlayTransformAbsolute(rt.overlay, vr::TrackingUniverseStanding, &pose);
+                        vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                        rt.placedFloating = true;
+                        rt.moved = false;
+                    }
+                } else {
+                    // Just above the watch card (re-placed when the watch moves or resizes).
+                    if (ui.hudCards[0].w > 0 &&
+                        (ui.hudCards[0].y != rt.placedTop || rt.placedFor != ui.wristVersion || rt.placedFloating || rt.onHand)) {
+                        rt.onHand = false;
+                        rt.placedTop = ui.hudCards[0].y;
+                        rt.placedFor = ui.wristVersion;
+                        rt.placedFloating = false;
+                        const vr::TrackedDeviceIndex_t hand = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                            ui.wrist.hand > 0.5f ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+                        const vr::HmdMatrix34_t pose = StatsOverlayTransform(ui.wrist, rt.placedTop);
+                        vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, ui.wrist.size / 100.0f * kStatsWidth / kHudWidth);
+                        vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, hand, &pose);
+                    }
+                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, hudAlpha);
+                }
+            } else if (rt.shown) {
+                rt.shown = false;
+                vr::VROverlay()->HideOverlay(rt.overlay);
+                rt.shownVersion = 0;
+                rt.placedTop = -1;
+                rt.holder = rt.scaler = -1;
+                if (k == kCardStats) {
+                    probe.Reset(); // no history carried across a closed card
+                    ui.perf = perf::Stats();
+                }
+            }
+            cardDirty[k] = wanted && (rt.version != rt.shownVersion || !rt.shown);
         }
-        if (!statsWanted && statsShown) {
-            statsShown = false;
-            vr::VROverlay()->HideOverlay(statsOverlay);
-            probe.Reset(); // no history carried across a closed card
-            ui.perf = perf::Stats();
-            statsPlacedTop = -1;
-            statsShownVersion = 0;
-        }
-        const bool statsDirty = statsWanted && (statsVersion != statsShownVersion || !statsShown);
-        auto submitStats = [&] {
-            vr::Texture_t t{ statsTexture.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
-            vr::VROverlay()->SetOverlayTexture(statsOverlay, &t);
-            if (!statsShown) { // after the first texture, so it never flashes empty
-                vr::VROverlay()->ShowOverlay(statsOverlay);
-                statsShown = true;
+        auto submitCards = [&] {
+            for (int k = 0; k < kCardCount; ++k) {
+                if (!cardDirty[k])
+                    continue;
+                CardRuntime& rt = cardRt[k];
+                vr::Texture_t t{ rt.texture.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+                vr::VROverlay()->SetOverlayTexture(rt.overlay, &t);
+                if (!rt.shown) { // after the first texture, so it never flashes empty
+                    vr::VROverlay()->ShowOverlay(rt.overlay);
+                    rt.shown = true;
+                }
+                rt.shownVersion = rt.version;
             }
-            statsShownVersion = statsVersion;
         };
+        ID3D11RenderTargetView* cardRtvs[kCardCount] = {};
+        bool anyCardDirty = false;
+        for (int k = 0; k < kCardCount; ++k) {
+            cardRtvs[k] = cardDirty[k] ? cardRt[k].texture.rtv.Get() : nullptr;
+            anyCardDirty |= cardDirty[k];
+        }
+        bool anyCardShown = false;
+        for (const CardRuntime& rt : cardRt)
+            anyCardShown |= rt.shown;
 
         const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid &&
                               (addonHost.HudVersion() != hudShownVersion || ui.wristVersion != hudShownWrist || watchVersion != hudShownWatch);
 
         if (!visible && drawnOnce) {
             wasVisible = false;
-            if (hudDirty || statsDirty) { // only the wrist display changed: draw just that
+            if (hudDirty || anyCardDirty) { // only the wrist display / cards changed: draw just those
                 io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
                 last = now;
-                RenderTo(context.Get(), nullptr, link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, false,
-                    statsDirty ? statsTexture.rtv.Get() : nullptr);
+                RenderTo(context.Get(), nullptr, link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, false, cardRtvs);
                 if (hudDirty)
                     submitHud();
-                if (statsDirty)
-                    submitStats();
+                submitCards();
             }
-            // Smooth while it can be grabbed, fades or can be pressed.
-            Sleep(hudShown && (dashboardOpen || ui.wrist.watch) ? 11 : 50);
+            // Smooth while something can be grabbed, fades, can be pressed or dragged.
+            Sleep((hudShown && (dashboardOpen || ui.wrist.watch)) || anyCardShown ? 11 : 50);
             continue;
         }
         const bool refreshed = link.Sync();
@@ -4082,16 +4856,14 @@ int RunOverlay()
             lastInput = now;
         wasVisible = visible;
         const bool recentInput = now - lastInput < std::chrono::milliseconds(300);
-        if (recentInput || refreshed || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty || statsDirty) {
+        if (recentInput || refreshed || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty || anyCardDirty) {
             drawnOnce = true;
             io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
             last = now;
-            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, true,
-                statsDirty ? statsTexture.rtv.Get() : nullptr);
+            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, true, cardRtvs);
             if (hudDirty)
                 submitHud();
-            if (statsDirty)
-                submitStats();
+            submitCards();
             vr::Texture_t tex{ panel.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
             const vr::EVROverlayError texErr = vr::VROverlay()->SetOverlayTexture(overlay, &tex);
             if (texErr != vr::VROverlayError_None)
@@ -4163,6 +4935,8 @@ void FillDemo(DriverLink& link, int step)
 }
 
 bool g_shotNoWatch = false, g_shotNoMedia = false, g_shotStats = false; // --no-watch, --no-media, --stats
+bool g_shotFloating = false; // --floating: cards as popped out
+std::string g_shotPress;     // --press <id>: press add-ons' button <id> (after --wrist-replay)
 int g_shotHover = -1;                               // --hover N: a watch button as if touched
 std::wstring g_wristReplayLog; // --wrist-replay
 double g_wristReplayAt = 0;    // --at
@@ -4200,16 +4974,26 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     ui.wrist.watch = !g_shotNoWatch;
     ui.watch.time = "21:55";
     ui.watch.date = "29/11/2026 Sunday";
+    ui.watch.session = "2h 14m";
     if (!g_shotNoMedia)
         ui.watch.media = { true, "Let Me In", "Snowmine", "Spotify", true, true, true, true };
     // Headset and five trackers: what shows today (controllers need the DUMP grant).
     ui.watch.batteries = { { 0, 0.73f, false }, { 3, 0.86f, false }, { 3, 0.88f, false }, { 3, 0.89f, false }, { 3, 0.18f, false },
         { 3, 0.52f, true } };
     ui.watchHover = g_shotHover;
-    // --stats: the performance card open, with sample numbers (saved as out_stats.png).
-    Offscreen statsTexture;
-    statsTexture.Create(device.Get(), kStatsWidth, kStatsHeight);
-    ui.wrist.stats = g_shotStats;
+    // --stats: the performance card open, with sample numbers (out_stats.png). --press <id>:
+    // add-ons' button <id> pressed, so an add-on can open its panel (out_panel.png).
+    // --floating: cards as popped out.
+    Offscreen cardTextures[kCardCount];
+    for (Offscreen& t : cardTextures)
+        t.Create(device.Get(), kStatsWidth, kStatsHeight);
+    if (!g_shotPress.empty())
+        for (auto& a : addonHost.List())
+            addonHost.PressButton(*a, g_shotPress);
+    ui.wrist.cards[kCardStats].open = g_shotStats;
+    ui.wrist.cards[kCardAddon].open = addonHost.OpenPanel() != nullptr;
+    for (WristSettings::Card& c : ui.wrist.cards)
+        c.floating = g_shotFloating;
     if (g_shotStats) {
         perf::Stats& s = ui.perf;
         s.valid = true;
@@ -4264,7 +5048,8 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             ui.cursorDepth = 0.03f;
         }
         addonHost.Update();
-        RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, statsTexture.rtv.Get());
+        ID3D11RenderTargetView* rtvs[kCardCount] = { cardTextures[0].rtv.Get(), cardTextures[1].rtv.Get() };
+        RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, rtvs);
     }
     bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);
     if (addonHost.HasHud() || ui.wrist.watch) { // the wrist display too, next to it
@@ -4272,10 +5057,12 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         hudOut.replace_filename(out.stem().string() + "_wrist.png");
         ok = SavePng(device.Get(), context.Get(), hudTexture.texture.Get(), hudOut) && ok;
     }
-    if (g_shotStats) {
-        std::filesystem::path statsOut = out;
-        statsOut.replace_filename(out.stem().string() + "_stats.png");
-        ok = SavePng(device.Get(), context.Get(), statsTexture.texture.Get(), statsOut) && ok;
+    for (int k = 0; k < kCardCount; ++k) {
+        if (!ui.wrist.cards[k].open)
+            continue;
+        std::filesystem::path cardOut = out;
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : "_panel.png"));
+        ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
     }
     link.Stop();
     ImGui_ImplDX11_Shutdown();
@@ -4766,6 +5553,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;
         g_shotNoMedia = a.find(L"--no-media") != std::wstring::npos;
         g_shotStats = a.find(L"--stats") != std::wstring::npos;
+        if (const size_t pr = a.find(L"--press "); pr != std::wstring::npos) {
+            std::wistringstream pin(a.substr(pr + 8));
+            std::wstring id;
+            pin >> id;
+            g_shotPress = std::string(id.begin(), id.end());
+        }
+        g_shotFloating = a.find(L"--floating") != std::wstring::npos;
         if (const size_t hv = a.find(L"--hover"); hv != std::wstring::npos)
             g_shotHover = _wtoi(a.c_str() + hv + 7);
         // --wrist-replay <VRChat log> --at 2026.11.28-23:51:25: the wrist display as the

@@ -6,7 +6,9 @@
 #include <fvr_protocol.h>
 #include <openvr_driver.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <string>
 
 namespace fvr {
@@ -63,10 +65,29 @@ private:
     std::atomic<bool> m_connected{ false };
     std::atomic<float> m_grip{ 0.0f };    // latest squeeze, for the settings panel (grab to move)
     std::atomic<float> m_trigger{ 0.0f }; // latest trigger, for the panel's wrist watch buttons
+    std::atomic<float> m_stickX{ 0.0f }, m_stickY{ 0.0f }; // for moving the panel's floating panels
+    std::atomic<uint32_t> m_buttons{ 0 };                  // proto::Button* bits
+    // Inputs the settings panel is using right now (its floating panels, wrist watch):
+    // hidden from games until these times. [0] stick, [1] trigger, [2] grip, [3] buttons.
+    std::atomic<std::chrono::steady_clock::time_point> m_heldUntil[4] = {};
+    bool Held(int i) const { return std::chrono::steady_clock::now() < m_heldUntil[i].load(); }
 
 public:
     float GripValue() const { return m_connected ? m_grip.load() : 0.0f; }
     float TriggerValue() const { return m_connected ? m_trigger.load() : 0.0f; }
+    float StickXValue() const { return m_connected ? m_stickX.load() : 0.0f; }
+    float StickYValue() const { return m_connected ? m_stickY.load() : 0.0f; }
+    uint32_t ButtonBits() const { return m_connected ? m_buttons.load() : 0u; }
+    // Hide parts of this controller from games for a moment, while the settings panel uses
+    // them: mask bits 1 stick, 2 trigger, 4 grip, 8 buttons (A/B/X/Y, stick click/touch; never
+    // the system button). Renewed while in use; lapses by itself if the panel stops asking.
+    void Hold(uint32_t mask, int milliseconds = 300)
+    {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(milliseconds, 0, 2000));
+        for (int i = 0; i < 4; ++i)
+            if (mask & (1u << i))
+                m_heldUntil[i] = until;
+    }
 };
 
 } // namespace fvr

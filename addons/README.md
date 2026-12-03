@@ -47,6 +47,8 @@ All optional. `time` is the log line's timestamp in Unix seconds.
 | `on_vrchat_log(message, time, level)` | For every line VRChat writes to its log. `message` is the text after the timestamp and level (`level` is e.g. `"Debug"`, `"Warning"`, `"Error"`, or `""` for the extra lines of a multi-line entry). |
 | `on_world(name, time)` | When you enter a world (`name` as VRChat logs it, e.g. `"SlashCo VR"`). Also arrives as a log line. |
 | `on_update(dt)` | About 10 times a second. `dt` = seconds since the last call. |
+| `on_button(id)` | One of your buttons (style `"button"`, below) was pressed: pointed at with the other controller and the trigger pulled. `id` is the button's `id`. |
+| `on_panel_closed()` | The user closed your panel (its × button). |
 
 When an add-on loads (FragmentsVR starts, you save the file, or you turn it on), everything
 already in VRChat's current log is replayed to it first, with `fvr.replaying` set to
@@ -63,7 +65,12 @@ before. Use the `time` you're given rather than `fvr.time()` when reacting to lo
 | `"badge"` | A tinted pill with a dot, for events. `{ text = "Helicopter called", size = 0.8, style = "badge", color = "#5CE0EB" }` |
 | `"chips"` | A row of outlined pills from a list, wrapping as needed. `{ style = "chips", chips = { "The Rock", "The Baby ×2" }, size = 0.7, color = "#F5BE4F" }` |
 | `"meter"` | The text, then a bar of `max` segments with `value` of them lit. `change` (e.g. `2` or `-3`) highlights the ones just gained or lost. `{ text = "Health 8", style = "meter", value = 8, max = 10, change = -2, color = "#6BE38A" }` |
+| `"button"` | A pill you press: point at it with the other controller and pull the trigger, and your `on_button(id)` runs. `{ text = "People", style = "button", id = "people", size = 0.7 }` |
+| `"item"` | A list row: an `icon` dot (`"+"` green, `"-"` red, or a short symbol), the text, and `right` at the far end. `{ text = "Sprinki", style = "item", icon = "+", right = "2m", size = 0.8 }` |
 | `hud.clear()` | Removes this add-on's lines. The wrist display hides when no add-on shows anything. |
+| `panel.show(title, lines)` | Opens your own panel (or updates it): a card just above the watch with `title` in its header and `lines` (same format and styles as `hud.set`, up to 16) in it. Like the watch's performance card, it can be popped out into the room, dragged with grip, pushed / pulled with the stick and resized with both grips. One add-on panel shows at a time: the most recently opened. |
+| `panel.hide()` | Closes your panel. |
+| `panel.is_open()` | `true` while your panel is open (the user can close it too: see `on_panel_closed`). |
 | `fvr.time()` | Now, in Unix seconds (with fractions). |
 | `fvr.format_duration(seconds)` | `"7:42"` or `"1:02:03"`. |
 | `fvr.world()` | The current world's name. |
