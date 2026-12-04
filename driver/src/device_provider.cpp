@@ -289,6 +289,9 @@ proto::StreamConfig DeviceProvider::BuildStreamConfig()
             &f.encStartX, &f.encEndX);
         proto::MakeFoveationAxis(centerY, m_config.foveationCenterSize, density, &f.srcStartY, &f.srcEndY,
             &f.encStartY, &f.encEndY);
+        // The same projection as angles: the headset places the picture with the field of
+        // view the games rendered with, whatever its own optics are.
+        s.videoFov[eye] = { std::atan(p[0]), std::atan(p[1]), std::atan(p[3]), std::atan(p[2]) };
     }
     Log("stream %ux%u, displayed at %ux%u per eye; left eye dense area x %.2f-%.2f -> %.2f-%.2f, y %.2f-%.2f -> %.2f-%.2f",
         s.width, s.height, s.eyeDisplayWidth, s.eyeDisplayHeight, s.foveation[0].srcStartX, s.foveation[0].srcEndX,

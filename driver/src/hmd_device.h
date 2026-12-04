@@ -145,6 +145,7 @@ private:
     uint32_t m_renderHeight = 0;
     float m_ipd = 0.064f;
     bool m_haveHeadsetDisplay = false;
+    std::atomic<bool> m_displayNeedsRestart{ false }; // connected headset's display differs from what SteamVR started with
 
     std::function<std::string()> m_statusProvider;
     std::function<std::string()> m_statsProvider;

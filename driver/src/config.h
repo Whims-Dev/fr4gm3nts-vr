@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace fvr {
 
@@ -53,6 +54,8 @@ struct Config
     // Last display a headset reported (written by the driver itself):
     // "renderW renderH ipd  L R T B (left eye)  L R T B (right eye)".
     std::string headsetDisplay;
+    std::vector<std::string> knownDisplays; // saved display of every headset model seen (same format as headsetDisplay)
+    std::string headsetId; // model of the headset used last: "questpro", "quest2", "quest3"... (empty: unknown)
 };
 
 inline Config LoadConfig()
@@ -109,9 +112,33 @@ inline Config LoadConfig()
 
     char display[256]{};
     err = vr::VRSettingsError_None;
-    s->GetString(kSettingsSection, "headsetDisplayV2", display, sizeof(display), &err);
+    // The display of the headset used last (saved per headset model), else the old single one.
+    char last[64]{};
+    s->GetString(kSettingsSection, "lastHeadset", last, sizeof(last), &err);
+    bool haveDisplay = false;
+    if (err == vr::VRSettingsError_None && last[0])
+        c.headsetId = last;
+    if (err == vr::VRSettingsError_None && last[0]) {
+        err = vr::VRSettingsError_None;
+        s->GetString(kSettingsSection, (std::string("headsetDisplayV3_") + last).c_str(), display, sizeof(display), &err);
+        haveDisplay = err == vr::VRSettingsError_None;
+    }
+    if (!haveDisplay) {
+        err = vr::VRSettingsError_None;
+        s->GetString(kSettingsSection, "headsetDisplayV2", display, sizeof(display), &err);
+    }
     if (err == vr::VRSettingsError_None)
         c.headsetDisplay = display;
+
+    // Every headset model seen so far: SteamVR starts with a field of view wide enough for all
+    // of them, so switching headsets doesn't need a restart.
+    for (const char* id : { "questpro", "quest2", "quest3", "quest3s", "quest", "headset" }) {
+        char other[256]{};
+        err = vr::VRSettingsError_None;
+        s->GetString(kSettingsSection, (std::string("headsetDisplayV3_") + id).c_str(), other, sizeof(other), &err);
+        if (err == vr::VRSettingsError_None && other[0])
+            c.knownDisplays.emplace_back(other);
+    }
 
     // Keep the side-by-side output an even width so each eye gets the same pixels.
     c.outputWidth &= ~1u;

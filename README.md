@@ -1,6 +1,6 @@
 # FragmentsVR
 
-Wireless PC VR streaming from SteamVR to a Quest Pro, built as an alternative to
+Wireless PC VR streaming from SteamVR to a Quest Pro or Quest 2, built as an alternative to
 Steam Link and Virtual Desktop. SteamVR stays the runtime, so its dashboard and the
 Steam overlay (including in-VR store purchases) work as usual.
 
@@ -23,7 +23,10 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Quest Pro eye and face tracking to VRChat over OSC
 - Display controls: local dimming, gamma, brightness, contrast, saturation
 - Headset battery in SteamVR and the panel
-- Exact Quest Pro field of view and IPD passed to SteamVR
+- Headset-aware: Quest Pro and Quest 2 tested (Quest 3/3S should work, untested). The panel hides eye/face
+  settings on headsets without them, and switching headsets needs no SteamVR restart (the driver starts
+  with the union of the headsets it has seen)
+- Each headset's field of view and IPD passed to SteamVR
 - Troubleshooting on the panel's Overview: what's wrong (GPU, Wi-Fi, encoder, VRAM...) and what to do
 - Add-ons: Lua scripts that react to VRChat's log and show things on a wrist display you
   place by grabbing it (see [`addons/README.md`](addons/README.md)); includes a SlashCo
@@ -34,7 +37,7 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Windows, SteamVR, an NVIDIA GPU (NVENC HEVC)
 - Visual Studio Build Tools (C++), CMake, Ninja, Python 3
 - For the Quest app: Android SDK + NDK r29, JDK 17, ADB
-- A Quest Pro (other Quests should work without eye/face tracking, untested)
+- A Quest Pro or Quest 2 (Quest 3/3S untested; eye/face tracking needs a Quest Pro)
 
 ## Build and run
 

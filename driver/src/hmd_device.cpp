@@ -6,6 +6,7 @@
 #include "preview_window.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,16 @@ vr::HmdQuaternion_t Multiply(const vr::HmdQuaternion_t& a, const vr::HmdQuaterni
         a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
         a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
     };
+}
+
+// "Quest 2 (FragmentsVR)" -> "quest2": a settings-key-safe id for one headset model.
+std::string HeadsetId(const char* deviceName)
+{
+    std::string id;
+    for (const char* p = deviceName; *p && *p != '('; ++p)
+        if (std::isalnum(static_cast<unsigned char>(*p)))
+            id += static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    return id.empty() ? "headset" : id;
 }
 
 constexpr float kMouseRadiansPerPixel = 0.0035f;
@@ -50,16 +61,58 @@ HmdDevice::HmdDevice(const Config& config, FrameSink* sink, PreviewWindow* previ
     m_renderHeight = config.renderHeight;
     m_ipd = config.ipdMeters;
 
-    uint32_t w = 0, h = 0;
-    float ipd = 0, t[8];
-    if (sscanf_s(config.headsetDisplay.c_str(), "%u %u %f %f %f %f %f %f %f %f %f", &w, &h, &ipd, &t[0], &t[1],
-            &t[2], &t[3], &t[4], &t[5], &t[6], &t[7]) == 11 &&
-        w >= 256 && h >= 256 && ipd > 0.04f && ipd < 0.09f) {
-        std::memcpy(m_projection, t, sizeof(t));
-        m_renderWidth = w;
-        m_renderHeight = h;
-        m_ipd = ipd;
-        Log("starting with the saved headset display: %ux%u per eye, IPD %.1f mm", w, h, ipd * 1000.0f);
+    // Saved display: "<w> <h> <ipd> <8 tangents: left eye L R top bottom, right eye L R top bottom>".
+    struct Saved { uint32_t w = 0, h = 0; float ipd = 0, t[8] = {}; };
+    auto parse = [](const std::string& text, Saved& s) {
+        return sscanf_s(text.c_str(), "%u %u %f %f %f %f %f %f %f %f %f", &s.w, &s.h, &s.ipd, &s.t[0], &s.t[1], &s.t[2],
+                   &s.t[3], &s.t[4], &s.t[5], &s.t[6], &s.t[7]) == 11 &&
+               s.w >= 256 && s.h >= 256 && s.ipd > 0.04f && s.ipd < 0.09f;
+    };
+    Saved last;
+    bool haveLast = parse(config.headsetDisplay, last);
+    // SteamVR and the games keep the field of view they start with, so start with one wide enough
+    // for every headset seen so far (the widest edge of each): the headset's own view then always
+    // fits inside what the games render, and switching headsets needs no restart.
+    float u[8];
+    bool haveUnion = false;
+    int headsets = 0;
+    auto add = [&](const Saved& s) {
+        for (int i = 0; i < 8; ++i) {
+            const int k = i % 4; // 0 left, 1 right, 2 top (-tan down), 3 bottom (tan up)
+            u[i] = !haveUnion ? s.t[i] : (k == 0 || k == 2) ? std::min(u[i], s.t[i]) : std::max(u[i], s.t[i]);
+        }
+        haveUnion = true;
+        ++headsets;
+    };
+    for (const std::string& text : config.knownDisplays) {
+        Saved s;
+        if (parse(text, s)) {
+            add(s);
+            if (!haveLast) {
+                last = s;
+                haveLast = true;
+            }
+        }
+    }
+    if (haveLast) {
+        if (!haveUnion)
+            add(last);
+        m_ipd = last.ipd;
+        float scaleW = 1.0f, scaleH = 1.0f;
+        if (headsets > 0) {
+            for (int i = 0; i < 8; ++i)
+                u[i] *= 1.02f; // a little room for the headset's own variation (IPD wheel positions)
+            const float lastW = last.t[1] - last.t[0], lastH = last.t[3] - last.t[2];
+            if (lastW > 0.5f && lastH > 0.5f) {
+                scaleW = (u[1] - u[0]) / lastW; // keep the same pixels per degree as the last headset
+                scaleH = (u[3] - u[2]) / lastH;
+            }
+        }
+        std::memcpy(m_projection, u, sizeof(u));
+        m_renderWidth = static_cast<uint32_t>(last.w * scaleW);
+        m_renderHeight = static_cast<uint32_t>(last.h * scaleH);
+        Log("starting with the saved display of %d headset(s): %ux%u per eye, IPD %.1f mm, left eye tan L%.2f R%.2f T%.2f B%.2f",
+            headsets, m_renderWidth, m_renderHeight, m_ipd * 1000.0f, u[0], u[1], u[2], u[3]);
     }
     std::memcpy(m_startupProjection, m_projection, sizeof(m_projection));
 }
@@ -82,6 +135,12 @@ void HmdDevice::OnHeadsetHello(const proto::Hello& hello)
 {
     {
         std::lock_guard l(m_displayMutex);
+        // This headset's own field of view. It is NOT applied to SteamVR: games keep the field of
+        // view they started with, so changing it mid-session leaves them out of step with the
+        // headset. SteamVR keeps the (wide) one it started with (m_projection), the headset
+        // places the picture with that (StreamConfig::videoFov), and this one is only saved,
+        // so the next start covers this headset too.
+        float headset[2][4];
         for (int eye = 0; eye < 2; ++eye) {
             const proto::EyeFov& f = hello.fov[eye];
             // OpenXR angles -> OpenVR raw tangents. OpenVR's "top" is the downward edge
@@ -89,35 +148,47 @@ void HmdDevice::OnHeadsetHello(const proto::Hello& hello)
             // Getting this backwards swaps the up/down field of view, which on headsets
             // with uneven up/down FOV (Quest Pro: 42 up, 54 down) stretches the picture
             // when looking down and squeezes it when looking up.
-            m_projection[eye][0] = std::tan(f.angleLeft);
-            m_projection[eye][1] = std::tan(f.angleRight);
-            m_projection[eye][2] = std::tan(f.angleDown);
-            m_projection[eye][3] = std::tan(f.angleUp);
+            headset[eye][0] = std::tan(f.angleLeft);
+            headset[eye][1] = std::tan(f.angleRight);
+            headset[eye][2] = std::tan(f.angleDown);
+            headset[eye][3] = std::tan(f.angleUp);
         }
-        if (hello.eyeWidth >= 256 && hello.eyeHeight >= 256) {
-            m_renderWidth = hello.eyeWidth;
-            m_renderHeight = hello.eyeHeight;
-        }
+        const uint32_t headsetW = hello.eyeWidth >= 256 ? hello.eyeWidth : m_renderWidth;
+        const uint32_t headsetH = hello.eyeHeight >= 256 ? hello.eyeHeight : m_renderHeight;
         if (hello.ipdMeters > 0.04f && hello.ipdMeters < 0.09f)
-            m_ipd = hello.ipdMeters;
+            m_ipd = hello.ipdMeters; // eye offsets do follow the headset
         m_haveHeadsetDisplay = true;
 
-        // Games read the field of view when they start and keep it, so a change here only
-        // fully takes effect after a SteamVR restart. Save it for next time.
         char saved[256];
-        snprintf(saved, sizeof(saved), "%u %u %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f", m_renderWidth,
-            m_renderHeight, m_ipd, m_projection[0][0], m_projection[0][1], m_projection[0][2], m_projection[0][3],
-            m_projection[1][0], m_projection[1][1], m_projection[1][2], m_projection[1][3]);
-        vr::VRSettings()->SetString(kSettingsSection, "headsetDisplayV2", saved);
+        snprintf(saved, sizeof(saved), "%u %u %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f", headsetW, headsetH, m_ipd,
+            headset[0][0], headset[0][1], headset[0][2], headset[0][3], headset[1][0], headset[1][1], headset[1][2],
+            headset[1][3]);
+        // One saved display per headset model, and the last headset used decides what SteamVR
+        // starts with (so a Quest Pro and a Quest 2 don't overwrite each other).
+        const std::string id = HeadsetId(hello.deviceName);
+        vr::VRSettings()->SetString(kSettingsSection, ("headsetDisplayV3_" + id).c_str(), saved);
+        vr::VRSettings()->SetString(kSettingsSection, "lastHeadset", id.c_str());
+        // An older Quest app sends no flags (0 = unknown): show every setting again, so a
+        // Quest Pro on an old app isn't left with the last headset's hidden eye/face settings.
+        vr::VRSettings()->SetInt32(kSettingsSection, "lastHeadsetCaps", hello.caps);
+        if (m_liveSettings)
+            m_liveSettings->SetHeadsetCaps(hello.caps);
         vr::VRSettings()->RemoveKeyInSection(kSettingsSection, "headsetDisplay"); // old, up/down swapped
 
-        float maxDiff = 0.0f;
-        for (int eye = 0; eye < 2; ++eye)
-            for (int k = 0; k < 4; ++k)
-                maxDiff = std::max(maxDiff, std::abs(m_projection[eye][k] - m_startupProjection[eye][k]));
-        if (maxDiff > 0.01f)
-            Log("this headset's field of view differs from what SteamVR started with; "
-                "restart SteamVR once so games pick it up (it's saved for next time)");
+        // Only an edge of the headset's view that reaches past what SteamVR renders matters
+        // (a black border there); a headset view that fits inside it just wastes a few pixels.
+        float over = 0.0f;
+        for (int eye = 0; eye < 2; ++eye) {
+            over = std::max(over, m_projection[eye][0] - headset[eye][0]);  // left
+            over = std::max(over, headset[eye][1] - m_projection[eye][1]);  // right
+            over = std::max(over, m_projection[eye][2] - headset[eye][2]);  // top
+            over = std::max(over, headset[eye][3] - m_projection[eye][3]);  // bottom
+        }
+        m_displayNeedsRestart = over > 0.03f;
+        Log("this headset's view %s what SteamVR renders (widest overshoot %.2f tan)",
+            m_displayNeedsRestart ? "reaches past, so it has black edges until SteamVR restarts (saved for next time):"
+                                  : "fits inside",
+            over);
     }
     if (std::abs(hello.refreshRate - m_config.refreshRate) > 0.5f)
         Log("headset runs at %.0f Hz but SteamVR is set to %.0f Hz (set refreshRate in settings to match)",
@@ -325,6 +396,11 @@ void HmdDevice::DebugRequest(const char* request, char* response, uint32_t respo
         reply = m_sink->StatsLines() + (m_statsProvider ? m_statsProvider() : std::string());
     } else if (req == "settings" && m_liveSettings) {
         reply = m_liveSettings->Describe();
+        // A hidden row (group "_internal", on no page): the panel counts it as a pending
+        // restart and says why. See OnHeadsetHello.
+        if (m_displayNeedsRestart)
+            reply += "headsetDisplay|_internal|Headset display||bool|0|1|1|0|0|"
+                     "This headset's field of view differs from what SteamVR started with.|1\n";
     } else if (req.rfind("set ", 0) == 0 && m_liveSettings) {
         // set <key> <value>
         const size_t space = req.find(' ', 4);

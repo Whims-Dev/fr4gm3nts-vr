@@ -35,21 +35,27 @@ vr::EVRInitError ControllerDevice::Activate(uint32_t objectId)
     vr::CVRPropertyHelpers* props = vr::VRProperties();
     const vr::PropertyContainerHandle_t c = props->TrackedDeviceToPropertyContainer(objectId);
     props->SetStringProperty(c, vr::Prop_ManufacturerName_String, "Oculus");
+    // Name and 3D model match the headset used last (the controllers are created before it connects).
+    const std::string& hs = m_config.headsetId;
+    const char* model = "Meta Quest Pro";
+    const char* render = "oculus_quest_pro_controller_";
+    if (hs == "quest2") { model = "Oculus Quest2"; render = "oculus_quest2_controller_"; }
+    else if (hs == "quest3" || hs == "quest3s") { model = "Meta Quest Touch Plus"; render = "oculus_quest_plus_controller_"; }
+    else if (hs == "quest") { model = "Oculus Quest"; render = "oculus_quest_controller_"; }
     props->SetStringProperty(c, vr::Prop_ModelNumber_String,
-        left ? "Meta Quest Pro (Left Controller)" : "Meta Quest Pro (Right Controller)");
+        (std::string(model) + (left ? " (Left Controller)" : " (Right Controller)")).c_str());
     props->SetStringProperty(c, vr::Prop_SerialNumber_String, m_serial.c_str());
     props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "fragments");
     props->SetStringProperty(c, vr::Prop_ControllerType_String, "oculus_touch");
     props->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{oculus}/input/touch_profile.json");
-    props->SetStringProperty(c, vr::Prop_RenderModelName_String,
-        left ? "oculus_quest_pro_controller_left" : "oculus_quest_pro_controller_right");
+    props->SetStringProperty(c, vr::Prop_RenderModelName_String, (std::string(render) + (left ? "left" : "right")).c_str());
     props->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
         left ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
     props->SetBoolProperty(c, vr::Prop_DeviceIsWireless_Bool, true);
     props->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
     props->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
     // Status-window icons: the Rift S Touch pictures from SteamVR's Oculus driver, the
-    // closest match to Quest Pro controllers (without these it draws a plain "C").
+    // closest match to Quest controllers (without these it draws a plain "C").
     const std::string icon = std::string("{oculus}/icons/rifts_") + (left ? "left" : "right") + "_controller_";
     props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String, (icon + "off.png").c_str());
     props->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String, (icon + "searching.gif").c_str());

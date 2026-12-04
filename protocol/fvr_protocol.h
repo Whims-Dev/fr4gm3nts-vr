@@ -7,10 +7,11 @@
 
 namespace fvr::proto {
 
-inline constexpr uint16_t kVersion = 9; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
-                                         // 7: color + local dimming settings, headset status (battery),
-                                         // 8: per-frame foveation centers (follows the eyes),
-                                         // 9: stream feedback (auto bitrate)
+inline constexpr uint16_t kVersion = 10; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
+                                          // 7: color + local dimming settings, headset status (battery),
+                                          // 8: per-frame foveation centers (follows the eyes),
+                                          // 9: stream feedback (auto bitrate),
+                                          // 10: StreamConfig::videoFov (the FOV the PC rendered with)
 
 inline constexpr uint16_t kDiscoveryPort = 9943; // UDP: headset broadcasts a probe, PC answers
 inline constexpr uint16_t kControlPort = 9944;   // TCP: session setup and control messages
@@ -122,10 +123,19 @@ struct EyeFov
     float angleDown;
 };
 
+// What the headset can do (Hello::caps). An older app sends 0 = unknown: show everything.
+enum HeadsetCaps : uint16_t
+{
+    CapEyeTracking = 1,
+    CapFaceTracking = 2,
+    CapLocalDimming = 4,
+    CapKnown = 0x8000, // set when the app filled the flags in
+};
+
 struct Hello
 {
     uint16_t version;
-    uint16_t reserved;
+    uint16_t caps; // HeadsetCaps
     uint32_t eyeWidth;  // recommended per-eye render size from the headset
     uint32_t eyeHeight;
     float refreshRate;  // Hz the headset display will run at
@@ -167,6 +177,9 @@ struct StreamConfig
     // both sides build that frame's foveation with MakeEyeFoveation(center, size, density).
     float foveationSize;    // fraction of each axis kept dense
     float foveationDensity; // 1 = foveation off
+    // The field of view the PC rendered this picture with (what SteamVR and the games use, which can
+    // be wider than the headset's own). The headset places the picture with this one.
+    EyeFov videoFov[2];     // [0] left, [1] right
 };
 
 // Source position -> encoded position on one axis.
@@ -396,7 +409,7 @@ static_assert(sizeof(DiscoveryAnnounce) == 74);
 static_assert(sizeof(ControlHeader) == 8);
 static_assert(sizeof(Hello) == 116);
 static_assert(sizeof(EyeFoveation) == 32);
-static_assert(sizeof(StreamConfig) == 100);
+static_assert(sizeof(StreamConfig) == 132);
 static_assert(sizeof(VideoPacketHeader) == 32);
 static_assert(sizeof(Pose) == 52);
 static_assert(sizeof(HapticPayload) == 16);

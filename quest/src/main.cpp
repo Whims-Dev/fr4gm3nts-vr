@@ -24,6 +24,7 @@
 #include <openxr/openxr_platform.h>
 
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -146,7 +147,15 @@ private:
     bool m_hasPerfSettings = false;
     bool m_hasThreadSettings = false;
     bool m_hasBatteryState = false; // XR_EXT_interaction_profile_battery_state_display
-    int m_compositorFilter = 2;     // 0 none, 1 sharpening, 2 super sampling + sharpening
+    int m_compositorFilter = DefaultCompositorFilter(); // 0 none, 1 sharpening, 2 super sampling + sharpening
+    // The Quest 2's compositor filters turn dark-area noise into white/red/blue/green dots and
+    // streaks (user-confirmed 2026-12-03, gone with them off); the Quest Pro looks right with them on.
+    static int DefaultCompositorFilter()
+    {
+        char device[PROP_VALUE_MAX] = {};
+        __system_property_get("ro.product.device", device);
+        return std::strcmp(device, "hollywood") == 0 ? 0 : 2;
+    }
     void RequestPerformance();
     double m_lastStatusTime = -1e9;
     void SendStatusIfDue();
@@ -158,6 +167,9 @@ private:
 
     // Per-eye FOV we told the PC about; frames come back rendered with exactly these.
     std::array<XrFovf, 2> m_helloFov{};
+    float m_viewSig[6] = {};      // eye x positions + left FOV last frame (see RenderFrame)
+    bool m_viewSigValid = false;
+    int m_viewStableFrames = 0;   // frames in a row they held still
     // Eye position/orientation relative to the head (constant while IPD doesn't change).
     std::array<XrPosef, 2> m_eyeFromHead{ kIdentity, kIdentity };
 
@@ -264,10 +276,10 @@ void App::CheckCaptureRequest()
     // Testing switch for the compositor's own filters (see EndFrame): a file holding
     // 0 = none, 1 = sharpening only, 2 = super sampling + sharpening (the default).
     if (m_frameCount % 180 == 0) {
-        int mode = 2;
+        int mode = DefaultCompositorFilter();
         if (FILE* f = fopen((m_captureDir + "/compositor_filter").c_str(), "r")) {
             if (fscanf(f, "%d", &mode) != 1)
-                mode = 2;
+                mode = DefaultCompositorFilter();
             fclose(f);
         }
         mode = std::clamp(mode, 0, 2);
@@ -511,6 +523,11 @@ proto::Hello App::BuildHello()
 {
     proto::Hello h{};
     h.version = proto::kVersion;
+    // Face tracking's extension is also listed on headsets without the hardware (Quest 2), so
+    // only count it together with eye tracking, which is only listed where it exists.
+    h.caps = proto::CapKnown | (m_hasEyeTracking ? proto::CapEyeTracking : 0) |
+             (m_hasEyeTracking && m_hasFaceTracking ? proto::CapFaceTracking : 0) |
+             (m_hasLocalDimming ? proto::CapLocalDimming : 0);
     h.eyeWidth = m_viewConfig[0].recommendedImageRectWidth;
     h.eyeHeight = m_viewConfig[0].recommendedImageRectHeight;
     h.refreshRate = m_refreshRate;
@@ -520,7 +537,15 @@ proto::Hello App::BuildHello()
     const XrVector3f& l = m_eyeFromHead[0].position;
     const XrVector3f& r = m_eyeFromHead[1].position;
     h.ipdMeters = std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z));
-    std::strncpy(h.deviceName, "Quest Pro (FragmentsVR)", sizeof(h.deviceName) - 1);
+    // Name it after the real headset (ro.product.device: hollywood = Quest 2, seacliff = Pro, eureka = 3).
+    char device[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.product.device", device);
+    const char* model = "Quest";
+    if (!std::strcmp(device, "hollywood")) model = "Quest 2";
+    else if (!std::strcmp(device, "seacliff")) model = "Quest Pro";
+    else if (!std::strcmp(device, "eureka")) model = "Quest 3";
+    else if (!std::strcmp(device, "stinson")) model = "Quest 3S";
+    std::snprintf(h.deviceName, sizeof(h.deviceName), "%s (FragmentsVR)", model);
     return h;
 }
 
@@ -602,6 +627,12 @@ void App::RenderFrame()
     xrLocateViews(m_session, &li, &vs, 2, &viewCount, views.data());
     for (int i = 0; i < 2; ++i)
         m_eyeFromHead[i] = views[i].pose;
+    if (m_frameCount % 270 == 0) { // every ~3 s: what the headset says its IPD is right now
+        const XrVector3f& l = views[0].pose.position;
+        const XrVector3f& r = views[1].pose.position;
+        LOGI("views: IPD %.1f mm, left fov %.1f..%.1f deg, state flags 0x%x", 1000.0f * std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z)),
+            views[0].fov.angleLeft * 57.29578f, views[0].fov.angleRight * 57.29578f, static_cast<unsigned>(vs.viewStateFlags));
+    }
 
     XrSpaceVelocity vel{ XR_TYPE_SPACE_VELOCITY };
     XrSpaceLocation head{ XR_TYPE_SPACE_LOCATION, &vel };
@@ -610,7 +641,20 @@ void App::RenderFrame()
                            (head.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
 
     // First frame with real view data: now we can introduce ourselves to the PC.
-    if (!m_netStarted && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+    // For the first seconds after launch the runtime reports a stale IPD and field of view
+    // (Quest 2: 64.9 mm, then 67.8 mm a few seconds later), and the hello saves them. Wait
+    // until eye positions and FOV hold still for a full second.
+    {
+        float sig[6] = { views[0].pose.position.x, views[1].pose.position.x, views[0].fov.angleLeft, views[0].fov.angleRight,
+            views[0].fov.angleUp, views[0].fov.angleDown };
+        bool same = m_viewSigValid;
+        for (int i = 0; i < 6 && same; ++i)
+            same = std::fabs(sig[i] - m_viewSig[i]) < (i < 2 ? 0.00005f : 0.0005f); // 0.05 mm, ~0.03 deg
+        m_viewStableFrames = same ? m_viewStableFrames + 1 : 0;
+        std::copy(sig, sig + 6, m_viewSig);
+        m_viewSigValid = true;
+    }
+    if (!m_netStarted && m_viewStableFrames >= 90 && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
         for (int i = 0; i < 2; ++i)
             m_helloFov[i] = views[i].fov;
         m_net.SetAudioHandler([this](const proto::AudioPacketHeader& h, const int16_t* samples) {
@@ -813,7 +857,13 @@ void App::RenderFrame()
             if (m_haveVideo) {
                 // Exactly the view the PC rendered: its head pose and the FOV we gave it.
                 pv.pose = Compose(m_videoHeadPose, m_eyeFromHead[eye]);
-                pv.fov = m_helloFov[eye];
+                // The field of view the PC rendered with (SteamVR keeps the one it started with, which
+                // can differ from this headset's own), so the picture lands where the PC drew it.
+                const proto::EyeFov& vf = cfg.videoFov[eye];
+                if (haveCfg && vf.angleRight > vf.angleLeft && vf.angleUp > vf.angleDown)
+                    pv.fov = { vf.angleLeft, vf.angleRight, vf.angleUp, vf.angleDown };
+                else
+                    pv.fov = m_helloFov[eye];
             } else {
                 pv.pose = Compose(head.pose, m_eyeFromHead[eye]);
                 pv.fov = views[eye].fov;

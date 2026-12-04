@@ -3,6 +3,7 @@
 #include "config.h"
 #include "log.h"
 
+#include <fvr_protocol.h>
 #include <openvr_driver.h>
 
 #include <algorithm>
@@ -19,9 +20,9 @@ const SettingInfo kSettings[] = {
     { Setting::GameVolume, "gameVolume", "Audio", "Game volume", "%", SettingInfo::Int, 0.0f, 200.0f, 100.0f, true,
       "Volume of game sound in the headset, on top of SteamVR's own volume." },
 
-    // 200 Mbps is about the most the Quest Pro decodes at 3264x1728@90 without falling behind.
+    // 200 Mbps is about the most a Quest Pro decodes at 3264x1728@90 without falling behind.
     { Setting::BitrateMbps, "bitrateMbps", "Picture", "Bitrate", "Mbps", SettingInfo::Int, 30.0f, 200.0f, 150.0f, true,
-      "More bits = sharper image in motion. Above ~150 the Quest Pro decoder and Wi-Fi start to struggle. With auto bitrate on, this is the most it uses." },
+      "More bits = sharper image in motion. Above ~150 the headset's decoder and Wi-Fi start to struggle. With auto bitrate on, this is the most it uses." },
     { Setting::AutoBitrate, "autoBitrate", "Picture", "Auto bitrate", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, true,
       "Drops the bitrate for a moment when Wi-Fi starts losing video, instead of stuttering or showing broken blocks, then climbs back." },
     { Setting::Sharpening, "sharpening", "Picture", "Sharpening", "", SettingInfo::Float, 0.0f, 1.0f, 0.25f, true,
@@ -40,14 +41,14 @@ const SettingInfo kSettings[] = {
     { Setting::ShowPreviewWindow, "showPreviewWindow", "Picture", "PC preview window (uses ~45 MB VRAM)", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, false,
       "A desktop window mirroring the stream. Useful for debugging, otherwise wasted VRAM." },
     { Setting::FollowEyes, "followEyes", "Picture", "Sharp area follows your eyes", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, true,
-      "Uses Quest Pro eye tracking to put the sharpest part of the picture wherever you look. Off: always the lens center." },
+      "Uses eye tracking to put the sharpest part of the picture wherever you look. Off: always the lens center." },
     { Setting::FollowDistanceDeg, "followDistanceDeg", "Picture", "Eye follow distance", "deg", SettingInfo::Float, 2.0f, 15.0f, 10.0f, true,
       "How far you look from the sharp area's center before it moves to you. Lower follows sooner but moves more often (costs a little quality each move)." },
     { Setting::ShowFovea, "showFovea", "Picture", "Show the sharp area (debug)", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, true,
       "Draws the sharp area's edge in cyan and a magenta circle at its center, right in the headset view." },
 
     { Setting::LocalDimming, "localDimming", "Display", "Local dimming", "Auto/On/Off", SettingInfo::Choice, 0.0f, 2.0f, 0.0f, true,
-      "Quest Pro's zone backlight: deeper blacks, but dark games can get much darker. Auto leaves it to the headset." },
+      "The headset's zone backlight: deeper blacks, but dark games can get much darker. Auto leaves it to the headset." },
     { Setting::Gamma, "gamma", "Display", "Gamma", "", SettingInfo::Float, 0.5f, 2.0f, 1.0f, true,
       "Above 1 lifts dark areas without washing out bright ones. Good for dark games." },
     { Setting::Brightness, "brightness", "Display", "Brightness", "", SettingInfo::Float, -0.3f, 0.3f, 0.0f, true,
@@ -77,7 +78,7 @@ const SettingInfo kSettings[] = {
       "Games often send pulses too short for the Quest's motors to feel. Each is stretched to at least this long." },
 
     { Setting::VrchatFaceOsc, "vrchatFaceOsc", "Face & eyes", "Send eye + face tracking to VRChat", "", SettingInfo::Bool, 0.0f, 1.0f, 1.0f, true,
-      "Send Quest Pro eye and face tracking to VRChat. Turn off if BoltOn or VRCFaceTracking already does." },
+      "Send the headset's eye and face tracking to VRChat. Turn off if BoltOn or VRCFaceTracking already does." },
     { Setting::VrchatOscPort, "vrchatOscPort", "Face & eyes", "VRChat OSC port", "", SettingInfo::Int, 1024.0f, 65535.0f, 9000.0f, true,
       "Where VRChat listens for OSC. 9000 unless you changed it in VRChat." },
 };
@@ -135,6 +136,11 @@ const SettingInfo& LiveSettings::Info(Setting s)
 
 void LiveSettings::Load()
 {
+    // What the headset used last could do, so the panel is right before it connects.
+    vr::EVRSettingsError capsErr = vr::VRSettingsError_None;
+    const int32_t lastCaps = vr::VRSettings()->GetInt32(kSettingsSection, "lastHeadsetCaps", &capsErr);
+    if (capsErr == vr::VRSettingsError_None)
+        m_caps = static_cast<uint16_t>(lastCaps);
     for (const SettingInfo& s : kSettings) {
         m_values[static_cast<int>(s.id)] = ReadStored(s);
         m_startup[static_cast<int>(s.id)] = m_values[static_cast<int>(s.id)];
@@ -178,11 +184,29 @@ std::string LiveSettings::Set(const std::string& key, float value)
     return {};
 }
 
+bool LiveSettings::Visible(Setting s) const
+{
+    const uint16_t caps = m_caps;
+    if (!(caps & proto::CapKnown))
+        return true;
+    const bool eyes = caps & proto::CapEyeTracking, face = caps & proto::CapFaceTracking;
+    switch (s) {
+    case Setting::FollowEyes:
+    case Setting::FollowDistanceDeg: return eyes;
+    case Setting::VrchatFaceOsc:
+    case Setting::VrchatOscPort: return eyes || face;
+    case Setting::LocalDimming: return caps & proto::CapLocalDimming;
+    default: return true;
+    }
+}
+
 std::string LiveSettings::Describe() const
 {
     std::string out;
     char line[512];
     for (const SettingInfo& s : kSettings) {
+        if (!Visible(s.id))
+            continue;
         const bool pending = !s.live && Get(s.id) != m_startup[static_cast<int>(s.id)];
         snprintf(line, sizeof(line), "%s|%s|%s|%s|%s|%g|%g|%g|%d|%g|%s|%d\n", s.key, s.group, s.label, s.unit,
             s.kind == SettingInfo::Float ? "float" : s.kind == SettingInfo::Int ? "int" : s.kind == SettingInfo::Bool ? "bool" : "choice",

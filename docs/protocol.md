@@ -1,4 +1,4 @@
-# FragmentsVR protocol (version 9)
+# FragmentsVR protocol (version 10)
 
 The byte layout lives in [`protocol/fvr_protocol.h`](../protocol/fvr_protocol.h), which both the
 PC driver and the Quest app compile. This page explains the flow. All values are
@@ -24,7 +24,12 @@ The PC (inside SteamVR's `vrserver.exe`) listens on all three. Windows Firewall 
 2. **Open the session.** The headset connects over TCP and sends `Hello`: per-eye
    resolution, refresh rate, the exact FOV of each eye, and IPD. The PC applies these to
    the SteamVR headset and replies with `StreamConfig` (frame size, codec, fps, bitrate,
-   foveation), then `HeadsetSettings`.
+   foveation, and the FOV of the video, `videoFov`), then `HeadsetSettings`.
+   `Hello` also carries `caps`, flags for what the headset has (eye tracking, face tracking,
+   local dimming; `CapKnown` set, 0 means an old app, so the PC shows everything). The PC
+   saves each headset's display per model and starts SteamVR with the union of them, so a
+   headset whose view fits inside needs no restart; the Quest draws the layer with `videoFov`.
+   The headset waits ~1.5 s for its reported IPD/FOV to stop changing before sending Hello.
 3. **Start tracking.** The headset sends a `TrackingPacket` (head + both controllers) to
    UDP 9945 every display frame. The first one tells the PC where to send video and
    audio. Packets from any IP other than the control client's are ignored.

@@ -86,7 +86,14 @@ public:
 
     static const SettingInfo& Info(Setting s);
 
+    // What the connected headset can do (proto::HeadsetCaps; 0 = not known yet: show everything).
+    // Settings that need hardware it lacks are left out of Describe().
+    void SetHeadsetCaps(uint16_t caps) { m_caps = caps; }
+    uint16_t HeadsetCaps() const { return m_caps; }
+
 private:
+    bool Visible(Setting s) const;
+    std::atomic<uint16_t> m_caps{ 0 };
     std::atomic<float> m_values[static_cast<int>(Setting::Count)] = {};
     float m_startup[static_cast<int>(Setting::Count)] = {}; // as loaded when SteamVR started
     std::mutex m_listenerMutex;

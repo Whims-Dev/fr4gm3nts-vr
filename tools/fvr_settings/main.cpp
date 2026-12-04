@@ -907,6 +907,18 @@ struct Ui
 
 const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Face & eyes", "Watch", "Add-ons" };
 
+// The driver leaves eye/face settings out when the headset has no such tracking (Quest 2, 3).
+// No settings yet (driver not reachable) or the demo: show everything.
+bool HasFaceEyes(const DriverLink& link)
+{
+    if (link.settings.empty())
+        return true;
+    for (const SettingRow& r : link.settings)
+        if (r.key == "vrchatFaceOsc")
+            return true;
+    return false;
+}
+
 ImVec4 Mix(const ImVec4& a, const ImVec4& b, float t)
 {
     return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
@@ -1841,8 +1853,10 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
     StatCard("trk", "HEAD TRACKING", v, "Hz", link.StatF("trackingHz") > 60 ? col::Accent : col::Line, cardW, &ui.history["trackingHz"]);
     ImGui::SameLine(0, gap);
     DualCard("aud", "AUDIO", "Game sound", link.StatB("gameAudio"), "Mic", link.StatB("mic"), "live", "quiet", cardW);
-    ImGui::SameLine(0, gap);
-    DualCard("face", "FACE & EYES", "Eyes", link.StatB("eyes"), "Face", link.StatB("face"), "tracking", "off", cardW);
+    if (HasFaceEyes(link)) {
+        ImGui::SameLine(0, gap);
+        DualCard("face", "FACE & EYES", "Eyes", link.StatB("eyes"), "Face", link.StatB("face"), "tracking", "off", cardW);
+    }
 
     ImGui::Dummy(ImVec2(0, 8 * S()));
     if (GhostButton("Open VR View")) {
@@ -2341,7 +2355,13 @@ void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float contentW)
     if (pending > 0) {
         bar("##restart", col::Accent2, std::min(contentW, 760 * S()));
         char t[96];
-        snprintf(t, sizeof(t), pending == 1 ? "1 change needs a SteamVR restart" : "%d changes need a SteamVR restart", pending);
+        bool displayOnly = pending == 1;
+        for (const SettingRow& r : link.settings)
+            displayOnly = displayOnly && (!r.pending || r.key == "headsetDisplay");
+        if (displayOnly)
+            snprintf(t, sizeof(t), "Restart SteamVR to fill this headset's whole view");
+        else
+            snprintf(t, sizeof(t), pending == 1 ? "1 change needs a SteamVR restart" : "%d changes need a SteamVR restart", pending);
         const bool confirming = ImGui::GetTime() < ui.confirmUntil;
         if (ui.restarting) {
             row("Restarting SteamVR... your headset reconnects by itself", col::Accent, "...");
@@ -3646,7 +3666,13 @@ void DrawPanel(DriverLink& link, Ui& ui)
     ImGui::SetCursorPos(ImVec2(28 * k, 118 * k));
     Text(g_fonts.semibold, g_fonts.base * 0.66f, col::Dim, "MENU");
     ImGui::SetCursorPos(ImVec2(14 * k, 146 * k));
+    const bool faceEyes = HasFaceEyes(link);
     for (int i = 0; i < IM_ARRAYSIZE(kPages); ++i) {
+        if (!faceEyes && std::strcmp(kPages[i], "Face & eyes") == 0) {
+            if (ui.page == i)
+                ui.page = 0; // was open when the headset changed
+            continue;
+        }
         const bool selected = ui.page == i;
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const ImVec2 size(sideW - 28 * k, 50 * k);
