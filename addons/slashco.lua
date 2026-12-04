@@ -27,12 +27,14 @@ addon = {
     version = "1.7",
 }
 
+local CLOCK_DELAY = 3.5    -- seconds from "Initializing Slashers." to the game's own clock starting (measured by eye in game)
 local SHOW_FINAL_FOR = 60 -- seconds the result stays up after a round
 
 local GREY = "#9AA3B5"
 local CYAN = "#5CE0EB"
 local GOLD = "#F5BE4F"
 local RED = "#F26B6B"
+local ORANGE = "#F5A04A"
 local SHOW_CHANGE_FOR = 4 -- seconds a hit or heal shows next to your health
 
 local in_slashco = false
@@ -191,7 +193,7 @@ function on_vrchat_log(message, time)
         -- The slasher being placed, ~3 s after setup: that's when SlashCo's own round clock
         -- starts (checked in game against its clock).
         if time - setup_at <= 15 then
-            round_start = time
+            round_start = time + CLOCK_DELAY
         end
         starting = false
         return
@@ -227,9 +229,12 @@ function on_update()
             { text = fvr.format_duration(round_end - round_start) .. plus, size = 2.6, color = CYAN },
         }
     else
+        local elapsed = starting and 0 or math.max(0, fvr.time() - round_start)
+        -- Orange from 20 minutes, red from 25.
+        local tint = elapsed >= 25 * 60 and RED or (elapsed >= 20 * 60 and ORANGE or nil)
         lines = {
             { text = joined_late and "Since you joined" or "SlashCo round", size = 0.75, style = "label" },
-            { text = fvr.format_duration(starting and 0 or math.max(0, fvr.time() - round_start)) .. plus, size = 2.6 },
+            { text = fvr.format_duration(elapsed) .. plus, size = 2.6, color = tint },
         }
     end
     if heli_at and not round_end then
