@@ -1213,9 +1213,10 @@ void DrawQuestStep()
     if (hint && inst != Phase::Failed) {
         Text(g_fonts.semibold, 14, kLeft + 4, y, kAmber,
              "Put the headset on and choose Allow on the \"Allow USB debugging?\" prompt.", kContentW - 8);
-        Text(g_fonts.regular, 13, kLeft + 4, y + 20, kBody,
-             "It only appears while the headset is awake and the cable is plugged in.", kContentW - 8);
-        y += 44;
+        if (!g.helpOpen)
+            Text(g_fonts.regular, 13, kLeft + 4, y + 20, kBody,
+                 "It only appears while the headset is awake and the cable is plugged in.", kContentW - 8);
+        y += g.helpOpen ? 26 : 44;
     }
     Text(g_fonts.regular, 13, kLeft + 4, y, kBody, "Headset not showing up?");
     ImVec2 ts = TextSize(g_fonts.regular, 13, "Headset not showing up? ");
@@ -1230,15 +1231,15 @@ void DrawQuestStep()
     if (g.helpOpen) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         static const char* steps[] = {
-            "1. On your phone, open the Meta Horizon app.",
-            "2. Tap Menu, then Devices.",
-            "3. Tap your headset in the list and wait until it says Connected.",
-            "4. Tap Headset settings, then Developer mode, and turn it on. If it asks you to set up a developer account, follow the prompts (it is free).",
-            "5. Restart the headset if it asks you to.",
+            "1. Install the Meta Horizon app on your phone and sign in with the same Meta account as the headset.",
+            "2. Pair the headset (skip this if it already says Connected): tap Menu, then Devices, then Pair new headset, and pick your model. The app asks for a 5-digit pairing code.",
+            "3. Code not showing on the headset? Put it on, open Settings and look in About (it may be under System). The pairing code is listed there and never changes.",
+            "4. Tap your headset in the Devices list and wait until it says Connected.",
+            "5. Tap Headset settings, then Developer mode, and turn it on (it may ask you to set up a free developer account). Restart the headset if it asks.",
             "6. Plug the headset into this PC with a USB cable.",
             "7. Put the headset on and keep it awake and active (not in standby), or the USB debugging prompt will not appear. Then choose Allow, and tick \"Always allow from this computer\" so it does not ask again.",
         };
-        const float wrap = kContentW - 36, gap = 7;
+        const float wrap = kContentW - 36, gap = 5;
         float total = 0;
         for (const char* line : steps)
             total += TextSize(g_fonts.regular, 13, line, wrap).y / g_k + gap;
