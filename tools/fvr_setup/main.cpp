@@ -1164,6 +1164,7 @@ void DrawQuestStep()
     Phase inst = q.install;
     Card(kLeft, 112, kContentW, 140);
     int level;
+    bool hint = false; // nothing found yet: say plainly that the headset itself has to approve this PC
     std::string title, sub;
     if (inst == Phase::Ok) {
         level = 0;
@@ -1192,6 +1193,7 @@ void DrawQuestStep()
         level = 1;
         title = scanned ? "No Quest found yet" : "Looking for your Quest...";
         sub = "Plug it in with a USB cable. If Windows asks about adb.exe, choose Allow access.";
+        hint = true;
     }
     Icon(kLeft + 28, 112 + 32, level);
     TwoLine(kLeft + 52, 112 + 33, title.c_str(), sub.c_str());
@@ -1208,6 +1210,13 @@ void DrawQuestStep()
         Text(g_fonts.regular, 13, kLeft + 4, 266, kAmber, message.c_str(), kContentW - 8);
 
     float y = inst == Phase::Failed ? 304.0f : 270.0f;
+    if (hint && inst != Phase::Failed) {
+        Text(g_fonts.semibold, 14, kLeft + 4, y, kAmber,
+             "Put the headset on and choose Allow on the \"Allow USB debugging?\" prompt.", kContentW - 8);
+        Text(g_fonts.regular, 13, kLeft + 4, y + 20, kBody,
+             "It only appears while the headset is awake and the cable is plugged in.", kContentW - 8);
+        y += 44;
+    }
     Text(g_fonts.regular, 13, kLeft + 4, y, kBody, "Headset not showing up?");
     ImVec2 ts = TextSize(g_fonts.regular, 13, "Headset not showing up? ");
     const char* link = g.helpOpen ? "Hide the steps" : "How to turn on developer mode";
