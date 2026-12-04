@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FragmentsVR setup</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;font-family:"Segoe UI",system-ui,sans-serif}
+button{font-family:inherit;cursor:pointer}
+button:focus-visible{outline:2px solid #4fd8e0;outline-offset:2px}
+a{color:#4fd8e0}
+</style>
+</helmet>
+<div style="width:980px;height:620px;box-sizing:border-box;display:flex;border-radius:12px;overflow:hidden;color:#e8ebf3;font-size:14px;border:1px solid rgba(255,255,255,.1);background:radial-gradient(ellipse 70% 60% at 100% 0%,rgba(40,150,150,.30),transparent 60%),radial-gradient(ellipse 60% 50% at 0% 100%,rgba(170,60,200,.22),transparent 60%),radial-gradient(ellipse 50% 40% at 70% 110%,rgba(120,50,170,.18),transparent 70%),#0a0d16">
+
+<div style="width:230px;flex:none;box-sizing:border-box;padding:22px 12px;background:linear-gradient(180deg,rgba(6,9,16,.92),rgba(8,10,20,.82));border-right:1px solid rgba(255,255,255,.07);display:flex;flex-direction:column">
+<div style="display:flex;align-items:center;gap:10px;margin:0 8px 28px">
+<div style="width:38px;height:38px;border-radius:7px;background:linear-gradient(135deg,#222a40,#0e1220);display:flex;align-items:center;justify-content:center;font-style:italic;font-weight:600;font-size:20px;color:#fff;box-shadow:0 0 16px rgba(179,107,224,.55),0 0 4px rgba(79,216,224,.6),inset 0 0 0 1px rgba(255,255,255,.12);text-shadow:-1px 0 #4fd8e0,1px 0 #e060c0">f</div>
+<div style="font-weight:600;font-size:16px;text-shadow:-1px 0 rgba(79,216,224,.55),1px 0 rgba(224,96,192,.55)">FragmentsVR<div style="font-size:11px;color:#8a93a8;font-weight:400;text-shadow:none">Setup</div></div>
+</div>
+<div style="font-size:11px;letter-spacing:.06em;color:#8a93a8;margin:0 10px 8px">STEPS</div>
+<sc-for list="{{steps}}" as="st" hint-placeholder-count="4">
+<div style="display:flex;align-items:center;gap:12px;padding:11px 12px;margin-bottom:2px;border-left:3px solid {{st.edge}};background:{{st.bg}};color:{{st.color}}">
+<div style="width:24px;height:24px;border-radius:50%;box-sizing:border-box;border:1.5px solid {{st.ring}};background:{{st.fill}};display:flex;align-items:center;justify-content:center;font-size:12px;color:{{st.color}}">
+<sc-if value="{{ st.done }}" hint-placeholder-val="{{ false }}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#4fd8e0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg></sc-if>
+<sc-if value="{{ st.pending }}" hint-placeholder-val="{{ true }}"><span>{{st.num}}</span></sc-if>
+</div>
+<span>{{st.name}}</span>
+</div>
+</sc-for>
+<div style="margin-top:auto;font-size:11px;color:#7d869a;padding:0 10px">v0.1.0</div>
+</div>
+
+<div style="flex:1;min-width:0;box-sizing:border-box;padding:30px 36px 22px;display:flex;flex-direction:column">
+<h1 style="margin:0 0 4px;font-size:30px;font-weight:600;color:#fff;text-shadow:-1px 0 rgba(79,216,224,.6),1px 0 rgba(224,96,192,.6),0 0 18px rgba(179,107,224,.35)">{{title}}</h1>
+<p style="margin:0 0 20px;color:#9aa3b8;font-size:14px">{{subtitle}}</p>
+
+<sc-if value="{{ s0 }}" hint-placeholder-val="{{ true }}">
+<div style="background:linear-gradient(135deg,rgba(24,30,50,.92),rgba(14,18,32,.92));border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:0 18px;box-shadow:0 8px 24px -12px rgba(0,0,0,.6)">
+<sc-for list="{{checks}}" as="c" hint-placeholder-count="4">
+<div style="display:flex;align-items:center;gap:14px;padding:15px 0;border-top:{{c.border}}">
+<sc-if value="{{ c.ok }}" hint-placeholder-val="{{ true }}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4fd88f" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-label="Passed" role="img"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/></svg></sc-if>
+<sc-if value="{{ c.warn }}" hint-placeholder-val="{{ false }}"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f0c060" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-label="Tip" role="img"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg></sc-if>
+<div style="flex:1;font-weight:500">{{c.name}}</div>
+<div style="color:#8a93a8;font-size:13px">{{c.val}}</div>
+</div>
+</sc-for>
+</div>
+<div style="margin-top:14px"><button onClick="{{ rescan }}" style="background:linear-gradient(180deg,#1b2136,#131828);border:1px solid rgba(255,255,255,.16);color:#e8ebf3;border-radius:8px;padding:10px 18px;font-size:14px">{{rescanLabel}}</button></div>
+</sc-if>
+
+<sc-if value="{{ s1 }}" hint-placeholder-val="{{ false }}">
+<div style="background:linear-gradient(135deg,rgba(24,30,50,.92),rgba(14,18,32,.92));border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:0 18px">
+<sc-for list="{{opts}}" as="r" hint-placeholder-count="3">
+<div style="display:flex;align-items:center;gap:14px;padding:14px 0;border-top:{{r.border}}">
+<div style="flex:1"><div style="font-weight:500">{{r.title}}</div><div style="font-size:12px;color:#8a93a8;margin-top:2px">{{r.sub}}</div></div>
+<button onClick="{{ r.toggle }}" role="switch" aria-checked="{{ r.on }}" aria-label="{{r.title}}" style="position:relative;width:44px;height:44px;flex:none;background:none;border:0;padding:0;cursor:{{r.cur}};opacity:{{r.opacity}}">
+<span style="position:absolute;left:0;top:11px;width:44px;height:22px;border-radius:11px;background:{{r.bg}};box-shadow:{{r.glow}}"></span>
+<span style="position:absolute;top:14px;left:{{r.left}};width:16px;height:16px;border-radius:50%;background:#e8ebf3;margin-left:3px"></span>
+</button>
+</div>
+</sc-for>
+</div>
+<div style="margin-top:12px;background:linear-gradient(135deg,rgba(24,30,50,.92),rgba(14,18,32,.92));border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:14px 18px;display:flex;align-items:center;gap:14px">
+<div style="flex:1;min-width:0"><div style="font-weight:500">Install folder</div><div style="font-size:12px;color:#8a93a8;margin-top:2px">{{folder}}</div></div>
+<button onClick="{{ changeFolder }}" style="background:linear-gradient(180deg,#1b2136,#131828);border:1px solid rgba(255,255,255,.16);color:#e8ebf3;border-radius:8px;padding:10px 18px;font-size:14px">Change</button>
+</div>
+<p style="margin:12px 4px 0;font-size:12px;color:#8a93a8">Add-ons like SlashCo, VRChat and SlimeVR are in the panel's Add-ons page after install.</p>
+</sc-if>
+
+<sc-if value="{{ s2 }}" hint-placeholder-val="{{ false }}">
+<sc-if value="{{ showQuest }}" hint-placeholder-val="{{ true }}">
+<div style="background:linear-gradient(135deg,rgba(24,30,50,.92),rgba(14,18,32,.92));border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:0 18px">
+<div style="display:flex;align-items:center;gap:14px;padding:15px 0">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4fd88f" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-label="Found" role="img"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/></svg>
+<div style="flex:1"><div style="font-weight:500">Quest Pro found</div><div style="font-size:12px;color:#8a93a8;margin-top:2px">Put the headset on and choose Allow USB debugging.</div></div>
+</div>
+<div style="padding:15px 0;border-top:1px solid rgba(255,255,255,.07)">
+<div style="display:flex;justify-content:space-between;margin-bottom:10px"><span style="font-weight:500">{{qTitle}}</span><span style="color:#8a93a8;font-size:13px">{{qPct}}</span></div>
+<div style="height:8px;border-radius:4px;background:#1b2030;overflow:hidden"><div style="height:100%;width:{{qWidth}};background:linear-gradient(90deg,#4fd8e0,#b36be0);box-shadow:0 0 10px rgba(179,107,224,.7)"></div></div>
+</div>
+</div>
+<div style="margin:14px 4px 0;font-size:13px;color:#9aa3b8">Headset not showing up? <a href="#help" onClick="{{ toggleHelp }}">{{helpLabel}}</a></div>
+<sc-if value="{{ help }}" hint-placeholder-val="{{ false }}">
+<div style="margin-top:10px;background:rgba(79,216,224,.06);border:1px solid rgba(79,216,224,.25);border-radius:12px;padding:14px 18px;font-size:13px;line-height:1.6;color:#c4cbdc">
+1. In the Meta Horizon app, open Menu, then Devices, then Headset settings.<br>
+2. Turn on Developer mode.<br>
+3. Plug the headset into your PC with a USB cable.<br>
+4. Put the headset on and choose Allow.
+</div>
+</sc-if>
+</sc-if>
+</sc-if>
+
+<sc-if value="{{ s3 }}" hint-placeholder-val="{{ false }}">
+<div style="background:linear-gradient(135deg,rgba(24,30,50,.92),rgba(14,18,32,.92));border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:0 18px">
+<sc-for list="{{fin}}" as="r" hint-placeholder-count="2">
+<div style="display:flex;align-items:center;gap:14px;padding:14px 0;border-top:{{r.border}}">
+<div style="flex:1"><div style="font-weight:500">{{r.title}}</div><div style="font-size:12px;color:#8a93a8;margin-top:2px">{{r.sub}}</div></div>
+<button onClick="{{ r.toggle }}" role="switch" aria-checked="{{ r.on }}" aria-label="{{r.title}}" style="position:relative;width:44px;height:44px;flex:none;background:none;border:0;padding:0">
+<span style="position:absolute;left:0;top:11px;width:44px;height:22px;border-radius:11px;background:{{r.bg}};box-shadow:{{r.glow}}"></span>
+<span style="position:absolute;top:14px;left:{{r.left}};width:16px;height:16px;border-radius:50%;background:#e8ebf3;margin-left:3px"></span>
+</button>
+</div>
+</sc-for>
+</div>
+</sc-if>
+
+<sc-if value="{{ s4 }}" hint-placeholder-val="{{ false }}">
+<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:10px">
+<svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="#4fd88f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="filter:drop-shadow(0 0 8px rgba(79,216,143,.6))"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/></svg>
+<div style="font-size:20px;font-weight:600">{{doneLine}}</div>
+<div style="color:#9aa3b8;max-width:420px">{{doneSub}}</div>
+<button onClick="{{ restart }}" style="margin-top:10px;background:linear-gradient(180deg,#1b2136,#131828);border:1px solid rgba(255,255,255,.16);color:#e8ebf3;border-radius:8px;padding:10px 18px;font-size:14px">Run the mockup again</button>
+</div>
+</sc-if>
+
+<div style="margin-top:auto;display:flex;justify-content:flex-end;gap:10px;padding-top:16px">
+<sc-if value="{{ showBack }}" hint-placeholder-val="{{ false }}"><button onClick="{{ back }}" style="background:linear-gradient(180deg,#1b2136,#131828);border:1px solid rgba(255,255,255,.16);color:#e8ebf3;border-radius:8px;padding:11px 24px;font-size:14px">Back</button></sc-if>
+<sc-if value="{{ showNext }}" hint-placeholder-val="{{ true }}"><button onClick="{{ next }}" style="background:linear-gradient(90deg,#27b8c4,#7d5ad8 60%,#b05ad0);border:0;color:#fff;border-radius:8px;padding:11px 28px;font-size:14px;font-weight:600;box-shadow:0 0 16px rgba(125,90,216,.5)">{{nextLabel}}</button></sc-if>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":980,"height":620}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { step: 0, scanning: false, help: false, qstate: 'idle', pct: 0, folderIdx: 0, tg: { quest: true, panel: false, restart: true, open: true } };
+  }
+  componentWillUnmount() { clearInterval(this._t); clearTimeout(this._s); }
+  tog(k) { this.setState({ tg: { ...this.state.tg, [k]: !this.state.tg[k] } }); }
+  startInstall() {
+    if (this.state.qstate !== 'idle') return;
+    this.setState({ qstate: 'installing', pct: 0 });
+    this._t = setInterval(() => {
+      const p = Math.min(100, this.state.pct + 7);
+      this.setState({ pct: p, qstate: p >= 100 ? 'done' : 'installing' });
+      if (p >= 100) clearInterval(this._t);
+    }, 180);
+  }
+  renderVals() {
+    const s = this.state;
+    const folders = ['C:\\Program Files\\FragmentsVR', 'D:\\Games\\FragmentsVR', 'O:\\Apps\\FragmentsVR'];
+    const names = ['Your PC', 'Install', 'Your Quest', 'Done'];
+    const steps = names.map((name, i) => {
+      const on = i === s.step, done = i < s.step || s.step === 4;
+      return {
+        name, num: i + 1, done, pending: !done,
+        edge: on ? '#4fd8e0' : 'transparent',
+        bg: on ? 'linear-gradient(90deg,rgba(79,216,224,.22),rgba(179,107,224,.06) 70%,transparent)' : 'transparent',
+        color: on ? '#ffffff' : '#9aa3b8',
+        ring: on || done ? '#4fd8e0' : '#4a5268',
+        fill: on ? 'rgba(79,216,224,.15)' : 'transparent'
+      };
+    });
+    const base = [
+      { name: 'Windows 11', val: 'Build 26200', ok: true },
+      { name: 'NVIDIA GPU with NVENC', val: 'GeForce RTX 2060 SUPER', ok: true },
+      { name: 'SteamVR', val: 'O:\\Program Files\\Steam', ok: true },
+      { name: 'Wi-Fi band', val: 'Use 5 or 6 GHz for the best picture', ok: false }
+    ];
+    const checks = base.map((c, i) => ({
+      name: c.name, val: s.scanning ? 'Checking...' : c.val,
+      ok: !s.scanning && c.ok, warn: !s.scanning && !c.ok,
+      border: i === 0 ? '0' : '1px solid rgba(255,255,255,.07)'
+    }));
+    const row = (key, title, sub, locked, i) => {
+      const on = locked || s.tg[key];
+      return {
+        title, sub, on, border: i === 0 ? '0' : '1px solid rgba(255,255,255,.07)',
+        bg: on ? 'linear-gradient(90deg,#4fd8e0,#b36be0)' : '#2a3042',
+        glow: on ? '0 0 10px rgba(120,160,230,.45)' : 'none',
+        left: on ? '20px' : '0px',
+        opacity: locked ? '0.55' : '1', cur: locked ? 'default' : 'pointer',
+        toggle: () => { if (!locked) this.tog(key); }
+      };
+    };
+    const opts = [
+      row('driver', 'SteamVR driver and settings panel', 'Required. About 24 MB.', true, 0),
+      row('quest', 'Quest app', 'Required. Installed on your headset in the next step.', true, 1),
+      row('panel', 'Open the panel when SteamVR starts', 'Adds a SteamVR dashboard tab.', false, 2)
+    ];
+    const fin = [
+      row('restart', 'Restart SteamVR now', 'Closes it first so nothing is lost.', false, 0),
+      row('open', 'Open the settings panel', 'Try Find the best settings for my setup.', false, 1)
+    ];
+    const titles = [
+      ['Your PC', 'We checked everything FragmentsVR needs.'],
+      ['Install', 'Pick what to install. You can change this later in the panel.'],
+      ['Your Quest', 'Plug it in with a USB cable and put the headset on.'],
+      ['Done', 'FragmentsVR is installed.'],
+      ['All set', '']
+    ];
+    const skipQuest = false;
+    let nextLabel = 'Next', next = () => this.setState({ step: s.step + 1 });
+    if (s.step === 2 && !skipQuest) {
+      if (s.qstate === 'idle') { nextLabel = 'Install on Quest'; next = () => this.startInstall(); }
+      else if (s.qstate === 'installing') { nextLabel = 'Installing...'; next = () => {}; }
+    }
+    if (s.step === 3) { nextLabel = 'Finish'; }
+    const qTitle = s.qstate === 'idle' ? 'Ready to install FragmentsVR.apk' : (s.qstate === 'installing' ? 'Installing FragmentsVR.apk' : 'Installed on Quest Pro');
+    const doneLine = s.tg.restart ? 'SteamVR is restarting' : 'Setup is finished';
+    const doneSub = s.tg.restart ? 'Open FragmentsVR on your Quest when SteamVR is back.' : 'Restart SteamVR yourself, then open FragmentsVR on your Quest.';
+    return {
+      steps, checks, opts, fin,
+      title: titles[s.step][0], subtitle: titles[s.step][1],
+      s0: s.step === 0, s1: s.step === 1, s2: s.step === 2, s3: s.step === 3, s4: s.step === 4,
+      rescanLabel: s.scanning ? 'Checking...' : 'Check again',
+      rescan: () => { if (s.scanning) return; this.setState({ scanning: true }); this._s = setTimeout(() => this.setState({ scanning: false }), 1100); },
+      folder: folders[s.folderIdx],
+      changeFolder: () => this.setState({ folderIdx: (s.folderIdx + 1) % folders.length }),
+      skipQuest, showQuest: !skipQuest,
+      qTitle, qPct: s.qstate === 'idle' ? '' : s.pct + '%', qWidth: s.pct + '%',
+      help: s.help, helpLabel: s.help ? 'Hide the steps' : 'How to turn on developer mode',
+      toggleHelp: (e) => { if (e && e.preventDefault) e.preventDefault(); this.setState({ help: !s.help }); },
+      showBack: s.step > 0 && s.step < 4 && s.qstate !== 'installing',
+      back: () => this.setState({ step: s.step - 1 }),
+      showNext: s.step < 4,
+      nextLabel, next: s.step === 3 ? () => this.setState({ step: 4 }) : next,
+      doneLine, doneSub,
+      restart: () => { clearInterval(this._t); this.setState({ step: 0, qstate: 'idle', pct: 0, help: false }); }
+    };
+  }
+}
+</script>
+</body>
+</html>
