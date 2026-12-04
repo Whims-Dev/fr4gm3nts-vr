@@ -21,7 +21,8 @@ Steam overlay (including in-VR store purchases) work as usual.
   curl (skeletal input) from the touch sensors
 - Game audio to the headset and the headset mic back to the PC, through Steam's virtual audio devices
 - Quest Pro eye and face tracking to VRChat over OSC
-- Display controls: local dimming, gamma, brightness, contrast, saturation
+- Display controls: local dimming, gamma, brightness, contrast, saturation, and the headset's own
+  picture filter (off, sharpening, or sharpening + super sampling)
 - Headset battery in SteamVR and the panel
 - Headset-aware: Quest Pro and Quest 2 tested (Quest 3/3S should work, untested). The panel hides eye/face
   settings on headsets without them, and switching headsets needs no SteamVR restart (the driver starts
@@ -32,9 +33,26 @@ Steam overlay (including in-VR store purchases) work as usual.
   place by grabbing it (see [`addons/README.md`](addons/README.md)); includes a SlashCo
   round timer with the round's special items
 
-## Requirements
+## Install
 
-- Windows, SteamVR, an NVIDIA GPU (NVENC HEVC)
+Run `FragmentsVR-Setup-<version>.exe`. It checks your PC (SteamVR, an NVIDIA card with NVENC,
+your network), installs the driver and settings panel for your user (no admin needed), registers
+the driver with SteamVR, and installs the Quest app on a headset plugged in over USB (Quest
+developer mode needed; the installer walks through it). Close SteamVR first.
+
+To remove it, use *Installed apps* in Windows settings, or run `uninstall.exe` in the install
+folder. It asks first, and can also remove your settings and add-ons (both off by default).
+
+Installer switches: `/dryrun` (every screen works, nothing is installed), `/silent` (no window),
+`/dir=<folder>`, `/skipreg` (leave SteamVR's driver list alone), `/uninstall`.
+
+Start SteamVR first, then open **FragmentsVR** on the headset: Library, the filter at the top
+right, **Unknown Sources**. While this driver is registered, Steam Link's driver won't activate;
+uninstall to switch back. The PC driver and Quest app must be the same protocol version.
+
+## Requirements (building from source)
+
+- Windows, SteamVR, an NVIDIA GPU (NVENC HEVC). AMD and Intel cards are not supported yet.
 - Visual Studio Build Tools (C++), CMake, Ninja, Python 3
 - For the Quest app: Android SDK + NDK r29, JDK 17, ADB
 - A Quest Pro or Quest 2 (Quest 3/3S untested; eye/face tracking needs a Quest Pro)
@@ -43,14 +61,14 @@ Steam overlay (including in-VR store purchases) work as usual.
 
 ```powershell
 .\scripts\fetch_deps.ps1     # OpenVR SDK, NVENC headers, OpenXR loader, Dear ImGui (pinned versions)
-.\scripts\build.ps1          # PC driver, settings panel, fvrctl
-.\scripts\register.ps1       # register the driver with SteamVR (-Remove to undo)
-.\quest\build.ps1 -Install   # build, install and launch the Quest app over USB
+.\scripts\build.ps1          # PC driver, settings panel, fvrctl, the installer program
+.\quest\build.ps1            # the Quest app (add -Install to also put it on a plugged-in headset)
+.\scripts\make_installer.ps1 # build\installer\FragmentsVR-Setup-<version>.exe (needs both builds above)
 ```
 
-Start SteamVR first, then open **FragmentsVR** on the headset (Unknown Sources).
-While this driver is registered, Steam Link's driver won't activate; unregister to
-switch back. The PC driver and Quest app must be the same protocol version.
+To run your own build without installing it: `.\scripts\register.ps1` registers
+`driver_package\fragments` with SteamVR (`-Remove` to undo); don't have it and an installed copy
+registered at the same time (the installer replaces a development registration for you).
 
 ## Settings
 

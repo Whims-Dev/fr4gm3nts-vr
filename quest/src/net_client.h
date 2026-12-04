@@ -72,7 +72,7 @@ private:
     std::atomic<bool> m_running{ false };
     std::atomic<State> m_state{ State::Searching };
     std::mutex m_settingsMutex;
-    proto::HeadsetSettings m_settings{ 0.25f, 1.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0.0f };
+    proto::HeadsetSettings m_settings{ 0.25f, 1.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0 };
 
     std::mutex m_mutex; // guards the fields below that other threads read
     int m_tcp = -1;

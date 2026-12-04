@@ -1,0 +1,48 @@
+# Builds the installer: build\installer\FragmentsVR-Setup-<version>.exe
+# It is the wizard (build\installer\base\fvr_setup.exe, built by scripts\build.ps1) with the files to
+# install appended: the driver package, the Quest APK and adb. See tools/fvr_setup/main.cpp for the layout.
+# Build the driver/panel (scripts\build.ps1) and the Quest app (quest\build.ps1) first.
+# Usage: .\scripts\make_installer.ps1 [-AdbDir C:\platform-tools]
+param([string]$AdbDir = 'C:\platform-tools')
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$base = Join-Path $root 'build\installer\base\fvr_setup.exe'
+$apk = Join-Path $root 'build\quest\FragmentsVR.apk'
+$pkg = Join-Path $root 'driver_package\fragments'
+foreach ($f in $base, $apk, (Join-Path $pkg 'bin\win64\driver_fragments.dll'), (Join-Path $pkg 'bin\win64\fvr_settings.exe')) {
+    if (-not (Test-Path $f)) { throw "Missing $f. Build everything first (scripts\build.ps1, quest\build.ps1)." }
+}
+foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') {
+    if (-not (Test-Path (Join-Path $AdbDir $f))) { throw "Missing $f in $AdbDir (platform-tools)." }
+}
+$version = ([regex]::Match((Get-Content (Join-Path $root 'tools\fvr_setup\main.cpp') -Raw), 'kVersion = "([^"]+)"')).Groups[1].Value
+
+# What goes in: relative path inside the install folder -> source file.
+$files = [ordered]@{}
+Get-ChildItem $pkg -Recurse -File | Where-Object { $_.Extension -notin '.pdb', '.ilk', '.log' -and $_.Name -notlike '*.old.exe' } | ForEach-Object {
+    $files['fragments/' + $_.FullName.Substring($pkg.Length + 1).Replace('\', '/')] = $_.FullName
+}
+$files['quest/FragmentsVR.apk'] = $apk
+foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') { $files["tools/adb/$f"] = Join-Path $AdbDir $f }
+
+$outDir = Join-Path $root 'build\installer'
+$out = Join-Path $outDir "FragmentsVR-Setup-$version.exe"
+Copy-Item $base $out -Force
+$fs = [IO.File]::Open($out, 'Append')
+try {
+    $start = $fs.Length
+    $w = New-Object IO.BinaryWriter($fs)
+    $w.Write([Text.Encoding]::ASCII.GetBytes('FVRPAY01'))
+    $w.Write([uint32]$files.Count)
+    foreach ($e in $files.GetEnumerator()) {
+        $name = [Text.Encoding]::UTF8.GetBytes($e.Key)
+        $data = [IO.File]::ReadAllBytes($e.Value)
+        $w.Write([uint16]$name.Length); $w.Write($name)
+        $w.Write([uint64]$data.Length); $w.Write($data)
+    }
+    $w.Write([uint64]$start)
+    $w.Write([Text.Encoding]::ASCII.GetBytes('FVRFOOT1'))
+    $w.Flush()
+} finally { $fs.Close() }
+'{0} files, {1:N1} MB -> {2}' -f $files.Count, ((Get-Item $out).Length / 1MB), $out

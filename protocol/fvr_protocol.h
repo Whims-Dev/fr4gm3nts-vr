@@ -76,7 +76,10 @@ struct HeadsetSettings
     float saturation; // 0 = greyscale
     uint32_t localDimming; // LocalDimming (Quest Pro's per-zone backlight)
     uint32_t debugFlags;   // HeadsetDebugFlags
-    float reserved;
+    // The headset compositor's own picture filters: 0 = the headset decides (older PC software), otherwise
+    // 1 + mode: 1 off, 2 sharpening only, 3 super sampling + sharpening. Super sampling costs the
+    // Quest Pro's GPU enough to tear now and then; the Quest 2 turns dark noise into coloured dots.
+    uint32_t compositorFilter;
 };
 
 enum HeadsetDebugFlags : uint32_t

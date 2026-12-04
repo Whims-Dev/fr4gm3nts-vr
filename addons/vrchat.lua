@@ -17,7 +17,7 @@ addon = {
         .. "(Public, Friends+, Invite...) and how many people are in it. Its People button "
         .. "shows who joined and left (scroll it with the stick); its Alerts button lists friend "
         .. "requests, invites and boops as they arrive.",
-    version = "1.3",
+    version = "1.4",
 }
 
 local GREY = "#9AA3B5"
@@ -267,6 +267,9 @@ function on_update()
         lines[#lines + 1] = { text = panel.is_open("alerts") and "Hide alerts" or "Alerts", style = "button", id = "alerts", size = 0.7 }
     end
     if #lines > 0 then
+        if not joined then -- not in a world (or VRChat is closed): say what this is instead of only a button
+            table.insert(lines, 1, { text = "VRChat", size = 0.75, style = "label" })
+        end
         hud.set(lines)
     else
         hud.clear()

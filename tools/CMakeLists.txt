@@ -52,3 +52,23 @@ add_custom_command(TARGET fvr_settings POST_BUILD
         ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/logo.png ${FVR_SETTINGS_DIR}/fvr_settings_logo.png
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_SOURCE_DIR}/addons ${FVR_SETTINGS_DIR}/addons)
+
+# Installer wizard: build\installer\base\fvr_setup.exe; scripts\make_installer.ps1 appends the files to install.
+enable_language(RC)
+add_executable(fvr_setup WIN32
+    fvr_setup/main.cpp
+    fvr_setup/fvr_setup.rc
+    ${IMGUI_DIR}/imgui.cpp
+    ${IMGUI_DIR}/imgui_draw.cpp
+    ${IMGUI_DIR}/imgui_tables.cpp
+    ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+)
+target_include_directories(fvr_setup SYSTEM PRIVATE ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_compile_definitions(fvr_setup PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(fvr_setup PRIVATE d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 shell32 shlwapi advapi32 user32 iphlpapi ws2_32)
+set_target_properties(fvr_setup PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/build/installer/base
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/build/installer/base
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/build/installer/base
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_SOURCE_DIR}/build/installer/base)

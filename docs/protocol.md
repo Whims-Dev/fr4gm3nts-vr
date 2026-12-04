@@ -58,7 +58,10 @@ are ignored, so either side can add messages.
 owns them and the headset just follows: sharpening, the color controls (gamma,
 brightness, contrast, saturation, applied to the sRGB-encoded image), local dimming
 (Auto asks the runtime for nothing, On/Off are requested every frame through
-`XR_META_local_dimming`) and debug flags (`DebugShowFovea` outlines each frame's sharp area).
+`XR_META_local_dimming`) debug flags (`DebugShowFovea` outlines each frame's sharp area) and `compositorFilter`
+(the headset compositor's own picture filter: 0 = the headset decides, otherwise 1 + mode, where
+1 is off, 2 sharpening only, 3 super sampling + sharpening; it replaced a reserved field, so the
+size and the protocol version are unchanged).
 
 ## Video
 

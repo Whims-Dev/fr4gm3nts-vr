@@ -149,12 +149,14 @@ private:
     bool m_hasBatteryState = false; // XR_EXT_interaction_profile_battery_state_display
     int m_compositorFilter = DefaultCompositorFilter(); // 0 none, 1 sharpening, 2 super sampling + sharpening
     // The Quest 2's compositor filters turn dark-area noise into white/red/blue/green dots and
-    // streaks (user-confirmed 2026-12-03, gone with them off); the Quest Pro looks right with them on.
+    // streaks (user-confirmed 2026-12-03, gone with them off). On the Quest Pro, super sampling made
+    // the picture tear (user-confirmed; the headset's Tear counter 5.6/s vs 0.4/s with filters off);
+    // sharpening alone looks right to the user there, so that is the default everywhere else.
     static int DefaultCompositorFilter()
     {
         char device[PROP_VALUE_MAX] = {};
         __system_property_get("ro.product.device", device);
-        return std::strcmp(device, "hollywood") == 0 ? 0 : 2;
+        return std::strcmp(device, "hollywood") == 0 ? 0 : 1;
     }
     void RequestPerformance();
     double m_lastStatusTime = -1e9;
@@ -274,11 +276,14 @@ void App::CheckCaptureRequest()
     if (m_captureDir.empty() || (m_frameCount % 30) != 0)
         return;
     // Testing switch for the compositor's own filters (see EndFrame): a file holding
-    // 0 = none, 1 = sharpening only, 2 = super sampling + sharpening (the default).
+    // 0 = none, 1 = sharpening only, 2 = super sampling + sharpening. Without the file: 0 on the Quest 2, 1 elsewhere.
     if (m_frameCount % 180 == 0) {
         int mode = DefaultCompositorFilter();
+        const uint32_t chosen = m_net.Settings().compositorFilter; // the panel's setting (0 = not sent)
+        if (chosen >= 1 && chosen <= 3)
+            mode = static_cast<int>(chosen) - 1;
         if (FILE* f = fopen((m_captureDir + "/compositor_filter").c_str(), "r")) {
-            if (fscanf(f, "%d", &mode) != 1)
+            if (fscanf(f, "%d", &mode) != 1) // a test file overrides the panel
                 mode = DefaultCompositorFilter();
             fclose(f);
         }

@@ -203,6 +203,7 @@ void DeviceProvider::ApplySetting(Setting s, float v)
     case Setting::Brightness:
     case Setting::Contrast:
     case Setting::Saturation:
+    case Setting::CompositorFilter:
     case Setting::ShowFovea:
         if (m_network) { // the headset gets all of its settings in one message
             proto::HeadsetSettings hs{};
@@ -213,6 +214,7 @@ void DeviceProvider::ApplySetting(Setting s, float v)
             hs.saturation = m_settings->Get(Setting::Saturation);
             hs.localDimming = static_cast<uint32_t>(m_settings->Get(Setting::LocalDimming));
             hs.debugFlags = m_settings->Get(Setting::ShowFovea) > 0.5f ? proto::DebugShowFovea : 0;
+            hs.compositorFilter = static_cast<uint32_t>(m_settings->Get(Setting::CompositorFilter)) + 1;
             m_network->SetHeadsetSettings(hs);
         }
         break;

@@ -317,6 +317,8 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
                     hs.saturation = std::clamp(hs.saturation, 0.0f, 3.0f);
                     if (hs.localDimming > 2)
                         hs.localDimming = 0;
+                    if (hs.compositorFilter > 3)
+                        hs.compositorFilter = 0;
                     {
                         std::lock_guard l(m_settingsMutex);
                         m_settings = hs;

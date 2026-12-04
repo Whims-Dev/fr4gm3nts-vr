@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace fvr {
 
@@ -58,6 +59,8 @@ const SettingInfo kSettings[] = {
     { Setting::Saturation, "saturation", "Display", "Saturation", "", SettingInfo::Float, 0.0f, 2.0f, 1.0f, true,
       "Color strength. 0 is black and white, above 1 is more vivid." },
 
+    { Setting::CompositorFilter, "compositorFilter", "Display", "Headset picture filter", "Off/Sharpening/Sharpening + super sampling", SettingInfo::Choice, 0.0f, 2.0f, 1.0f, true,
+      "The headset's own filter on top of our picture. Super sampling looks smoothest but can make the Quest Pro show thin tear lines; Off is the plainest. Sharpening only is a good middle." },
     { Setting::ControllerOffsetX, "controllerOffsetX", "Controllers", "Offset left/right", "cm", SettingInfo::Float, -5.0f, 5.0f, 0.0f, true,
       "Nudge the controller models sideways (mirrored for the left hand)." },
     { Setting::ControllerOffsetY, "controllerOffsetY", "Controllers", "Offset up/down", "cm", SettingInfo::Float, -5.0f, 5.0f, 0.0f, true,
@@ -144,6 +147,18 @@ void LiveSettings::Load()
     for (const SettingInfo& s : kSettings) {
         m_values[static_cast<int>(s.id)] = ReadStored(s);
         m_startup[static_cast<int>(s.id)] = m_values[static_cast<int>(s.id)];
+    }
+    // Not chosen yet: the Quest 2's own filters turn dark areas into coloured dots, so it starts with them off.
+    {
+        vr::IVRSettings* st = vr::VRSettings();
+        vr::EVRSettingsError chosenErr = vr::VRSettingsError_None, headsetErr = vr::VRSettingsError_None;
+        st->GetInt32(kSettingsSection, "compositorFilter", &chosenErr);
+        char headset[64] = {};
+        st->GetString(kSettingsSection, "lastHeadset", headset, sizeof headset, &headsetErr);
+        if (chosenErr != vr::VRSettingsError_None && headsetErr == vr::VRSettingsError_None && std::strcmp(headset, "quest2") == 0) {
+            m_values[static_cast<int>(Setting::CompositorFilter)] = 0.0f;
+            m_startup[static_cast<int>(Setting::CompositorFilter)] = 0.0f;
+        }
     }
 }
 

@@ -36,6 +36,7 @@ enum class Setting : int
     Brightness,
     Contrast,
     Saturation,
+    CompositorFilter,    // live (headset): 0 off, 1 sharpening only, 2 super sampling + sharpening
     // Controllers (live): right-hand values, left mirrors
     ControllerOffsetX,
     ControllerOffsetY,
