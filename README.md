@@ -33,6 +33,22 @@ Steam overlay (including in-VR store purchases) work as usual.
   place by grabbing it (see [`addons/README.md`](addons/README.md)); includes a SlashCo
   round timer with the round's special items
 
+## Status and limits
+
+FragmentsVR is an early beta made and tested by one person. What to expect:
+
+- **NVIDIA graphics cards only.** Video is encoded with NVENC. AMD (AMF) and Intel are not
+  supported yet; the installer says so and stops.
+- **Tested headsets:** Quest Pro and Quest 2. Quest 3 and 3S should work but have never been tried.
+  Eye and face tracking need a Quest Pro.
+- **Windows only**, with SteamVR as the runtime. Tested on Windows 11 on a single PC so far; the
+  installer has not been tried on a clean machine.
+- **Installing needs Quest developer mode** (USB debugging) and a USB cable. The installer walks you
+  through it.
+- The installer is not code-signed, so Windows SmartScreen may warn about it.
+- Bugs and rough edges are likely. Please open an issue with what you saw and the log
+  (`vrserver.txt` lines containing `fragments:`).
+
 ## Install
 
 Run `FragmentsVR-Setup-<version>.exe`. It checks your PC (SteamVR, an NVIDIA card with NVENC,
@@ -94,3 +110,9 @@ reset-to-default button.
 - Picture, "Show the sharp area (debug)": outlines the foveated area in the headset
 - `python tools\quest_capture.py` saves exactly what the headset is submitting
 - `python tools\fake_headset.py` tests the PC side without a headset
+
+## Credits
+
+Built on Dear ImGui, Lua, the OpenVR SDK, NVIDIA's codec headers, the OpenXR loader and Android's adb.
+FragmentsVR is MIT licensed ([`LICENSE`](LICENSE)). The licenses of the software it builds on are in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), which the installer also installs.

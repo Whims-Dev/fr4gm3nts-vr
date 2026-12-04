@@ -24,6 +24,7 @@ Get-ChildItem $pkg -Recurse -File | Where-Object { $_.Extension -notin '.pdb', '
     $files['fragments/' + $_.FullName.Substring($pkg.Length + 1).Replace('\', '/')] = $_.FullName
 }
 $files['quest/FragmentsVR.apk'] = $apk
+$files['THIRD_PARTY_NOTICES.md'] = Join-Path $root 'THIRD_PARTY_NOTICES.md'
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') { $files["tools/adb/$f"] = Join-Path $AdbDir $f }
 
 $outDir = Join-Path $root 'build\installer'
