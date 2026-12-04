@@ -2459,6 +2459,8 @@ std::string Ellipsize(ImFont* font, float px, const std::string& text, float wid
 
 // One wrist line, centered in `width` at `y`. Returns its height; with `dl` null it only
 // measures. The styles are documented in addons/README.md.
+bool g_prevWasButton = false; // set by DrawHudContent: buttons stacked under each other sit closer than under text
+
 float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, float y, float width, float s)
 {
     const float px = 30.0f * line.size * s;
@@ -2467,7 +2469,7 @@ float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, float y,
         // A pill button; pressing it (pointer + trigger) calls the add-on's on_button(id).
         const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
         const float padX = 22 * s, padY = 7 * s, w = ts.x + 2 * padX, h = ts.y + 2 * padY;
-        const float above = 16 * s; // room from the text above it
+        const float above = (g_prevWasButton ? 4 : 12) * s; // room from the text above it (less under another button)
         const ImVec2 a(x + (width - w) * 0.5f, y + above), b(a.x + w, a.y + h);
         if (dl) {
             int index = -1;
@@ -2484,7 +2486,7 @@ float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, float y,
             dl->AddRect(a, b, U32(c, hover || pressed ? 0.95f : 0.5f), h * 0.5f, 0, hover || pressed ? 2.5f : 1.5f);
             dl->AddText(g_fonts.semibold, px, ImVec2(a.x + padX, a.y + padY), U32(c), line.text.c_str());
         }
-        return above + h + 6 * s;
+        return above + h + 4 * s;
     }
     if (line.style == "item") {
         // A list row: an icon dot ("+" green, "-" red, else the symbol), the text, and
@@ -2533,7 +2535,7 @@ float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, float y,
             dl->AddRectFilledMultiColor(ImVec2(tx + tw + gap, mid - s), ImVec2(tx + tw + gap + rule, mid + s), U32(c, 0.6f), U32(c, 0), U32(c, 0),
                 U32(c, 0.6f));
         }
-        return th + 2 * s;
+        return th + 8 * s;
     }
     if (line.style == "badge") {
         // A tinted pill with a dot: for events (helicopter called, you died...).
@@ -2655,8 +2657,11 @@ float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float wi
         }
         first = false;
         g_buttonSink.addon = addon;
-        for (const addons::HudLine& line : *lines)
+        g_prevWasButton = false;
+        for (const addons::HudLine& line : *lines) {
             y += DrawHudLine(line, dl, p.x, y, width, scale);
+            g_prevWasButton = line.style == "button";
+        }
     }
     g_buttonSink.addon = nullptr;
     return y - p.y;
