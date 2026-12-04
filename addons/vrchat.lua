@@ -7,18 +7,23 @@
 --   "[Behaviour] Initialized PlayerAPI "Name" is local"          that's you
 --   "[Behaviour] OnPlayerJoined Name (usr_...)"                  someone's in (you too)
 --   "[Behaviour] OnPlayerLeft Name (usr_...)"                    someone left
+--   "Received Notification: <Notification from username:Name, ... of type: boop, ..."
+--                                                                friend requests, invites, invite requests, boops
 --   "VRCApplication: HandleApplicationQuit"                      VRChat closed
 
 addon = {
     name = "VRChat",
     description = "Time in the current instance, with the world's name, the instance type "
         .. "(Public, Friends+, Invite...) and how many people are in it. Its People button "
-        .. "shows who joined and left.",
-    version = "1.1",
+        .. "shows who joined and left (scroll it with the stick); its Alerts button lists friend "
+        .. "requests, invites and boops as they arrive.",
+    version = "1.3",
 }
 
 local GREY = "#9AA3B5"
-local SHOWN = 10 -- people listed in the panel
+local SHOWN = 50 -- people listed in the panel (it scrolls)
+local TOAST = 45 -- seconds a new notification stays on the watch
+local STALE = 120 -- notifications older than this when they arrive (VRChat re-sends them at login) are only history
 
 local world = nil      -- name of the world we're in
 local joined = nil     -- when we entered this instance (Unix time, from the log)
@@ -28,6 +33,8 @@ local players = {}     -- usr_... -> name
 local count = 0
 local me = nil         -- your own name
 local events = {}      -- { name, joined (bool), time }, oldest first
+local alerts = {}      -- { text, kind, time }, oldest first; kept across instances
+local seen = {}        -- notification ids already handled
 
 local REGIONS = { us = "US West", use = "US East", eu = "Europe", jp = "Japan" }
 
@@ -89,7 +96,49 @@ local function remember(name, came, time)
     end
 end
 
+-- Unix time of a UTC date (VRChat writes notification times in UTC).
+local function utc(mo, d, y, h, mi, s)
+    y = mo <= 2 and y - 1 or y
+    local era = y // 400
+    local yoe = y - era * 400
+    local doy = (153 * (mo + (mo > 2 and -3 or 9)) + 2) // 5 + d - 1
+    local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return (era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + s
+end
+
+local KINDS = {
+    friendRequest = { icon = "+", color = "#5CE0EB", what = "sent a friend request" },
+    invite        = { icon = ">", color = "#6BE38A", what = "invited you" },
+    requestInvite = { icon = "?", color = "#F5BE4F", what = "wants to join you" },
+    boop          = { icon = "o", color = "#F58FD0", what = "booped you" },
+}
+
+local function notified(message, time)
+    local who = message:match("^Received Notification: <Notification from username:(.-), sender user id:")
+    local kind, id = message:match(" of type: (%a+), id: (%S+),")
+    local info = kind and KINDS[kind]
+    if not who or not info or seen[id] then
+        return -- (group announcements and the like aren't shown)
+    end
+    seen[id] = true
+    local mo, d, y, h, mi, s = message:match("created at: (%d+)/(%d+)/(%d+) (%d+):(%d+):(%d+) UTC")
+    local made = mo and utc(tonumber(mo), tonumber(d), tonumber(y), tonumber(h), tonumber(mi), tonumber(s)) or time
+    local text = (who ~= "" and who or "Someone") .. " " .. info.what
+    local where = message:match("worldName=(.-),%s*inviteMessage") or message:match("worldName=(.-)}}")
+    if kind == "invite" and where then
+        text = text .. " to " .. where
+    end
+    alerts[#alerts + 1] = { text = text, kind = kind, time = made, fresh = not fvr.replaying and time - made < STALE }
+    if #alerts > 40 then
+        table.remove(alerts, 1)
+    end
+end
+
 function on_vrchat_log(message, time)
+    if message:sub(1, 21) == "Received Notification" then
+        notified(message, time)
+        return
+    end
     if message:find("HandleApplicationQuit", 1, true) then
         leave()
         return
@@ -149,40 +198,82 @@ local function people_title()
     return "People  ·  " .. count .. " here"
 end
 
+-- The Alerts panel: friend requests, invites and boops, newest first.
+local function alert_lines()
+    local lines = {}
+    for i = #alerts, 1, -1 do
+        local a = alerts[i]
+        lines[#lines + 1] = {
+            text = a.text, style = "item", size = 0.8,
+            icon = KINDS[a.kind].icon, right = ago(fvr.time() - a.time),
+            color = fvr.time() - a.time > 3600 and GREY or nil,
+        }
+    end
+    if #lines == 0 then
+        lines[1] = { text = "Nothing yet.", size = 0.8, color = GREY }
+    end
+    return lines
+end
+
+local function show_panel(id)
+    if id == "alerts" then
+        panel.show("Alerts  ·  " .. #alerts, alert_lines(), "alerts")
+    else
+        panel.show(people_title(), people_lines(), "people")
+    end
+end
+
+-- People and Alerts are separate panels: both can be open at once.
 function on_button(id)
-    if id == "people" then
-        if panel.is_open() then
-            panel.hide()
-        else
-            panel.show(people_title(), people_lines())
-        end
+    if panel.is_open(id) then
+        panel.hide(id)
+    else
+        show_panel(id)
     end
 end
 
 function on_update()
-    if not joined then
-        return
+    local lines = {}
+    if joined then
+        local details = {}
+        if access then
+            details[#details + 1] = access
+        end
+        if count > 0 then
+            details[#details + 1] = count == 1 and "just you" or (count .. " people")
+        end
+        if region then
+            details[#details + 1] = region
+        end
+        lines[#lines + 1] = { text = world or "VRChat", size = 0.75, style = "label" }
+        lines[#lines + 1] = { text = duration(fvr.time() - joined), size = 1.7 }
+        if #details > 0 then
+            lines[#lines + 1] = { text = table.concat(details, "  ·  "), size = 0.75, color = GREY }
+        end
     end
-    local details = {}
-    if access then
-        details[#details + 1] = access
+    -- New notifications ride the watch for a little while (newest two).
+    local shown = 0
+    for i = #alerts, 1, -1 do
+        local a = alerts[i]
+        if a.fresh and fvr.time() - a.time < TOAST and shown < 2 then
+            lines[#lines + 1] = { text = a.text, size = 0.75, style = "badge", color = KINDS[a.kind].color }
+            shown = shown + 1
+        end
     end
-    if count > 0 then
-        details[#details + 1] = count == 1 and "just you" or (count .. " people")
+    if joined then
+        lines[#lines + 1] = { text = panel.is_open("people") and "Hide people" or "People", style = "button", id = "people", size = 0.7 }
     end
-    if region then
-        details[#details + 1] = region
+    if #alerts > 0 then
+        lines[#lines + 1] = { text = panel.is_open("alerts") and "Hide alerts" or "Alerts", style = "button", id = "alerts", size = 0.7 }
     end
-    local lines = {
-        { text = world or "VRChat", size = 0.75, style = "label" },
-        { text = duration(fvr.time() - joined), size = 1.7 },
-    }
-    if #details > 0 then
-        lines[#lines + 1] = { text = table.concat(details, "  ·  "), size = 0.75, color = GREY }
+    if #lines > 0 then
+        hud.set(lines)
+    else
+        hud.clear()
     end
-    lines[#lines + 1] = { text = panel.is_open() and "Hide people" or "People", style = "button", id = "people", size = 0.7 }
-    hud.set(lines)
-    if panel.is_open() then -- keep it current ("2m" ago moves on, people come and go)
-        panel.show(people_title(), people_lines())
+    for _, id in ipairs({ "people", "alerts" }) do -- keep them current ("2m" ago moves on, people come and go)
+        if panel.is_open(id) then
+            show_panel(id)
+        end
     end
 end

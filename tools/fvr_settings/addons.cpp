@@ -4,6 +4,8 @@
 
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +13,7 @@
 #include <ctime>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -220,38 +223,171 @@ struct Api
         }
         return 0;
     }
-    // panel.show(title, lines): this add-on's own panel (a card above the watch, which can
-    // be popped out into the room). Opens it if closed; call again to update it.
+    // panel.show(title, lines [, id]): one of this add-on's panels (a card above the watch,
+    // which can be popped out into the room). Opens it if closed; call again to update it.
+    // An add-on can have several open at once under different ids; when all of the watch's
+    // slots are taken, the oldest panel closes.
+    static std::string PanelId(lua_State* L, int index)
+    {
+        std::string id = lua_type(L, index) == LUA_TSTRING ? lua_tostring(L, index) : "";
+        if (id.size() > 32)
+            id.resize(32);
+        return id;
+    }
+    static Panel* FindPanel(Addon* a, const std::string& id)
+    {
+        for (Panel& p : a->panels)
+            if (p.id == id)
+                return &p;
+        return nullptr;
+    }
     static int PanelShow(lua_State* L)
     {
         std::string title = luaL_checkstring(L, 1);
         if (title.size() > 60)
             title.resize(60);
-        std::vector<HudLine> lines = ReadLines(L, 2, 16);
+        std::vector<HudLine> lines = ReadLines(L, 2, 60);
+        const std::string id = PanelId(L, 3);
         Addon* a = Self(L);
-        if (!a->panelOpen || title != a->panelTitle || lines != a->panel) {
-            if (!a->panelOpen)
-                a->panelOpenedAt = ++g_host->m_panelCounter;
-            a->panelOpen = true;
-            a->panelTitle = std::move(title);
-            a->panel = std::move(lines);
-            ++g_host->m_hudVersion;
+        Host& h = *g_host;
+        Panel* p = FindPanel(a, id);
+        const bool opened = !p;
+        if (!p) {
+            // A free slot, or the oldest panel's.
+            int slot = -1;
+            for (int s = 0; s < Host::kPanelSlots && slot < 0; ++s)
+                if (!h.PanelAt(s).panel)
+                    slot = s;
+            if (slot < 0) {
+                Panel* oldest = nullptr;
+                Addon* owner = nullptr;
+                for (int s = 0; s < Host::kPanelSlots; ++s) {
+                    const Host::SlotPanel sp = h.PanelAt(s);
+                    if (sp.panel && (!oldest || sp.panel->openedAt < oldest->openedAt))
+                        oldest = sp.panel, owner = sp.addon;
+                }
+                slot = oldest->slot;
+                h.m_evicted.push_back({ owner, oldest->id });
+                owner->panels.erase(owner->panels.begin() + (oldest - owner->panels.data()));
+            }
+            a->panels.push_back({ id, "", {}, slot, ++h.m_panelCounter });
+            p = &a->panels.back();
+        }
+        if (opened || title != p->title || lines != p->lines) {
+            p->title = std::move(title);
+            p->lines = std::move(lines);
+            ++h.m_hudVersion;
         }
         return 0;
     }
     static int PanelHide(lua_State* L)
     {
         Addon* a = Self(L);
-        if (a->panelOpen) {
-            a->panelOpen = false;
+        if (Panel* p = FindPanel(a, PanelId(L, 1))) {
+            a->panels.erase(a->panels.begin() + (p - a->panels.data()));
             ++g_host->m_hudVersion;
         }
         return 0;
     }
     static int PanelIsOpen(lua_State* L)
     {
-        lua_pushboolean(L, Self(L)->panelOpen);
+        lua_pushboolean(L, FindPanel(Self(L), PanelId(L, 1)) != nullptr);
         return 1;
+    }
+    // watch.buttons(list): round buttons next to the watch's performance button, replacing this
+    // add-on's earlier ones. { id, icon, color, dim, active, enabled }; up to 3 across all add-ons.
+    static int WatchButtons(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        std::vector<WatchButton> list;
+        const lua_Integer n = luaL_len(L, 1);
+        for (lua_Integer i = 1; i <= n && i <= 3; ++i) {
+            lua_geti(L, 1, i);
+            if (lua_type(L, -1) == LUA_TTABLE) {
+                WatchButton b;
+                auto text = [&](const char* key, size_t limit) {
+                    std::string s;
+                    if (lua_getfield(L, -1, key) == LUA_TSTRING || lua_isnumber(L, -1))
+                        s = lua_tostring(L, -1);
+                    lua_pop(L, 1);
+                    if (s.size() > limit)
+                        s.resize(limit);
+                    return s;
+                };
+                auto flag = [&](const char* key, bool fallback) {
+                    const int t = lua_getfield(L, -1, key);
+                    const bool v = t == LUA_TNIL ? fallback : lua_toboolean(L, -1) != 0;
+                    lua_pop(L, 1);
+                    return v;
+                };
+                b.id = text("id", 64);
+                b.icon = text("icon", 12);
+                lua_getfield(L, -1, "color");
+                b.color = ParseColor(L, -1);
+                lua_pop(L, 1);
+                b.dim = flag("dim", false);
+                b.active = flag("active", false);
+                b.enabled = flag("enabled", true);
+                list.push_back(std::move(b));
+            }
+            lua_pop(L, 1);
+        }
+        Addon* a = Self(L);
+        if (list != a->buttons) {
+            a->buttons = std::move(list);
+            ++g_host->m_hudVersion;
+        }
+        return 0;
+    }
+    // fvr.process_running("SlimeVR.exe"): is a program with this exe name running? (Read-only.)
+    static int ProcessRunning(lua_State* L)
+    {
+        std::string want = luaL_checkstring(L, 1);
+        for (char& c : want)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        Host& h = *g_host;
+        const uint64_t now = GetTickCount64();
+        if (h.m_processesAt == 0 || now - h.m_processesAt > 2000) {
+            h.m_processesAt = now;
+            h.m_processes.clear();
+            if (HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); snap != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32W e{ sizeof(e) };
+                for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+                    std::string name;
+                    for (const wchar_t* w = e.szExeFile; *w; ++w)
+                        name += *w < 128 ? static_cast<char>(std::tolower(*w)) : '?';
+                    h.m_processes.push_back(std::move(name));
+                }
+                CloseHandle(snap);
+            }
+        }
+        lua_pushboolean(L, std::find(h.m_processes.begin(), h.m_processes.end(), want) != h.m_processes.end());
+        return 1;
+    }
+    // fvr.launch_steam(appid): starts one of the user's Steam games / apps (steam://rungameid/N).
+    // The only way an add-on can start anything; at most once every 3 seconds.
+    static int LaunchSteam(lua_State* L)
+    {
+        const lua_Integer id = luaL_checkinteger(L, 1);
+        Host& h = *g_host;
+        const uint64_t now = GetTickCount64();
+        if (id <= 0 || id > 2000000000 || fvr_replaying(L) || g_host->m_testClock > 0 || (h.m_lastLaunch && now - h.m_lastLaunch < 3000)) {
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        h.m_lastLaunch = now;
+        h.Log("[" + Self(L)->fileName + "] starting Steam app " + std::to_string(id));
+        const std::wstring url = L"steam://rungameid/" + std::to_wstring(id);
+        lua_pushboolean(L, reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32);
+        return 1;
+    }
+    static bool fvr_replaying(lua_State* L)
+    {
+        lua_getglobal(L, "fvr");
+        lua_getfield(L, -1, "replaying");
+        const bool r = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 2);
+        return r;
     }
     static int HudClear(lua_State* L)
     {
@@ -396,7 +532,8 @@ void Host::Load(Addon& a)
     lua_pop(L, 1);
 
     const luaL_Reg fvr[] = { { "time", Api::Time }, { "log", Api::LogFn }, { "format_duration", Api::FormatDuration },
-        { "world", Api::World }, { nullptr, nullptr } };
+        { "world", Api::World }, { "process_running", Api::ProcessRunning }, { "launch_steam", Api::LaunchSteam },
+        { nullptr, nullptr } };
     luaL_newlib(L, fvr);
     lua_pushboolean(L, 0);
     lua_setfield(L, -2, "replaying");
@@ -407,6 +544,9 @@ void Host::Load(Addon& a)
     const luaL_Reg panel[] = { { "show", Api::PanelShow }, { "hide", Api::PanelHide }, { "is_open", Api::PanelIsOpen }, { nullptr, nullptr } };
     luaL_newlib(L, panel);
     lua_setglobal(L, "panel");
+    const luaL_Reg watch[] = { { "buttons", Api::WatchButtons }, { nullptr, nullptr } };
+    luaL_newlib(L, watch);
+    lua_setglobal(L, "watch");
 
     lua_sethook(L, Watchdog, LUA_MASKCOUNT, 10000);
 
@@ -448,10 +588,10 @@ void Host::Unload(Addon& a)
         lua_close(a.L);
         a.L = nullptr;
     }
-    if (!a.hud.empty() || a.panelOpen) {
+    if (!a.hud.empty() || !a.panels.empty() || !a.buttons.empty()) {
         a.hud.clear();
-        a.panelOpen = false;
-        a.panel.clear();
+        a.buttons.clear();
+        a.panels.clear();
         ++m_hudVersion;
     }
 }
@@ -469,29 +609,34 @@ void Host::PressButton(Addon& a, const std::string& id)
     }
 }
 
-// The user closed the add-on's panel (its x button): it's told, so it can stop updating it.
-void Host::ClosePanel(Addon& a)
+// The user closed one of the add-on's panels (its x button): it's told, so it can stop updating it.
+void Host::ClosePanel(Addon& a, const std::string& panelId)
 {
-    if (!a.panelOpen)
-        return;
-    a.panelOpen = false;
-    ++m_hudVersion;
+    const std::string id = panelId; // (a copy: the panel owning it is about to go)
+    for (auto it = a.panels.begin(); it != a.panels.end(); ++it)
+        if (it->id == id) {
+            a.panels.erase(it);
+            ++m_hudVersion;
+            break;
+        }
     if (!a.L || !a.enabled)
         return;
-    if (lua_getglobal(a.L, "on_panel_closed") == LUA_TFUNCTION)
-        Call(a, "on_panel_closed", 0);
-    else
+    if (lua_getglobal(a.L, "on_panel_closed") == LUA_TFUNCTION) {
+        lua_pushlstring(a.L, id.data(), id.size());
+        Call(a, "on_panel_closed", 1);
+    } else {
         lua_pop(a.L, 1);
+    }
 }
 
-// The add-on whose panel the watch shows: the most recently opened one.
-Addon* Host::OpenPanel()
+Host::SlotPanel Host::PanelAt(int slot)
 {
-    Addon* best = nullptr;
     for (auto& a : m_addons)
-        if (a->enabled && a->panelOpen && (!best || a->panelOpenedAt > best->panelOpenedAt))
-            best = a.get();
-    return best;
+        if (a->enabled)
+            for (Panel& p : a->panels)
+                if (p.slot == slot)
+                    return { a.get(), &p };
+    return {};
 }
 
 // Runs the function and its `args` arguments sitting on top of the stack. On an error
@@ -667,6 +812,17 @@ void Host::Update()
         Scan(); // new, changed or removed files
     if (now - m_lastLogPoll > 0.25)
         ReadLog();
+    for (auto& [addon, id] : std::exchange(m_evicted, {})) // panels a newer one pushed out
+        for (auto& a : m_addons) {
+            if (a.get() != addon || !a->L || !a->enabled)
+                continue;
+            if (lua_getglobal(a->L, "on_panel_closed") == LUA_TFUNCTION) {
+                lua_pushlstring(a->L, id.data(), id.size());
+                Call(*a, "on_panel_closed", 1);
+            } else {
+                lua_pop(a->L, 1);
+            }
+        }
     if (now - m_lastTick >= 0.1) {
         const double dt = m_lastTick > 0 ? std::min(now - m_lastTick, 1.0) : 0.1;
         m_lastTick = now;

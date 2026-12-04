@@ -40,6 +40,9 @@ std::string AppName(const std::string& id)
             return name;
     if (const size_t dot = s.rfind('.'); dot != std::string::npos && dot + 1 < s.size())
         s = s.substr(dot + 1); // "Company.App" -> "App"
+    // An app that registers by a hash (e.g. "308046B0AF4A39CB") has no name worth showing.
+    if (s.size() >= 8 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }))
+        return "";
     return s;
 }
 

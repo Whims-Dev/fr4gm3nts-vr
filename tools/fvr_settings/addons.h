@@ -36,6 +36,32 @@ struct HudLine
     }
 };
 
+// A round button an add-on puts on the watch, next to the performance button (watch.buttons).
+struct WatchButton
+{
+    std::string id;     // passed to the add-on's on_button(id) when pressed
+    std::string icon;   // up to 3 characters, drawn inside the circle
+    uint32_t color = 0; // 0xRRGGBB, 0 = default
+    bool dim = false;   // grayed out (still pressable)
+    bool active = false; // lit up
+    bool enabled = true; // false: grayed out and not pressable
+
+    bool operator==(const WatchButton& o) const
+    {
+        return id == o.id && icon == o.icon && color == o.color && dim == o.dim && active == o.active && enabled == o.enabled;
+    }
+};
+
+// One open add-on panel.
+struct Panel
+{
+    std::string id;     // "" unless the add-on opens several (panel.show's third argument)
+    std::string title;
+    std::vector<HudLine> lines;
+    int slot = 0;       // which of the watch's panel cards shows it
+    uint64_t openedAt = 0;
+};
+
 struct Addon
 {
     std::filesystem::path file;
@@ -44,11 +70,10 @@ struct Addon
     bool enabled = true;
     std::string error;                      // last error; the add-on is paused until it reloads
     std::vector<HudLine> hud;
-    // Its own panel (panel.show): a card above the watch, or popped out into the room.
-    bool panelOpen = false;
-    uint64_t panelOpenedAt = 0;             // the watch shows the most recently opened one
-    std::string panelTitle;
-    std::vector<HudLine> panel;
+    std::vector<WatchButton> buttons;       // round buttons beside the performance button
+    // Its panels (panel.show): cards above the watch, or popped out into the room. Each open
+    // one has one of the host's kPanelSlots slots (its own card, position and scroll).
+    std::vector<Panel> panels;
     int64_t modified = 0;                   // file time, for reloading on change
     lua_State* L = nullptr;
     double callStart = 0;                   // for stopping scripts that hang
@@ -87,8 +112,15 @@ public:
     // Add-on buttons and panels (see addons/README.md): a button was pressed; the user
     // closed a panel; the panel to show (the most recently opened one), or null.
     void PressButton(Addon& a, const std::string& id);
-    void ClosePanel(Addon& a);
-    Addon* OpenPanel();
+    static constexpr int kPanelSlots = 3; // add-on panels open at once
+    // The user closed a panel (its x button): the add-on is told (on_panel_closed(id)).
+    void ClosePanel(Addon& a, const std::string& id);
+    struct SlotPanel
+    {
+        Addon* addon = nullptr;
+        Panel* panel = nullptr;
+    };
+    SlotPanel PanelAt(int slot); // the panel in that slot, if any
 
     // Fake add-ons for --screenshot --demo.
     void FillDemo();
@@ -126,7 +158,11 @@ private:
     std::vector<std::unique_ptr<Addon>> m_addons;
     std::vector<std::string> m_disabled;
     uint64_t m_hudVersion = 1;
+    std::vector<std::string> m_processes; // lower-case exe names running now (fvr.process_running), refreshed every 2 s
+    uint64_t m_processesAt = 0;           // GetTickCount64 of that
+    uint64_t m_lastLaunch = 0;            // ... and of the last fvr.launch_steam
     uint64_t m_panelCounter = 0; // orders panels by when they were opened
+    std::vector<std::pair<Addon*, std::string>> m_evicted; // panels pushed out by newer ones: their add-ons are told in Update
     double m_lastTick = 0, m_lastScan = 0, m_lastLogPoll = 0;
     bool m_demo = false;
     double m_testClock = 0; // TestRun: fvr.time() returns this

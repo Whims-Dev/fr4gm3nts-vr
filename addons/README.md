@@ -7,10 +7,10 @@ file in this folder (`Documents\FragmentsVR\Add-ons`) is one add-on.
 - Save a file and it reloads right away: no restart needed.
 - Turn add-ons on and off on the **Add-ons** page of the FragmentsVR panel (SteamVR
   dashboard). It also shows each add-on's errors.
-- Add-ons can't read or write files, start programs or use the network, and any single
+- Add-ons can't read or write files, start programs (except Steam apps, see `fvr.launch_steam`) or use the network, and any single
   call that runs longer than 250 ms is stopped.
 
-`slashco.lua` (round timer + special items for SlashCo) is a complete example.
+`slashco.lua` (round timer + special items for SlashCo) and `slimevr.lua` (a watch button that starts SlimeVR) are complete examples.
 
 ## An add-on
 
@@ -48,7 +48,7 @@ All optional. `time` is the log line's timestamp in Unix seconds.
 | `on_world(name, time)` | When you enter a world (`name` as VRChat logs it, e.g. `"SlashCo VR"`). Also arrives as a log line. |
 | `on_update(dt)` | About 10 times a second. `dt` = seconds since the last call. |
 | `on_button(id)` | One of your buttons (style `"button"`, below) was pressed: pointed at with the other controller and the trigger pulled. `id` is the button's `id`. |
-| `on_panel_closed()` | The user closed your panel (its × button). |
+| `on_panel_closed(id)` | The user closed one of your panels (its × button), or a newer panel pushed it out. `id` is the panel's id (`""` if it has none). |
 
 When an add-on loads (FragmentsVR starts, you save the file, or you turn it on), everything
 already in VRChat's current log is replayed to it first, with `fvr.replaying` set to
@@ -68,9 +68,12 @@ before. Use the `time` you're given rather than `fvr.time()` when reacting to lo
 | `"button"` | A pill you press: point at it with the other controller and pull the trigger, and your `on_button(id)` runs. `{ text = "People", style = "button", id = "people", size = 0.7 }` |
 | `"item"` | A list row: an `icon` dot (`"+"` green, `"-"` red, or a short symbol), the text, and `right` at the far end. `{ text = "Sprinki", style = "item", icon = "+", right = "2m", size = 0.8 }` |
 | `hud.clear()` | Removes this add-on's lines. The wrist display hides when no add-on shows anything. |
-| `panel.show(title, lines)` | Opens your own panel (or updates it): a card just above the watch with `title` in its header and `lines` (same format and styles as `hud.set`, up to 16) in it. Like the watch's performance card, it can be popped out into the room, dragged with grip, pushed / pulled with the stick and resized with both grips. One add-on panel shows at a time: the most recently opened. |
-| `panel.hide()` | Closes your panel. |
-| `panel.is_open()` | `true` while your panel is open (the user can close it too: see `on_panel_closed`). |
+| `panel.show(title, lines [, id])` | Opens one of your panels (or updates it): a card just above the watch with `title` in its header and `lines` (same format and styles as `hud.set`, up to 60) in it. When they don't all fit, point at the panel and push the stick to scroll. Like the watch's performance card, it can be popped out into the room, dragged with grip, pushed / pulled with the stick and resized with both grips. Give panels different `id` strings to have several open at once (e.g. `"people"` and `"alerts"`); up to 3 panels are open at once across all add-ons, and opening another closes the oldest. |
+| `panel.hide([id])` | Closes that panel. |
+| `panel.is_open([id])` | `true` while that panel is open (the user can close it too: see `on_panel_closed`). |
+| `watch.buttons(list)` | Round buttons on the watch, just left of the performance button (up to 3 in all). Call it again to change them live. Each: `{ id = "slimevr", icon = "S", dim = false, active = false, enabled = true }`. `icon` is up to 3 characters, or `"@slimevr"` for SlimeVR's face; `active` lights it; `dim` grays it out but it can still be pressed; `enabled = false` grays it out and it can't be pressed. Pressing one calls `on_button(id)`. `watch.buttons({})` removes them. |
+| `fvr.process_running(exe)` | `true` if a program with that exe name (e.g. `"SlimeVR.exe"`, any case) is running. Checked at most every 2 s. |
+| `fvr.launch_steam(appid)` | Starts one of your Steam apps (`steam://rungameid/<appid>`); returns `true` if Steam was asked to. Once every 3 s at most, never while replaying. |
 | `fvr.time()` | Now, in Unix seconds (with fractions). |
 | `fvr.format_duration(seconds)` | `"7:42"` or `"1:02:03"`. |
 | `fvr.world()` | The current world's name. |
