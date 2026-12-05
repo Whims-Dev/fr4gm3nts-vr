@@ -465,7 +465,7 @@ void Host::Start(const fs::path& bundled)
     bool markerChanged = false;
     for (const auto& e : fs::directory_iterator(bundled, ec)) {
         const std::string name = e.path().filename().string();
-        if (e.path().extension() != ".lua" && name != "README.md")
+        if (name != "README.md") // add-ons come from the store; only the guide for writing your own goes here
             continue;
         if (installed.find(name + "\n") != std::string::npos)
             continue;

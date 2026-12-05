@@ -1129,7 +1129,7 @@ void Tag(const char* text, const ImVec4& color)
 }
 
 // Transparent outlined button that lights up cyan on hover.
-bool GhostButton(const char* label)
+bool GhostButton(const char* label, ImVec2 padding = ImVec2(18, 10))
 {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.10f));
@@ -1137,7 +1137,7 @@ bool GhostButton(const char* label)
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.12f));
     ImGui::PushStyleColor(ImGuiCol_Text, col::Text);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(18 * S(), 10 * S()));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x * S(), padding.y * S()));
     const bool clicked = ImGui::Button(label);
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(5);
@@ -3647,9 +3647,11 @@ void StoreCard(addons::Host& host, float width)
     const Store::Snapshot s = g_store.Get();
     BeginCard("addonstore", width);
     const float inner = ImGui::GetContentRegionAvail().x;
+    const float headY = ImGui::GetCursorPosY();
+    ImGui::SetCursorPosY(headY + 4 * S());
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "ADD-ON STORE");
-    ImGui::SameLine(inner - 70 * S());
-    if (GhostButton("Refresh"))
+    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 78 * S(), headY));
+    if (GhostButton("Refresh", ImVec2(12, 4)))
         g_store.Refresh();
     ImGui::Dummy(ImVec2(0, 2 * S()));
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
@@ -3663,7 +3665,6 @@ void StoreCard(addons::Host& host, float width)
             "An update keeps your old copy as a .bak file.");
     }
     if (!s.message.empty()) {
-        ImGui::Dummy(ImVec2(0, 4 * S()));
         Text(g_fonts.semibold, g_fonts.base * 0.9f, s.messageBad ? col::Bad : col::Good, s.message.c_str());
     }
     ImGui::PopTextWrapPos();
@@ -3673,7 +3674,7 @@ void StoreCard(addons::Host& host, float width)
             if (_stricmp(a->fileName.c_str(), e.file.c_str()) == 0)
                 mine = a.get();
         const bool update = mine && Updater::IsNewer(e.version, mine->version.empty() ? "0" : mine->version);
-        ImGui::Dummy(ImVec2(0, 8 * S()));
+        ImGui::Dummy(ImVec2(0, 0));
         ImGui::PushID(e.file.c_str());
         const float y = ImGui::GetCursorPosY();
         Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, e.name.c_str());
@@ -3682,7 +3683,6 @@ void StoreCard(addons::Host& host, float width)
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * S());
             Tag(("v" + e.version).c_str(), col::Dim);
         }
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), y + 24 * S()));
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner - 130 * S());
         Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, e.description.c_str());
         ImGui::PopTextWrapPos();
@@ -3693,11 +3693,11 @@ void StoreCard(addons::Host& host, float width)
             Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, "Downloading...");
         } else if (mine && !update) {
             Text(g_fonts.semibold, g_fonts.base * 0.85f, col::Good, "Installed");
-        } else if (GhostButton(update ? "Update" : "Get")) {
+        } else if (GhostButton(update ? "Update" : "Get", ImVec2(14, 5))) {
             g_store.Install(e, host.Folder());
         }
         ImGui::SetCursorPosY(std::max(after, ImGui::GetCursorPosY()));
-        ImGui::Dummy(ImVec2(0, 2 * S()));
+        ImGui::Dummy(ImVec2(0, 0)); // (ImGui wants an item after moving the cursor)
         ImGui::PopID();
     }
     EndCard();
@@ -3738,7 +3738,7 @@ void DrawAddonsPage(Ui& ui, float width)
 
     if (host.List().empty()) {
         ImGui::Dummy(ImVec2(0, 4 * S()));
-        Text(g_fonts.regular, g_fonts.base, col::Dim, "No add-ons in the folder yet.");
+        Text(g_fonts.regular, g_fonts.base, col::Dim, "No add-ons installed yet. Get some from the store above.");
     }
     for (const auto& a : host.List()) {
         ImGui::Dummy(ImVec2(0, 4 * S()));
