@@ -1233,11 +1233,11 @@ void DrawQuestStep()
         static const char* steps[] = {
             "1. Install the Meta Horizon app on your phone and sign in with the same Meta account as the headset.",
             "2. Pair the headset (skip this if it already says Connected): tap Menu, then Devices, then Pair new headset, and pick your model. The app asks for a 5-digit pairing code.",
-            "3. Code not showing on the headset? Put it on, open Settings and look in About. The pairing code is listed there and never changes.",
+            "3. No code on the headset? Put it on, open Settings, then About: the pairing code is listed there.",
             "4. Tap your headset in the Devices list and wait until it says Connected.",
-            "5. Tap Headset settings, then Developer mode, and turn it on (it may ask you to set up a free developer account). Restart the headset if it asks.",
-            "6. Plug the headset into this PC with a USB cable.",
-            "7. Put the headset on and keep it awake and active (not in standby), or the USB debugging prompt will not appear. Then choose Allow, and tick \"Always allow from this computer\" so it does not ask again.",
+            "5. Developer mode needs a free Meta developer account. On your phone or PC, go to developer.oculus.com/manage, create an organization (any name works, it is only a label for you), agree to the developer terms, and verify your account if it asks.",
+            "6. In the Horizon app tap your headset, Headset settings, Developer mode, and turn it on (restart if asked).",
+            "7. Plug the headset into this PC with a USB cable, put it on and keep it awake (not in standby), then choose Allow on the USB debugging prompt and tick \"Always allow from this computer\".",
         };
         const float wrap = kContentW - 36, gap = 5;
         float total = 0;
