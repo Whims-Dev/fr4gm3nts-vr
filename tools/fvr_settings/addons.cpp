@@ -1115,6 +1115,10 @@ static fs::path SourceFolder(const LogSource& s)
         id = &FOLDERID_RoamingAppData;
     else if (s.root == "documents")
         id = &FOLDERID_Documents;
+    // Testing: FVR_LOGS_ROOT=<folder> stands in for every root, so a test can follow a copy of a log.
+    wchar_t over[1024]{};
+    if (const DWORD n = GetEnvironmentVariableW(L"FVR_LOGS_ROOT", over, 1024); n > 0 && n < 1024)
+        return fs::path(over) / fs::path(s.dir);
     return KnownFolder(*id) / fs::path(s.dir);
 }
 
