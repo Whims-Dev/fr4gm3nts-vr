@@ -1162,6 +1162,16 @@ void EndCard()
     ImGui::PopStyleColor(2);
 }
 
+// The small caps label at the top of a card. The first content always starts the same distance below it,
+// whatever that content is (ImGui's item spacing otherwise makes the gap depend on what follows).
+constexpr float kCardLabelBlock = 31.0f;
+void CardLabel(const char* text, const ImVec4& color = col::Dim)
+{
+    const float y = ImGui::GetCursorPosY();
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, color, text);
+    ImGui::SetCursorPosY(y + kCardLabelBlock * S());
+}
+
 // Area chart of recent values; newest at the right.
 void Sparkline(ImDrawList* dl, const std::vector<float>& v, ImVec2 a, ImVec2 b, const ImVec4& color)
 {
@@ -1391,8 +1401,7 @@ void LevelsCard(DriverLink& link, Ui& ui, float width)
 
     BeginCard("levels", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "LIVE LEVELS");
-    ImGui::Dummy(ImVec2(0, 6 * S()));
+    CardLabel("LIVE LEVELS");
     LevelMeter("Your mic (what others hear)", ui.meterRms[0], ui.meterPeak[0], ui.peakHold[0], inner);
     // A plain-words verdict on the mic, from your recent loudest moments.
     const char* hint;
@@ -1769,8 +1778,7 @@ void TroubleshootCard(DriverLink& link, Ui& ui, float width)
     const double now = ImGui::GetTime();
     BeginCard("trouble", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "TROUBLESHOOTING");
-    ImGui::Dummy(ImVec2(0, 4 * S()));
+    CardLabel("TROUBLESHOOTING");
     ImDrawList* dl = ImGui::GetWindowDrawList();
     auto dot = [&](const ImVec4& c) {
         const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1842,8 +1850,7 @@ void UpdateCard(float width)
         return;
     BeginCard("update", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Accent, "UPDATE AVAILABLE");
-    ImGui::Dummy(ImVec2(0, 4 * S()));
+    CardLabel("UPDATE AVAILABLE", col::Accent);
     char title[160];
     snprintf(title, sizeof title, "FragmentsVR %s is out  (you have %s)", s.latest.c_str(), Updater::Version());
     Text(g_fonts.semibold, g_fonts.base * 1.1f, col::Text, title);
@@ -1885,8 +1892,7 @@ void UpdateRow(float width)
 {
     const Updater::Snapshot s = g_updater.Get();
     BeginCard("updaterow", width);
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "UPDATES");
-    ImGui::Dummy(ImVec2(0, 4 * S()));
+    CardLabel("UPDATES");
     std::string status = std::string("FragmentsVR ") + Updater::Version();
     ImVec4 color = col::Dim;
     switch (s.state) {
@@ -2233,8 +2239,7 @@ void QuickSetupCard(DriverLink& link, Ui& ui, float width)
 {
     BeginCard("quick", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "QUICK SETUP");
-    ImGui::Dummy(ImVec2(0, 4 * S()));
+    CardLabel("QUICK SETUP");
 
     // The connection test.
     const int state = static_cast<int>(link.StatF("tuneState"));
@@ -3551,8 +3556,7 @@ void WristCard(Ui& ui, float width)
     const WristSettings before = w;
     BeginCard("wrist", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "PLACEMENT");
-    ImGui::Dummy(ImVec2(0, 2 * S()));
+    CardLabel("PLACEMENT");
     Text(g_fonts.semibold, g_fonts.base, col::Text, "Hand");
     if (Segmented({ "Left", "Right" }, &w.hand, inner) && w.custom)
         MirrorPose(w.pose); // keep your placement, on the other wrist
@@ -3604,8 +3608,7 @@ void DrawWatchPage(Ui& ui, float width)
     const WristSettings before = w;
     BeginCard("watch", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "WATCH");
-    ImGui::Dummy(ImVec2(0, 4 * S()));
+    CardLabel("WATCH");
     auto row = [&](const char* id, const char* title, const char* detail, bool* value, bool enabled) {
         ImGui::BeginDisabled(!enabled);
         const float y = ImGui::GetCursorPosY();
@@ -3648,13 +3651,12 @@ void StoreCard(addons::Host& host, float width)
     BeginCard("addonstore", width);
     const float inner = ImGui::GetContentRegionAvail().x;
     const float headY = ImGui::GetCursorPosY();
-    ImGui::SetCursorPosY(headY + 4 * S());
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "ADD-ON STORE");
-    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 78 * S(), headY));
+    CardLabel("ADD-ON STORE");
+    const float after0 = ImGui::GetCursorPosY();
+    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 78 * S(), headY - 4 * S()));
     if (GhostButton("Refresh", ImVec2(12, 4)))
         g_store.Refresh();
-    ImGui::SetCursorPosY(headY + 20 * S()); // the text starts right under the title, beside the button
-    ImGui::Dummy(ImVec2(0, 0));
+    ImGui::SetCursorPosY(after0);
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner - 90 * S());
     if (s.state == Store::State::Loading || (s.state == Store::State::Idle)) {
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, "Loading the list...");
@@ -3713,8 +3715,7 @@ void DrawAddonsPage(Ui& ui, float width)
     }
     addons::Host& host = *ui.addons;
     BeginCard("addons_intro", width);
-    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "ADD-ONS");
-    ImGui::Dummy(ImVec2(0, 4 * S()));
+    CardLabel("ADD-ONS");
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
     Text(g_fonts.regular, g_fonts.base, col::Text,
         "Small Lua scripts that react to what happens in VRChat and show it on your wrist. "
@@ -5382,7 +5383,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             Sleep(20);
         }
     }
-    for (int i = 0; i < 3; ++i) { // a few frames so layout settles
+    for (int i = 0; i < 8; ++i) { // a few frames so layout settles (auto-sized cards take a couple)
         io.DeltaTime = 1.0f / 60.0f;
         if (g_shotHover >= 0 && g_shotHover < 3 && ui.watchButtons[g_shotHover].z > 0) { // --hover: the pointer dot on it too
             const ImVec4& b = ui.watchButtons[g_shotHover];
