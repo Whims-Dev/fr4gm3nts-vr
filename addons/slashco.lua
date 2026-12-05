@@ -1,5 +1,6 @@
 -- SlashCo: round timer and this round's special items, on your left wrist.
 --
+-- Needs the VRChat add-on, which reads VRChat's log and publishes it as events (vrchat.log, vrchat.world).
 -- SlashCo writes its game events to VRChat's log:
 --   "SLASHCO Game setup."                  a round starts
 --   "2 items will spawn outside sealed rooms."  \ how many special
@@ -24,7 +25,8 @@ addon = {
         .. "when the helicopter was called and when you died. "
         .. "The final time stays up for a minute after a round ends. If you join mid-round, it also "
         .. "shows that round's slasher (you're waiting it out in the lobby, so it spoils nothing).",
-    version = "1.7",
+    version = "2.0",
+    requires = "vrchat", -- the VRChat add-on reads VRChat's log and passes it on (events.on below)
 }
 
 local CLOCK_DELAY = 3.5    -- seconds from "Initializing Slashers." to the game's own clock starting (measured by eye in game)
@@ -108,13 +110,13 @@ local function item_chips()
     return chips
 end
 
-function on_world(name, time)
+local function handle_world(name, time)
     in_slashco = name:find("SlashCo", 1, true) ~= nil
     arrived = in_slashco
     reset()
 end
 
-function on_vrchat_log(message, time)
+local function handle_log(message, time)
     if message:find("HandleApplicationQuit", 1, true) then
         in_slashco = false -- VRChat closed: whatever round was going isn't anymore
         reset()
@@ -212,6 +214,9 @@ function on_vrchat_log(message, time)
         end
     end
 end
+
+events.on("vrchat.world", function(e) handle_world(e.name, e.time) end)
+events.on("vrchat.log", function(e) handle_log(e.message, e.time) end)
 
 function on_update()
     if not round_start then

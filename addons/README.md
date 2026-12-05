@@ -1,16 +1,18 @@
 # FragmentsVR add-ons
 
-Add-ons are small [Lua 5.4](https://www.lua.org/manual/5.4/) scripts that react to what
-happens in VRChat and show a few lines on your **left wrist**, like a watch. Every `.lua`
-file in this folder (`Documents\FragmentsVR\Add-ons`) is one add-on.
+Add-ons are small [Lua 5.4](https://www.lua.org/manual/5.4/) scripts that show a few lines
+on your **left wrist**, like a watch. They aren't tied to one game: an add-on can read a
+game's log itself and share what it finds with other add-ons (the VRChat add-on does this
+for VRChat, and SlashCo builds on it, see "Add-ons that talk to each other" below). Every
+`.lua` file in this folder (`Documents\FragmentsVR\Add-ons`) is one add-on.
 
 - Save a file and it reloads right away: no restart needed.
 - Turn add-ons on and off on the **Add-ons** page of the FragmentsVR panel (SteamVR
   dashboard). It also shows each add-on's errors.
-- Add-ons can't read or write files, start programs (except Steam apps, see `fvr.launch_steam`) or use the network, and any single
+- Add-ons can't read or write files (except following a log with `logs.follow`, read-only), start programs (except Steam apps, see `fvr.launch_steam`) or use the network, and any single
   call that runs longer than 250 ms is stopped.
 
-`slashco.lua` (round timer + special items for SlashCo) and `slimevr.lua` (a watch button that starts SlimeVR) are complete examples.
+`vrchat.lua` (reads VRChat's log, publishes it as events), `slashco.lua` (round timer + special items for SlashCo, listens to those events) and `slimevr.lua` (a watch button that starts SlimeVR) are complete examples.
 
 ## An add-on
 
@@ -19,13 +21,14 @@ addon = {
     name = "World clock",
     description = "How long you've been in the current world.",
     version = "1.0",
+    requires = "vrchat", -- needs the VRChat add-on (see below)
 }
 
 local entered = nil
 
-function on_world(name, time)
-    entered = time
-end
+events.on("vrchat.world", function(e)
+    entered = e.time
+end)
 
 function on_update(dt)
     if entered then
@@ -39,21 +42,80 @@ end
 
 ## Things you can define
 
-All optional. `time` is the log line's timestamp in Unix seconds.
+All optional.
 
 | Function | Called |
 |---|---|
 | `on_load()` | Once, after the file has run. |
-| `on_vrchat_log(message, time, level)` | For every line VRChat writes to its log. `message` is the text after the timestamp and level (`level` is e.g. `"Debug"`, `"Warning"`, `"Error"`, or `""` for the extra lines of a multi-line entry). |
-| `on_world(name, time)` | When you enter a world (`name` as VRChat logs it, e.g. `"SlashCo VR"`). Also arrives as a log line. |
 | `on_update(dt)` | About 10 times a second. `dt` = seconds since the last call. |
 | `on_button(id)` | One of your buttons (style `"button"`, below) was pressed: pointed at with the other controller and the trigger pulled. `id` is the button's `id`. |
 | `on_panel_closed(id)` | The user closed one of your panels (its × button), or a newer panel pushed it out. `id` is the panel's id (`""` if it has none). |
+| `on_log_line(id, line)` | Only if you follow a log with `logs.follow`: a raw line of that log (see below). |
+| `on_log_file(id, name)` | Only with `logs.follow`: the followed log is now this file (a new game session started). |
 
-When an add-on loads (FragmentsVR starts, you save the file, or you turn it on), everything
-already in VRChat's current log is replayed to it first, with `fvr.replaying` set to
-`true`. That way an add-on loaded halfway through a game still knows what happened
-before. Use the `time` you're given rather than `fvr.time()` when reacting to log lines.
+## Add-ons that talk to each other
+
+Reading a game's log and understanding it is one job; showing something on the wrist from it
+is another. So an add-on can be a **provider**: it follows a log, makes sense of the lines
+and publishes **events**. Other add-ons listen. Nothing in FragmentsVR itself knows about
+VRChat or any other game: the VRChat add-on is just an add-on.
+
+**Providing** (this is what `vrchat.lua` does):
+
+```lua
+addon = { name = "VRChat", version = "2.0", provides = "vrchat" }
+
+logs.follow{ id = "vrchat", root = "locallow", dir = "VRChat/VRChat", pattern = "output_log_*.txt" }
+
+function on_log_line(source, line)
+    -- ...work out what the line means...
+    events.emit("vrchat.log", { message = "...", time = 1700000000, level = "Debug" })
+end
+```
+
+- `logs.follow{ id, label, root, dir, pattern }` follows the newest file in a folder that
+  matches `pattern` (`*` is a wildcard; it must end in `.txt` or `.log`). `root` is one of
+  `locallow`, `localappdata`, `appdata` or `documents`; `dir` is a folder below it
+  (`/` separators, no `..`). Read-only, up to 4 logs per add-on. The file's current contents
+  arrive first (with `fvr.replaying` set), then new lines as they're written.
+- `events.emit(topic, fields)` publishes an event. `topic` looks like `vrchat.world`: the part
+  before the first dot is a **namespace**, which your add-on must list in `provides` (a
+  string or a list). `fields` is a flat table of strings, numbers and booleans.
+
+**Listening** (this is what `slashco.lua` does):
+
+```lua
+addon = { name = "SlashCo", version = "2.0", requires = "vrchat" }
+
+events.on("vrchat.log", function(e)
+    -- e.message, e.time, e.level
+end)
+```
+
+- `events.on(topic, fn)` calls `fn(event)` with the event's fields in a table. Call it while the
+  add-on loads (at the top of the file or in `on_load`).
+- An add-on that loads later (you turn it on, save the file, or start FragmentsVR in the
+  middle of a game) first gets every event published so far, in order, with `fvr.replaying`
+  set to `true`. So it knows what happened before, exactly like a log replay. Use the `time`
+  in the event rather than `fvr.time()` when reacting to it.
+- `requires = "vrchat"` says which providers it needs. If nothing provides a namespace you
+  use (the provider is turned off or missing), your add-on stops and its card says it is
+  waiting; it starts again, with everything replayed, when the provider is back. If the
+  provider reloads, add-ons listening to it reload too, so nobody keeps stale state.
+
+The events the **VRChat add-on** publishes:
+
+| Topic | Fields |
+|---|---|
+| `vrchat.log` | `message` (the line's text after the timestamp and level), `time` (Unix seconds), `level` (`"Debug"`, `"Warning"`, `"Error"`, or `""` for the extra lines of a multi-line entry). |
+| `vrchat.world` | `name` (as VRChat logs it, e.g. `"SlashCo VR"`), `time`. Published just before the same moment's `vrchat.log` line. |
+
+The same recipe works for any game that writes a log: write a provider for it, and add-ons for that game
+listen to its events.
+
+> Older add-ons defined `on_vrchat_log(message, time, level)` and `on_world(name, time)`. Those are no
+> longer called (an add-on that still has them shows a note on its card). Move the bodies into
+> `events.on("vrchat.log", ...)` and `events.on("vrchat.world", ...)` and add `requires = "vrchat"`.
 
 ## Things you can call
 
@@ -76,8 +138,7 @@ before. Use the `time` you're given rather than `fvr.time()` when reacting to lo
 | `fvr.launch_steam(appid)` | Starts one of your Steam apps (`steam://rungameid/<appid>`); returns `true` if Steam was asked to. Once every 3 s at most, never while replaying. |
 | `fvr.time()` | Now, in Unix seconds (with fractions). |
 | `fvr.format_duration(seconds)` | `"7:42"` or `"1:02:03"`. |
-| `fvr.world()` | The current world's name. |
-| `fvr.replaying` | `true` while the log is being replayed (see above). |
+| `fvr.replaying` | `true` while old log lines or events are being replayed to you (see above). |
 | `fvr.log(...)` | Writes to the panel's log file (`fvr_settings.log`), for debugging. |
 
 Also available: Lua's `string`, `table`, `math`, `utf8` and `coroutine` libraries, and
@@ -88,7 +149,7 @@ Also available: Lua's `string`, `table`, `math`, `utf8` and `coroutine` librarie
 VRChat's log is in `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat\output_log_*.txt`
 (newest file = current session). Worlds made with Udon often write their own events there,
 like SlashCo's `SLASHCO Game setup.`. Search the file for words you expect and match the
-exact text in `on_vrchat_log`.
+exact text in your `vrchat.log` listener.
 
 Please respect worlds that hide information on purpose: don't make add-ons that reveal
 things the game keeps secret from players.

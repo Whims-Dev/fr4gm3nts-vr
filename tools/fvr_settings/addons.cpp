@@ -137,10 +137,157 @@ struct Api
         lua_pushstring(L, b);
         return 1;
     }
-    static int World(lua_State* L)
+    // ---- the plugin setup: log sources and events (addons/README.md, "Add-ons that talk to each other")
+    static bool NameOk(const std::string& n)
     {
-        lua_pushstring(L, g_host->m_world.c_str());
-        return 1;
+        if (n.empty() || n.size() > 32)
+            return false;
+        for (char ch : n)
+            if (!(std::islower(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)) || ch == '_'))
+                return false;
+        return true;
+    }
+    static bool TopicOk(const std::string& t, std::string* ns)
+    {
+        const size_t dot = t.find('.');
+        if (t.size() > 64 || dot == std::string::npos || dot == 0 || dot + 1 >= t.size())
+            return false;
+        for (char ch : t)
+            if (!(std::islower(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)) || ch == '_' || ch == '.'))
+                return false;
+        if (ns)
+            *ns = t.substr(0, dot);
+        return true;
+    }
+    static bool WildMatch(const std::string& pat, const std::string& name)
+    {
+        // '*' matches anything, everything else must match exactly.
+        size_t p = 0, n = 0, star = std::string::npos, mark = 0;
+        while (n < name.size()) {
+            if (p < pat.size() && pat[p] == '*') {
+                star = p++;
+                mark = n;
+            } else if (p < pat.size() && pat[p] == name[n]) {
+                ++p;
+                ++n;
+            } else if (star != std::string::npos) {
+                p = star + 1;
+                n = ++mark;
+            } else {
+                return false;
+            }
+        }
+        while (p < pat.size() && pat[p] == '*')
+            ++p;
+        return p == pat.size();
+    }
+    // logs.follow{ id = "vrchat", label = "VRChat", root = "locallow", dir = "VRChat/VRChat", pattern = "output_log_*.txt" }
+    // Follows the newest file in that folder matching the pattern. Read-only, text logs only.
+    // Every line goes to this add-on's on_log_line(id, line); the file's current contents first, with fvr.replaying set.
+    static int LogsFollow(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        auto str = [&](const char* key, size_t limit) {
+            std::string s;
+            if (lua_getfield(L, 1, key) == LUA_TSTRING)
+                s = lua_tostring(L, -1);
+            lua_pop(L, 1);
+            if (s.size() > limit)
+                s.resize(limit + 1); // too long: fails the checks below
+            return s;
+        };
+        LogSource src;
+        src.id = str("id", 32);
+        src.label = str("label", 40);
+        src.root = str("root", 20);
+        src.dir = str("dir", 120);
+        src.pattern = str("pattern", 60);
+        if (!NameOk(src.id))
+            return luaL_error(L, "logs.follow: id must be 1-32 lower-case letters, digits or _");
+        if (src.root != "locallow" && src.root != "localappdata" && src.root != "appdata" && src.root != "documents")
+            return luaL_error(L, "logs.follow: root must be locallow, localappdata, appdata or documents");
+        if (src.dir.size() > 120 || src.dir.find("..") != std::string::npos || src.dir.find(':') != std::string::npos ||
+            src.dir.find(char(92)) != std::string::npos || (!src.dir.empty() && src.dir[0] == '/'))
+            return luaL_error(L, "logs.follow: dir must be a relative folder path with / separators");
+        bool patOk = src.pattern.size() > 4 && src.pattern.size() <= 60;
+        for (char ch : src.pattern)
+            patOk = patOk && (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.' || ch == '*');
+        const bool txt = src.pattern.size() > 4 && (src.pattern.compare(src.pattern.size() - 4, 4, ".txt") == 0 ||
+                                                     src.pattern.compare(src.pattern.size() - 4, 4, ".log") == 0);
+        if (!patOk || !txt)
+            return luaL_error(L, "logs.follow: pattern must be a file name pattern ending in .txt or .log (e.g. output_log_*.txt)");
+        if (src.label.empty())
+            src.label = src.id;
+        Addon* a = Self(L);
+        for (LogSource& existing : a->sources)
+            if (existing.id == src.id) {
+                existing = src;
+                return 0;
+            }
+        if (a->sources.size() >= 4)
+            return luaL_error(L, "logs.follow: at most 4 logs per add-on");
+        a->sources.push_back(std::move(src));
+        return 0;
+    }
+    // events.emit(topic, table): publish an event for other add-ons. The topic's first part (before the first
+    // dot) must be a namespace this add-on provides (addon.provides). The table holds up to 16 string,
+    // number or boolean fields.
+    static int EventsEmit(lua_State* L)
+    {
+        const std::string topic = luaL_checkstring(L, 1);
+        Addon* a = Self(L);
+        Event ev;
+        if (!TopicOk(topic, &ev.ns))
+            return luaL_error(L, "events.emit: topic must look like vrchat.world (lower-case letters, digits, _ and .)");
+        if (std::find(a->provides.begin(), a->provides.end(), ev.ns) == a->provides.end())
+            return luaL_error(L, "events.emit: this add-on doesn't provide \"%s\" (put provides = \"%s\" in its addon table)", ev.ns.c_str(), ev.ns.c_str());
+        ev.topic = topic;
+        ev.replayed = fvr_replaying(L);
+        if (lua_type(L, 2) == LUA_TTABLE) {
+            lua_pushnil(L);
+            while (lua_next(L, 2) != 0 && ev.fields.size() < 16) {
+                if (lua_type(L, -2) == LUA_TSTRING && lua_rawlen(L, -2) <= 32) {
+                    Value v;
+                    bool ok = true;
+                    if (lua_type(L, -1) == LUA_TSTRING) {
+                        size_t n = 0;
+                        const char* s = lua_tolstring(L, -1, &n);
+                        v.kind = Value::Kind::String;
+                        v.s.assign(s, std::min<size_t>(n, 2000));
+                    } else if (lua_type(L, -1) == LUA_TNUMBER) {
+                        v.kind = Value::Kind::Number;
+                        v.n = lua_tonumber(L, -1);
+                    } else if (lua_type(L, -1) == LUA_TBOOLEAN) {
+                        v.kind = Value::Kind::Bool;
+                        v.b = lua_toboolean(L, -1) != 0;
+                    } else {
+                        ok = false;
+                    }
+                    if (ok)
+                        ev.fields.emplace_back(lua_tostring(L, -2), std::move(v));
+                }
+                lua_pop(L, 1);
+            }
+            lua_settop(L, 2);
+        }
+        g_host->Emit(*a, std::move(ev));
+        return 0;
+    }
+    // events.on(topic, fn): fn(event) is called for every event with that topic (a table of its fields), the
+    // ones from before this add-on loaded first (fvr.replaying is true while it catches up). Call it while the
+    // add-on loads.
+    static int EventsOn(lua_State* L)
+    {
+        const std::string topic = luaL_checkstring(L, 1);
+        luaL_checktype(L, 2, LUA_TFUNCTION);
+        if (!TopicOk(topic, nullptr))
+            return luaL_error(L, "events.on: topic must look like vrchat.world");
+        Addon* a = Self(L);
+        if (a->handlers.size() >= 32 && !a->handlers.count(topic))
+            return luaL_error(L, "events.on: at most 32 topics per add-on");
+        lua_pushvalue(L, 2);
+        a->handlers[topic].push_back(luaL_ref(L, LUA_REGISTRYINDEX));
+        return 0;
     }
     // Lines for hud.set / panel.show from the table at stack index `index`.
     static std::vector<HudLine> ReadLines(lua_State* L, int index, int maxLines)
@@ -526,10 +673,6 @@ void Host::Start(const fs::path& bundled)
             m_disabled.push_back(line);
     }
 
-    // Start reading VRChat's current log at its end; each add-on gets what's already in
-    // it replayed when it loads (so a round already in progress is picked up).
-    m_logDir = KnownFolder(FOLDERID_LocalAppDataLow) / "VRChat" / "VRChat";
-    ReadLog();
     Scan();
 }
 
@@ -563,9 +706,10 @@ void Host::Scan()
             a->name = f.stem().string();
             a->enabled = std::find(m_disabled.begin(), m_disabled.end(), a->fileName) == m_disabled.end();
             a->modified = FileTime(f);
-            if (a->enabled)
-                Load(*a);
+            Addon* raw = a.get();
             m_addons.push_back(std::move(a));
+            if (raw->enabled)
+                Load(*raw);
         } else if (FileTime(f) != (*it)->modified) {
             (*it)->modified = FileTime(f);
             if ((*it)->enabled) {
@@ -576,6 +720,7 @@ void Host::Scan()
         }
     }
     std::sort(m_addons.begin(), m_addons.end(), [](const auto& a, const auto& b) { return a->fileName < b->fileName; });
+    ResolveDependencies();
 }
 
 void Host::Load(Addon& a)
@@ -613,7 +758,7 @@ void Host::Load(Addon& a)
     lua_pop(L, 1);
 
     const luaL_Reg fvr[] = { { "time", Api::Time }, { "log", Api::LogFn }, { "format_duration", Api::FormatDuration },
-        { "world", Api::World }, { "process_running", Api::ProcessRunning }, { "launch_steam", Api::LaunchSteam },
+        { "process_running", Api::ProcessRunning }, { "launch_steam", Api::LaunchSteam },
         { nullptr, nullptr } };
     luaL_newlib(L, fvr);
     lua_pushboolean(L, 0);
@@ -628,6 +773,12 @@ void Host::Load(Addon& a)
     const luaL_Reg watch[] = { { "buttons", Api::WatchButtons }, { nullptr, nullptr } };
     luaL_newlib(L, watch);
     lua_setglobal(L, "watch");
+    const luaL_Reg logs[] = { { "follow", Api::LogsFollow }, { nullptr, nullptr } };
+    luaL_newlib(L, logs);
+    lua_setglobal(L, "logs");
+    const luaL_Reg events[] = { { "emit", Api::EventsEmit }, { "on", Api::EventsOn }, { nullptr, nullptr } };
+    luaL_newlib(L, events);
+    lua_setglobal(L, "events");
 
     lua_sethook(L, Watchdog, LUA_MASKCOUNT, 10000);
 
@@ -650,6 +801,24 @@ void Host::Load(Addon& a)
         field("name", &a.name);
         field("description", &a.description);
         field("version", &a.version);
+        // provides = "vrchat" (or a list): the namespaces this add-on publishes events in. requires likewise.
+        auto names = [&](const char* key, std::vector<std::string>* out) {
+            out->clear();
+            const int t = lua_getfield(L, -1, key);
+            if (t == LUA_TSTRING && Api::NameOk(lua_tostring(L, -1))) {
+                out->push_back(lua_tostring(L, -1));
+            } else if (t == LUA_TTABLE) {
+                for (lua_Integer i = 1, n = luaL_len(L, -1); i <= n && i <= 8; ++i) {
+                    lua_geti(L, -1, i);
+                    if (lua_type(L, -1) == LUA_TSTRING && Api::NameOk(lua_tostring(L, -1)))
+                        out->push_back(lua_tostring(L, -1));
+                    lua_pop(L, 1);
+                }
+            }
+            lua_pop(L, 1);
+        };
+        names("provides", &a.provides);
+        names("requires", &a.requires_);
     }
     lua_pop(L, 1);
 
@@ -659,8 +828,32 @@ void Host::Load(Addon& a)
     } else {
         lua_pop(L, 1);
     }
-    ReplayTo(a);
+    // Older add-ons were handed VRChat's log lines directly (on_vrchat_log / on_world). That moved into the
+    // VRChat add-on's events, so they'd wait for lines that never come: say so on the card.
+    a.note.clear();
+    for (const char* legacy : { "on_vrchat_log", "on_world" }) {
+        if (lua_getglobal(L, legacy) == LUA_TFUNCTION)
+            a.note = std::string("Written for an older FragmentsVR (it defines ") + legacy + "): that is no longer called. Update it from the store, or see the README to move it to events.on(\"vrchat.log\", ...).";
+        lua_pop(L, 1);
+    }
+    // What it needs: what it requires plus every namespace it listens to.
+    a.needs.clear();
+    for (const std::string& ns : a.requires_)
+        a.needs.insert(ns);
+    for (const auto& h : a.handlers)
+        a.needs.insert(h.first.substr(0, h.first.find('.')));
+    // Followed logs: what's in the current file is replayed first (so an add-on loaded mid-session
+    // knows what happened before), then new lines as they come. Then the events already published.
+    if (!m_demo) {
+        SetReplaying(a, true);
+        for (size_t i = 0; i < a.sources.size() && a.L; ++i)
+            ReadSource(a, i);
+        if (a.L)
+            SetReplaying(a, false);
+    }
+    ReplayEvents(a);
     Log("add-ons: loaded " + a.fileName + (a.error.empty() ? "" : " (" + a.error + ")"));
+    ResolveDependencies();
 }
 
 void Host::Unload(Addon& a)
@@ -668,6 +861,18 @@ void Host::Unload(Addon& a)
     if (a.L) {
         lua_close(a.L);
         a.L = nullptr;
+        a.handlers.clear();
+        a.sources.clear();
+        // Whatever this add-on published goes with it, and add-ons built on it stop until it's back
+        // (they'd keep stale state otherwise): they replay everything when it loads again.
+        for (const std::string& ns : a.provides) {
+            m_events.erase(std::remove_if(m_events.begin(), m_events.end(), [&](const Event& e) { return e.ns == ns; }), m_events.end());
+            for (auto& other : m_addons)
+                if (other.get() != &a && other->L && other->needs.count(ns)) {
+                    Unload(*other);
+                    other->waiting = ns;
+                }
+        }
     }
     if (!a.hud.empty() || !a.panels.empty() || !a.buttons.empty()) {
         a.hud.clear();
@@ -736,58 +941,139 @@ bool Host::Call(Addon& a, const char* what, int args)
     return false;
 }
 
-void Host::Deliver(Addon& a, const LogLine& line)
+void Host::SetReplaying(Addon& a, bool on)
 {
     if (!a.L)
         return;
-    static const char kRoom[] = "[Behaviour] Entering Room: ";
-    if (line.message.compare(0, sizeof(kRoom) - 1, kRoom) == 0) {
-        if (lua_getglobal(a.L, "on_world") == LUA_TFUNCTION) {
-            lua_pushstring(a.L, line.message.c_str() + sizeof(kRoom) - 1);
-            lua_pushnumber(a.L, line.time);
-            if (!Call(a, "on_world", 2))
-                return;
-        } else {
-            lua_pop(a.L, 1);
-        }
-    }
-    if (lua_getglobal(a.L, "on_vrchat_log") == LUA_TFUNCTION) {
-        lua_pushlstring(a.L, line.message.data(), line.message.size());
-        lua_pushnumber(a.L, line.time);
-        lua_pushlstring(a.L, line.level.data(), line.level.size());
-        Call(a, "on_vrchat_log", 3);
-    } else {
+    lua_getglobal(a.L, "fvr");
+    lua_pushboolean(a.L, on ? 1 : 0);
+    lua_setfield(a.L, -2, "replaying");
+    lua_pop(a.L, 1);
+}
+
+// One raw line of a followed log goes to the add-on's on_log_line(id, line).
+void Host::DeliverLine(Addon& a, const std::string& id, const std::string& line)
+{
+    if (!a.L)
+        return;
+    if (lua_getglobal(a.L, "on_log_line") != LUA_TFUNCTION) {
         lua_pop(a.L, 1);
+        return;
+    }
+    lua_pushlstring(a.L, id.data(), id.size());
+    lua_pushlstring(a.L, line.data(), line.size());
+    Call(a, "on_log_line", 2);
+}
+
+void Host::Emit(Addon& from, Event ev)
+{
+    constexpr size_t kMaxEvents = 200000; // kept so add-ons loaded later catch up (the oldest go first)
+    ev.seq = ++m_eventSeq;
+    const bool replayed = ev.replayed;
+    m_events.push_back(ev);
+    if (m_events.size() > kMaxEvents)
+        m_events.erase(m_events.begin(), m_events.begin() + kMaxEvents / 10);
+    for (auto& a : m_addons) {
+        if (a.get() == &from || !a->enabled || !a->L)
+            continue;
+        if (a->handlers.count(ev.topic))
+            DeliverEvent(*a, ev, replayed);
     }
 }
 
-// Everything already in the current VRChat log, so an add-on loaded mid-session knows
-// what happened before (fvr.replaying is true meanwhile).
-void Host::ReplayTo(Addon& a)
+void Host::DeliverEvent(Addon& a, const Event& ev, bool replaying)
 {
-    if (!a.L || m_logFile.empty())
+    const auto it = a.handlers.find(ev.topic);
+    if (!a.L || it == a.handlers.end())
         return;
-    std::string text = ReadFile(m_logFile);
-    text.resize(std::min<size_t>(text.size(), m_logOffset));
-    const size_t lastNewline = text.rfind('\n');
-    text.resize(lastNewline == std::string::npos ? 0 : lastNewline + 1);
-    LogLine last;
-    const auto lines = ParseLines(text, &last, nullptr);
-    lua_getglobal(a.L, "fvr");
-    lua_pushboolean(a.L, 1);
-    lua_setfield(a.L, -2, "replaying");
-    lua_pop(a.L, 1);
-    for (const LogLine& line : lines) {
+    const std::vector<int> refs = it->second; // (a handler could change the list)
+    for (int ref : refs) {
         if (!a.L)
             return; // an error stopped it
-        Deliver(a, line);
+        lua_rawgeti(a.L, LUA_REGISTRYINDEX, ref);
+        lua_createtable(a.L, 0, static_cast<int>(ev.fields.size()) + 1);
+        for (const auto& f : ev.fields) {
+            switch (f.second.kind) {
+            case Value::Kind::String: lua_pushlstring(a.L, f.second.s.data(), f.second.s.size()); break;
+            case Value::Kind::Number: lua_pushnumber(a.L, f.second.n); break;
+            case Value::Kind::Bool: lua_pushboolean(a.L, f.second.b ? 1 : 0); break;
+            }
+            lua_setfield(a.L, -2, f.first.c_str());
+        }
+        if (replaying)
+            SetReplaying(a, true);
+        const std::string what = "event " + ev.topic;
+        Call(a, what.c_str(), 1);
+        if (replaying)
+            SetReplaying(a, false);
     }
-    if (a.L) {
-        lua_getglobal(a.L, "fvr");
-        lua_pushboolean(a.L, 0);
-        lua_setfield(a.L, -2, "replaying");
-        lua_pop(a.L, 1);
+}
+
+// Every event published so far, in order, to an add-on that just loaded.
+void Host::ReplayEvents(Addon& a)
+{
+    if (!a.L || a.handlers.empty())
+        return;
+    const size_t n = m_events.size();
+    for (size_t i = 0; i < n && i < m_events.size() && a.L; ++i) {
+        if (!a.handlers.count(m_events[i].topic))
+            continue;
+        const Event ev = m_events[i];
+        DeliverEvent(a, ev, true);
     }
+}
+
+bool Host::Provided(const std::string& ns, const Addon* except) const
+{
+    for (const auto& a : m_addons)
+        if (a.get() != except && a->enabled && a->L && std::find(a->provides.begin(), a->provides.end(), ns) != a->provides.end())
+            return true;
+    return false;
+}
+
+// Add-ons that need a namespace nobody provides stop (and say so on their card); when something provides
+// it again they start, with everything replayed.
+void Host::ResolveDependencies()
+{
+    if (m_resolving)
+        return;
+    m_resolving = true;
+    for (int pass = 0, changed = 1; changed && pass < 8; ++pass) {
+        changed = 0;
+        for (auto& up : m_addons) {
+            Addon& a = *up;
+            if (!a.enabled)
+                continue;
+            std::string missing;
+            for (const std::string& ns : a.needs)
+                if (!Provided(ns, &a)) {
+                    missing = ns;
+                    break;
+                }
+            if (a.L && !missing.empty()) {
+                Unload(a);
+                a.waiting = missing;
+                changed = 1;
+            } else if (!a.L && !a.waiting.empty() && missing.empty()) {
+                a.waiting.clear();
+                Load(a);
+                changed = 1;
+            } else if (!a.L && !a.waiting.empty()) {
+                a.waiting = missing;
+            }
+        }
+    }
+    m_resolving = false;
+}
+
+std::vector<std::string> Host::SourceStatus() const
+{
+    std::vector<std::string> out;
+    for (const auto& a : m_addons)
+        if (a->enabled && (a->L || m_demo))
+            for (const LogSource& s : a->sources)
+                out.push_back(s.label + ": " + (s.fileName.empty() ? "waiting for a log file (start the game)" : "following " + s.fileName));
+    return out;
 }
 
 std::vector<Host::LogLine> Host::ParseLines(const std::string& text, LogLine* last, std::string* partial)
@@ -808,6 +1094,7 @@ std::vector<Host::LogLine> Host::ParseLines(const std::string& text, LogLine* la
         if (line.empty())
             continue;
         LogLine l;
+        l.raw = line;
         if (ParseHeader(line, &l.time, &l.level, &l.message)) {
             *last = l;
         } else {
@@ -819,15 +1106,29 @@ std::vector<Host::LogLine> Host::ParseLines(const std::string& text, LogLine* la
     return out;
 }
 
-void Host::ReadLog()
+static fs::path SourceFolder(const LogSource& s)
 {
-    m_lastLogPoll = Now();
+    const KNOWNFOLDERID* id = &FOLDERID_LocalAppDataLow;
+    if (s.root == "localappdata")
+        id = &FOLDERID_LocalAppData;
+    else if (s.root == "appdata")
+        id = &FOLDERID_RoamingAppData;
+    else if (s.root == "documents")
+        id = &FOLDERID_Documents;
+    return KnownFolder(*id) / fs::path(s.dir);
+}
+
+// Follows one log: the newest file matching its pattern. The first time, what's in the file is delivered
+// (the caller has fvr.replaying on); after that, what's new, and a newer file is read from its start.
+void Host::ReadSource(Addon& a, size_t index)
+{
     std::error_code ec;
+    const fs::path dir = SourceFolder(a.sources[index]);
+    const std::string pattern = a.sources[index].pattern;
     fs::path newest;
     fs::file_time_type newestTime{};
-    for (const auto& e : fs::directory_iterator(m_logDir, ec)) {
-        const std::string name = e.path().filename().string();
-        if (name.rfind("output_log_", 0) != 0 || e.path().extension() != ".txt")
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (!Api::WildMatch(pattern, e.path().filename().string()))
             continue;
         const auto t = e.last_write_time(ec);
         if (newest.empty() || t > newestTime) {
@@ -840,48 +1141,73 @@ void Host::ReadLog()
     const uint64_t size = fs::file_size(newest, ec);
     if (ec)
         return;
-    if (newest != m_logFile) {
-        const bool first = m_logFile.empty();
-        m_logFile = newest;
-        m_logName = newest.filename().string();
-        m_partial.clear();
-        // At startup, skip what's already there (replayed per add-on instead); a log that
-        // appears later is a new VRChat session: read it from the start.
-        m_logOffset = first ? size : 0;
-        if (first) {
-            LogLine last;
-            for (const LogLine& l : ParseLines(ReadFile(m_logFile).substr(0, size), &last, nullptr)) {
-                if (l.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
-                    m_world = l.message.substr(27);
-                if (m_lineListener)
-                    m_lineListener(l.message, l.time);
-            }
+    LogSource* src = &a.sources[index];
+    const std::string id = src->id;
+    std::string text;
+    if (newest != src->file) {
+        const bool first = src->file.empty();
+        src->file = newest;
+        src->fileName = newest.filename().string();
+        src->partial.clear();
+        src->offset = 0;
+        Log("add-ons: " + a.fileName + " is reading " + src->fileName);
+        if (a.L && lua_getglobal(a.L, "on_log_file") == LUA_TFUNCTION) {
+            lua_pushlstring(a.L, id.data(), id.size());
+            lua_pushlstring(a.L, src->fileName.data(), src->fileName.size());
+            if (!Call(a, "on_log_file", 2))
+                return;
+        } else if (a.L) {
+            lua_pop(a.L, 1);
         }
-        Log("add-ons: reading VRChat log " + m_logName);
+        if (index >= a.sources.size())
+            return;
+        src = &a.sources[index];
+        if (first) {
+            // What's already in it, up to its current end.
+            text = ReadFile(newest);
+            text.resize(std::min<size_t>(text.size(), size));
+            src->offset = text.size();
+        }
     }
-    if (size < m_logOffset)
-        m_logOffset = 0; // replaced
-    if (size == m_logOffset)
-        return;
-
-    std::ifstream f(m_logFile, std::ios::binary);
-    f.seekg(static_cast<std::streamoff>(m_logOffset));
-    std::string chunk(static_cast<size_t>(size - m_logOffset), '\0');
-    f.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-    chunk.resize(static_cast<size_t>(f.gcount()));
-    m_logOffset += chunk.size();
-
-    std::string text = m_partial + chunk;
-    m_partial.clear();
-    for (const LogLine& line : ParseLines(text, &m_last, &m_partial)) {
-        if (line.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
-            m_world = line.message.substr(27);
-        if (m_lineListener)
-            m_lineListener(line.message, line.time);
-        for (auto& a : m_addons)
-            if (a->enabled)
-                Deliver(*a, line);
+    if (text.empty()) {
+        if (size < src->offset)
+            src->offset = 0; // replaced
+        if (size == src->offset)
+            return;
+        std::ifstream f(src->file, std::ios::binary);
+        f.seekg(static_cast<std::streamoff>(src->offset));
+        std::string chunk(static_cast<size_t>(size - src->offset), '\0');
+        f.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        chunk.resize(static_cast<size_t>(f.gcount()));
+        src->offset += chunk.size();
+        text = std::move(chunk);
     }
+    text = src->partial + text;
+    src->partial.clear();
+    size_t start = 0;
+    while (start < text.size() && a.L) {
+        const size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) {
+            if (index < a.sources.size())
+                a.sources[index].partial = text.substr(start);
+            break;
+        }
+        std::string line = text.substr(start, nl - start);
+        start = nl + 1;
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (!line.empty())
+            DeliverLine(a, id, line);
+    }
+}
+
+void Host::ReadSources()
+{
+    m_lastLogPoll = Now();
+    for (auto& a : m_addons)
+        if (a->enabled && a->L)
+            for (size_t i = 0; i < a->sources.size() && a->L; ++i)
+                ReadSource(*a, i);
 }
 
 void Host::Update()
@@ -892,7 +1218,7 @@ void Host::Update()
     if (now - m_lastScan > 1.0)
         Scan(); // new, changed or removed files
     if (now - m_lastLogPoll > 0.25)
-        ReadLog();
+        ReadSources();
     for (auto& [addon, id] : std::exchange(m_evicted, {})) // panels a newer one pushed out
         for (auto& a : m_addons) {
             if (a.get() != addon || !a->L || !a->enabled)
@@ -929,10 +1255,12 @@ void Host::SetEnabled(Addon& a, bool enabled)
     if (!enabled)
         m_disabled.push_back(a.fileName);
     SaveDisabled();
+    a.waiting.clear();
     if (enabled)
         Load(a);
     else
         Unload(a);
+    ResolveDependencies();
     ++m_hudVersion;
 }
 
@@ -1013,13 +1341,10 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double unt
             tick(nextTick);
         }
         m_testClock = std::max(m_testClock, line.time);
-        if (line.message.rfind("[Behaviour] Entering Room: ", 0) == 0)
-            m_world = line.message.substr(27);
-        if (m_lineListener)
-            m_lineListener(line.message, line.time);
+        // The raw line goes to every add-on that follows a log, as if it had been read from the file.
         for (auto& a : m_addons)
-            if (a->enabled)
-                Deliver(*a, line);
+            for (size_t i = 0; i < a->sources.size() && a->enabled && a->L; ++i)
+                DeliverLine(*a, a->sources[i].id, line.raw);
         report(line.time);
     }
     if (until > 0)
@@ -1033,7 +1358,6 @@ void Host::FillDemo()
 {
     m_demo = true;
     m_folder = "C:\\Users\\you\\Documents\\FragmentsVR\\Add-ons";
-    m_logName = "output_log_2026-11-28_21-48-20.txt";
     auto a = std::make_unique<Addon>();
     a->fileName = "slashco.lua";
     a->name = "SlashCo";
@@ -1044,12 +1368,17 @@ void Host::FillDemo()
     HudLine health{ "Health 8", 0.8f, 0x6BE38A, "meter" };
     health.value = 8;
     health.max = 10;
+    LogSource demoLog;
+    demoLog.id = "vrchat";
+    demoLog.label = "VRChat";
+    demoLog.fileName = "output_log_2026-11-28_21-48-20.txt";
+    a->sources.push_back(demoLog);
     a->hud = { { "SlashCo round", 0.75f, 0, "label" }, { "7:42", 2.6f, 0 }, health, items };
     m_addons.push_back(std::move(a));
     auto b = std::make_unique<Addon>();
     b->fileName = "my_test.lua";
     b->name = "my_test";
-    b->error = "my_test.lua:12: attempt to call a nil value (global 'hud_set') (in on_vrchat_log)";
+    b->error = "my_test.lua:12: attempt to call a nil value (global 'hud_set') (in event vrchat.log)";
     m_addons.push_back(std::move(b));
     auto c = std::make_unique<Addon>();
     c->fileName = "world_clock.lua";

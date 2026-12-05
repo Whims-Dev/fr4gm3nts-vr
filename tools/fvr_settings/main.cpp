@@ -3718,7 +3718,7 @@ void DrawAddonsPage(Ui& ui, float width)
     CardLabel("ADD-ONS");
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
     Text(g_fonts.regular, g_fonts.base, col::Text,
-        "Small Lua scripts that react to what happens in VRChat and show it on your wrist. "
+        "Small Lua scripts that show things on your wrist. Some read a game's log (the VRChat add-on does), others build on what those find. "
         "Put .lua files in the add-ons folder: changes load right away. What they show appears under the watch "
         "(placed on the Watch page).");
     ImGui::PopTextWrapPos();
@@ -3731,8 +3731,11 @@ void DrawAddonsPage(Ui& ui, float width)
     const bool reload = GhostButton("Reload all");
     ImGui::SameLine(0, 18 * S());
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10 * S());
-    const std::string following = host.VrchatLogName().empty() ? "No VRChat log yet: start VRChat."
-                                                                : "Following VRChat's " + host.VrchatLogName();
+    std::string following;
+    for (const std::string& line : host.SourceStatus())
+        following += (following.empty() ? "" : "   ") + line;
+    if (following.empty())
+        following = "No add-on is following a log right now.";
     Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, following.c_str());
     EndCard();
     ImGui::Dummy(ImVec2(0, 4 * S()));
@@ -3763,8 +3766,13 @@ void DrawAddonsPage(Ui& ui, float width)
         ImGui::Dummy(ImVec2(0, 4 * S()));
         if (!a->error.empty())
             Text(g_fonts.regular, g_fonts.base * 0.85f, col::Bad, ("Stopped: " + a->error).c_str());
+        else if (a->enabled && !a->waiting.empty())
+            Text(g_fonts.regular, g_fonts.base * 0.85f, col::Warn,
+                ("Waiting for the \"" + a->waiting + "\" add-on, which this one gets its events from. Turn it on, or add it from the store.").c_str());
         else
             Text(g_fonts.semibold, g_fonts.base * 0.8f, a->enabled ? col::Good : col::Dim, a->enabled ? "Running" : "Off");
+        if (a->enabled && a->L && !a->note.empty())
+            Text(g_fonts.regular, g_fonts.base * 0.85f, col::Warn, a->note.c_str());
         ImGui::PopTextWrapPos();
         if (a->enabled && !a->hud.empty()) {
             // What it shows on your wrist right now.
@@ -5924,6 +5932,32 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         host.SetLogger([](const std::string& line) { Log("%s", line.c_str()); });
         host.Start(dir);
         Log("started");
+        // The plugin setup, live: the VRChat add-on follows the real log and the others get its events.
+        auto show = [&](const char* label) {
+            for (int i = 0; i < 6; ++i) {
+                host.Update();
+                Sleep(150);
+            }
+            Log("--- %s", label);
+            for (const auto& a : host.List()) {
+                std::string hud;
+                for (const auto& l : a->hud)
+                    hud += " | " + l.text;
+                Log("%s: %s%s%s%s", a->fileName.c_str(), a->L ? "running" : "stopped", a->waiting.empty() ? "" : (" (waiting for " + a->waiting + ")").c_str(),
+                    a->error.empty() ? "" : (" ERROR " + a->error).c_str(), (hud + (a->note.empty() ? "" : "  NOTE: " + a->note)).c_str());
+            }
+            for (const std::string& line : host.SourceStatus())
+                Log("source %s", line.c_str());
+        };
+        show("after start");
+        for (const auto& a : host.List())
+            if (a->fileName == "vrchat.lua") {
+                host.SetEnabled(*a, false);
+                show("vrchat.lua turned off");
+                host.SetEnabled(*a, true);
+                show("vrchat.lua turned on again");
+                break;
+            }
         return 0;
     }
     const size_t addonTest = a.find(L"--test-addons");

@@ -3,9 +3,9 @@
                    {
                        "file":  "slashco.lua",
                        "name":  "SlashCo",
-                       "version":  "1.7",
+                       "version":  "2.0",
                        "description":  "Round timer and the round\u0027s special items, on your wrist, plus your health, when the helicopter was called and when you died. The final time stays up for a minute after a round ends. If you join mid-round, it also shows that round\u0027s slasher (you\u0027re waiting it out in the lobby, so it spoils nothing).",
-                       "sha256":  "41f217d55c608219a87a4290e464e6ea705f9828ff97284be48f193e14baa07c"
+                       "sha256":  "4d2afdeea5898d2b9c41de17bd20f32ceffc466ed08c7993af57bef736f93021"
                    },
                    {
                        "file":  "slimevr.lua",
@@ -17,9 +17,9 @@
                    {
                        "file":  "vrchat.lua",
                        "name":  "VRChat",
-                       "version":  "1.4",
+                       "version":  "2.0",
                        "description":  "Time in the current instance, with the world\u0027s name, the instance type (Public, Friends+, Invite...) and how many people are in it. Its People button shows who joined and left (scroll it with the stick); its Alerts button lists friend requests, invites and boops as they arrive.",
-                       "sha256":  "48b08c0cf492defe99ec4acf1a213ba5a72a1e1219c15d46a2b8f72000bbdb3a"
+                       "sha256":  "7ae6c67962a83dc584c2f3cd7061e1933cd24707f2c6a84026f3478471b9cab2"
                    }
                ]
 }

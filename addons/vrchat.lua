@@ -1,8 +1,14 @@
 -- VRChat: how long you've been in this instance, its world, type and player count, and
 -- a People button that opens who joined and left.
 --
+-- This add-on reads VRChat's log and shares it with other add-ons (so they aren't tied to the log's
+-- location or format): it publishes these events, and any add-on can listen with events.on.
+--   vrchat.log    { message, time, level }   every log line (time = Unix seconds, from the line's timestamp)
+--   vrchat.world  { name, time }             you entered a world
+-- Turn this add-on off and the ones that listen to it wait until it's back.
+--
 -- From VRChat's own log lines:
---   "[Behaviour] Entering Room: SlashCo VR"                      a new world (on_world)
+--   "[Behaviour] Entering Room: SlashCo VR"                      a new world (vrchat.world)
 --   "[Behaviour] Joining wrld_...:11044~hidden(usr_...)~region(us)"  the instance and its type
 --   "[Behaviour] Initialized PlayerAPI "Name" is local"          that's you
 --   "[Behaviour] OnPlayerJoined Name (usr_...)"                  someone's in (you too)
@@ -17,8 +23,13 @@ addon = {
         .. "(Public, Friends+, Invite...) and how many people are in it. Its People button "
         .. "shows who joined and left (scroll it with the stick); its Alerts button lists friend "
         .. "requests, invites and boops as they arrive.",
-    version = "1.4",
+    version = "2.0",
+    provides = "vrchat",
 }
+
+local bus = events -- (this file has its own list called events below)
+
+logs.follow{ id = "vrchat", label = "VRChat", root = "locallow", dir = "VRChat/VRChat", pattern = "output_log_*.txt" }
 
 local GREY = "#9AA3B5"
 local SHOWN = 50 -- people listed in the panel (it scrolls)
@@ -80,7 +91,7 @@ local function leave()
     panel.hide()
 end
 
-function on_world(name, time)
+local function handle_world(name, time)
     -- Entering a world: a fresh instance, an empty player list and no history yet.
     world, joined = name, time
     players, count, events = {}, 0, {}
@@ -134,7 +145,7 @@ local function notified(message, time)
     end
 end
 
-function on_vrchat_log(message, time)
+local function handle_log(message, time)
     if message:sub(1, 21) == "Received Notification" then
         notified(message, time)
         return
@@ -174,6 +185,36 @@ function on_vrchat_log(message, time)
         count = count - 1
         remember(name, false, time)
     end
+end
+
+-- A log line looks like "2026.11.28 21:49:41 Debug      -  message"; the extra lines of a multi-line
+-- entry have no header and share the previous line's time.
+local last_time = 0
+
+local function split_line(line)
+    local y, mo, d, h, mi, s = line:match("^(%d%d%d%d)%.(%d%d)%.(%d%d) (%d%d):(%d%d):(%d%d) ")
+    local dash = y and line:find(" -  ", 20, true)
+    if dash then
+        last_time = os.time({ year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+            hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) })
+        local level = line:sub(21, dash - 1):gsub("%s+$", "")
+        return line:sub(dash + 4), last_time, level
+    end
+    return line, last_time, ""
+end
+
+local ROOM = "[Behaviour] Entering Room: "
+
+-- Every line of the followed log arrives here (the current file's contents first, then new lines).
+function on_log_line(source, line)
+    local message, time, level = split_line(line)
+    if message:sub(1, #ROOM) == ROOM then
+        local name = message:sub(#ROOM + 1)
+        bus.emit("vrchat.world", { name = name, time = time })
+        handle_world(name, time)
+    end
+    bus.emit("vrchat.log", { message = message, time = time, level = level })
+    handle_log(message, time)
 end
 
 -- The People panel: who came and went here, newest first.

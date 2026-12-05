@@ -8,7 +8,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <deque>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -65,6 +68,36 @@ struct Panel
     uint64_t openedAt = 0;
 };
 
+// A value in an event's payload: a string, number or boolean (events carry flat tables of these).
+struct Value
+{
+    enum class Kind { String, Number, Bool } kind = Kind::String;
+    std::string s;
+    double n = 0;
+    bool b = false;
+};
+
+// Something an add-on published with events.emit (see addons/README.md, "Add-ons that talk to each other").
+struct Event
+{
+    uint64_t seq = 0;
+    std::string topic;                           // "vrchat.world"
+    std::string ns;                              // "vrchat": the namespace the publisher provides
+    std::vector<std::pair<std::string, Value>> fields;
+    bool replayed = false;                       // published while the publisher was catching up on old log lines
+};
+
+// A log file an add-on follows (logs.follow): the newest file in a folder matching a pattern, read as it grows.
+struct LogSource
+{
+    std::string id, label;
+    std::string root, dir, pattern;              // known folder alias, sub folder, "output_log_*.txt"
+    std::filesystem::path file;                  // the file being followed now
+    std::string fileName;
+    uint64_t offset = 0;
+    std::string partial;                         // an unfinished last line
+};
+
 struct Addon
 {
     std::filesystem::path file;
@@ -80,6 +113,14 @@ struct Addon
     int64_t modified = 0;                   // file time, for reloading on change
     lua_State* L = nullptr;
     double callStart = 0;                   // for stopping scripts that hang
+    // Plugin setup: an add-on can provide a namespace ("vrchat": it publishes "vrchat.*" events) and
+    // require others. `waiting` is set while it's stopped because something it needs isn't running.
+    std::vector<std::string> provides, requires_;
+    std::set<std::string> needs;     // namespaces it uses: what it requires plus every topic it listens to
+    std::map<std::string, std::vector<int>> handlers; // events.on: topic -> Lua registry refs
+    std::vector<LogSource> sources;
+    std::string waiting;
+    std::string note;                       // shown on its card while it runs (e.g. written for an older FragmentsVR)
 };
 
 class Host
@@ -91,11 +132,6 @@ public:
     void SetLogger(std::function<void(const std::string&)> log) { m_log = std::move(log); }
     // Every VRChat log line as it's read (the panel's own features use them too, like the
     // join/leave feed). At startup the current log's earlier lines arrive first.
-    void SetLineListener(std::function<void(const std::string& message, double time)> listener)
-    {
-        m_lineListener = std::move(listener);
-    }
-
     // Finds the folder, installs the bundled examples (once each) from `bundled`, loads all.
     void Start(const std::filesystem::path& bundled);
     // Reads new VRChat log lines, ticks add-ons (~10 Hz) and reloads changed files.
@@ -107,7 +143,8 @@ public:
     void SetEnabled(Addon& a, bool enabled);
     void ReloadAll();
     const std::filesystem::path& Folder() const { return m_folder; }
-    const std::string& VrchatLogName() const { return m_logName; }
+    // What the add-ons' log sources are reading now, one line each ("VRChat: output_log_...txt"), for the Add-ons page.
+    std::vector<std::string> SourceStatus() const;
 
     // Bumped whenever any add-on's wrist lines or panel change (or one is enabled/disabled).
     uint64_t HudVersion() const { return m_hudVersion; }
@@ -138,7 +175,7 @@ private:
     friend struct Api;
     struct LogLine
     {
-        std::string message, level;
+        std::string message, level, raw;
         double time = 0; // Unix seconds, from the line's timestamp
     };
 
@@ -146,9 +183,16 @@ private:
     void Load(Addon& a);
     void Unload(Addon& a);
     bool Call(Addon& a, const char* what, int args); // runs the function + args on top of the stack
-    void Deliver(Addon& a, const LogLine& line);
-    void ReplayTo(Addon& a);
-    void ReadLog();
+    // Log sources and events (the plugin setup).
+    void ReadSources();                                  // polls every add-on's followed logs
+    void ReadSource(Addon& a, size_t index);
+    void DeliverLine(Addon& a, const std::string& id, const std::string& line);
+    void SetReplaying(Addon& a, bool on);
+    void Emit(Addon& from, Event ev);                    // events.emit
+    void DeliverEvent(Addon& a, const Event& ev, bool replaying);
+    void ReplayEvents(Addon& a);                         // everything retained, in order, to a newly loaded add-on
+    void ResolveDependencies();                          // stop add-ons whose provider isn't running, start them again when it is
+    bool Provided(const std::string& ns, const Addon* except) const;
     // Splits log text into lines; `last` carries the timestamp for continuation lines,
     // `partial` (if given) receives an unfinished last line.
     static std::vector<LogLine> ParseLines(const std::string& text, LogLine* last, std::string* partial);
@@ -156,7 +200,6 @@ private:
     void Log(const std::string& s) { if (m_log) m_log(s); }
 
     std::function<void(const std::string&)> m_log;
-    std::function<void(const std::string&, double)> m_lineListener;
     std::filesystem::path m_folder;
     std::vector<std::unique_ptr<Addon>> m_addons;
     std::vector<std::string> m_disabled;
@@ -170,13 +213,9 @@ private:
     bool m_demo = false;
     double m_testClock = 0; // TestRun: fvr.time() returns this
 
-    // VRChat's log: the newest output_log_*.txt, read as it grows.
-    std::filesystem::path m_logDir, m_logFile;
-    std::string m_logName;
-    uint64_t m_logOffset = 0;
-    std::string m_partial;      // an unfinished last line
-    LogLine m_last;             // for continuation lines (no timestamp of their own)
-    std::string m_world;        // current world, from "Entering Room:"
+    bool m_resolving = false;
+    std::deque<Event> m_events;      // retained so an add-on loaded later catches up
+    uint64_t m_eventSeq = 0;
 };
 
 } // namespace addons
