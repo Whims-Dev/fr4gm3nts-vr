@@ -652,6 +652,10 @@ void QuestInstall()
             g.quest.install = Phase::Failed;
             return;
         }
+        // Lets the app read the controllers' battery (dumpsys). Kept across updates, lost on
+        // uninstall; optional, so a refusal is ignored.
+        RunProcess(L"\"" + AdbExe().wstring() + L"\" -s " + Widen(devices[i].serial) +
+                       L" shell pm grant com.fragmentsvr.client android.permission.DUMP", nullptr, 20000);
         names += (names.empty() ? "" : ", ") + devices[i].name;
     }
     std::lock_guard lock(g.quest.mutex);
