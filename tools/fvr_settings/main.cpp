@@ -24,6 +24,7 @@
 #include "addons.h"
 #include "media.h"
 #include "perf.h"
+#include "playspace.h"
 #include "updater.h"
 #include "store.h"
 
@@ -134,18 +135,23 @@ constexpr char kHudKey[] = "fragmentsvr.hud";
 // ---------------------------------------------------------------- look
 
 namespace col {
-const ImVec4 Bg(0.043f, 0.047f, 0.063f, 1.0f);       // near-black, like the logo's background
-const ImVec4 Sidebar(0.031f, 0.035f, 0.047f, 1.0f);
-const ImVec4 Card(0.085f, 0.095f, 0.125f, 0.80f); // translucent: the backdrop glows show through
-const ImVec4 CardHover(0.098f, 0.110f, 0.145f, 1.0f);
-const ImVec4 Line(0.16f, 0.18f, 0.23f, 1.0f);
-const ImVec4 Text(0.91f, 0.92f, 0.95f, 1.0f);
-const ImVec4 Dim(0.54f, 0.57f, 0.64f, 1.0f);
-const ImVec4 Accent(0.36f, 0.88f, 0.92f, 1.0f);       // cyan
-const ImVec4 Accent2(0.89f, 0.36f, 0.85f, 1.0f);      // magenta, from the logo's RGB fringes
-const ImVec4 Good(0.35f, 0.86f, 0.55f, 1.0f);
-const ImVec4 Warn(0.98f, 0.74f, 0.30f, 1.0f);
-const ImVec4 Bad(0.97f, 0.40f, 0.40f, 1.0f);
+// Glitch-pop look (2026-12-05 redesign): hot pink + acid green on near-black, pale lavender fills,
+// periwinkle for the offset "sticker" shadows. Warnings are coral.
+const ImVec4 Bg(0.047f, 0.039f, 0.071f, 1.0f);       // #0c0a12
+const ImVec4 Sidebar(0.031f, 0.027f, 0.047f, 1.0f);
+const ImVec4 Card(0.0f, 0.0f, 0.0f, 0.0f);            // rows are flat now: no card fill
+const ImVec4 CardHover(0.078f, 0.063f, 0.114f, 1.0f); // #14101d
+const ImVec4 Line(0.149f, 0.133f, 0.216f, 1.0f);      // #262237
+const ImVec4 Text(0.965f, 0.953f, 1.0f, 1.0f);        // #f6f3ff
+const ImVec4 Dim(0.667f, 0.651f, 0.769f, 1.0f);       // #aaa6c4
+const ImVec4 Accent(1.0f, 0.239f, 0.498f, 1.0f);      // hot pink #ff3d7f
+const ImVec4 Accent2(0.561f, 0.608f, 1.0f, 1.0f);     // periwinkle #8f9bff
+const ImVec4 Pale(0.847f, 0.859f, 0.941f, 1.0f);      // #d8dbf0, selected segments / outlines
+const ImVec4 Ink(0.071f, 0.024f, 0.043f, 1.0f);       // #12060b, text on pink / pale
+const ImVec4 Track(0.173f, 0.153f, 0.251f, 1.0f);     // #2c2740, empty slider tracks, inactive fills
+const ImVec4 Good(0.651f, 0.902f, 0.0f, 1.0f);        // acid #a6e600
+const ImVec4 Warn(1.0f, 0.416f, 0.302f, 1.0f);        // coral #ff6a4d
+const ImVec4 Bad(1.0f, 0.298f, 0.357f, 1.0f);
 } // namespace col
 
 ImU32 U32(const ImVec4& c, float alpha = 1.0f)
@@ -812,6 +818,37 @@ struct Ui
     {
         toast = { std::move(text), std::move(undo), ImGui::GetTime() };
     }
+    // Play space page: the engine (null where there is no SteamVR), the bindings editor and the
+    // body-tracking view on the Overview.
+    playspace::Engine* play = nullptr;
+    struct BindEditor
+    {
+        int key = -1; // playspace::BindId being edited, -1 = closed
+        playspace::Binding draft;
+        std::string found; // "Detected: A on the right controller"
+    } bindEdit;
+    bool playAdvanced = false;
+    std::string playNotice; // "Gravity on" etc., shown in the Play space page's title row
+    double playNoticeAt = -100;
+    // The standing-universe positions of everything SteamVR tracks, refreshed by RunOverlay (metres).
+    struct BodyView
+    {
+        bool valid = false;
+        float head[3] = {}, headFwd[2] = { 0, -1 }; // facing direction in the floor plane (x, z)
+        bool hand[2] = {};                          // left / right present
+        float handPos[2][3] = {};
+        struct Tracker
+        {
+            float p[3] = {};
+            int role = 3;        // 0 hip, 1 left foot, 2 right foot, 3 unknown
+            float battery = -1;  // 0..1, -1 unknown
+            std::string name;
+        };
+        std::vector<Tracker> trackers;
+    } body;
+    float viewYaw = 0, viewPitch = 0; // the body view's camera, degrees
+    bool viewAuto = false;
+    int selTracker = -1;
     std::map<std::string, float> dragStart; // a slider's value when the drag began
     int tuneApplied = -1;                   // last connection-test run whose result was applied
     // Troubleshooting: each issue stays listed a while after it clears, so it doesn't flicker.
@@ -907,7 +944,7 @@ struct Ui
     }
 };
 
-const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Face & eyes", "Watch", "Add-ons" };
+const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Add-ons" };
 
 // The driver leaves eye/face settings out when the headset has no such tracking (Quest 2, 3).
 // No settings yet (driver not reachable) or the demo: show everything.
@@ -1040,15 +1077,18 @@ bool Switch(const char* id, bool* on)
         *on = !*on;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const bool hovered = ImGui::IsItemHovered();
-    if (*on) {
-        GradientBar(dl, p, ImVec2(p.x + w, p.y + h), col::Accent, Mix(col::Accent, col::Accent2, 0.6f));
+    const float line = std::max(1.5f, 1.5f * S());
+    if (*on) { // acid track, dark outline, pink offset "sticker" shadow
+        dl->AddRectFilled(ImVec2(p.x + 2.5f * S(), p.y + 2.5f * S()), ImVec2(p.x + w + 2.5f * S(), p.y + h + 2.5f * S()), U32(col::Accent), h * 0.5f);
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(col::Good), h * 0.5f);
+        dl->AddRect(p, ImVec2(p.x + w, p.y + h), U32(col::Ink), h * 0.5f, 0, line);
     } else {
-        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(hovered ? col::Line : ImVec4(0.16f, 0.18f, 0.23f, 1)), h * 0.5f);
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(hovered ? ImVec4(0.12f, 0.10f, 0.17f, 1) : ImVec4(0.106f, 0.090f, 0.153f, 1)), h * 0.5f);
+        dl->AddRect(p, ImVec2(p.x + w, p.y + h), U32(ImVec4(0.227f, 0.204f, 0.322f, 1)), h * 0.5f, 0, line);
     }
-    const float r = h * 0.5f - 3 * S();
+    const float r = h * 0.5f - 4 * S();
     const float cx = *on ? p.x + w - h * 0.5f : p.x + h * 0.5f;
-    dl->AddCircleFilled(ImVec2(cx, p.y + h * 0.5f + 1 * S()), r, U32(ImVec4(0, 0, 0, 0.35f)));
-    dl->AddCircleFilled(ImVec2(cx, p.y + h * 0.5f), r, U32(col::Text));
+    dl->AddCircleFilled(ImVec2(cx, p.y + h * 0.5f), r, U32(*on ? col::Ink : col::Dim));
     return clicked;
 }
 
@@ -1104,7 +1144,8 @@ bool Segmented(const std::vector<std::string>& options, float* value, float righ
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 6 * S());
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p, ImVec2(p.x + total + 4 * S(), p.y + h + 4 * S()), U32(ImVec4(0.16f, 0.18f, 0.23f, 1)), (h + 4 * S()) * 0.5f);
+    dl->AddRectFilled(p, ImVec2(p.x + total + 4 * S(), p.y + h + 4 * S()), U32(ImVec4(0.086f, 0.071f, 0.122f, 1)), (h + 4 * S()) * 0.5f);
+    dl->AddRect(p, ImVec2(p.x + total + 4 * S(), p.y + h + 4 * S()), U32(col::Track), (h + 4 * S()) * 0.5f, 0, std::max(1.5f, 1.5f * S()));
     bool changed = false;
     float x = p.x + 2 * S();
     const int selected = static_cast<int>(*value + 0.5f);
@@ -1119,10 +1160,10 @@ bool Segmented(const std::vector<std::string>& options, float* value, float righ
         ImGui::PopID();
         const bool on = static_cast<int>(i) == (changed ? static_cast<int>(*value) : selected);
         if (on)
-            GradientBar(dl, ImVec2(x, p.y + 2 * S()), ImVec2(x + widths[i], p.y + 2 * S() + h), col::Accent, Mix(col::Accent, col::Accent2, 0.45f));
+            dl->AddRectFilled(ImVec2(x, p.y + 2 * S()), ImVec2(x + widths[i], p.y + 2 * S() + h), U32(col::Pale), h * 0.5f);
         else if (hovered)
             dl->AddRectFilled(ImVec2(x, p.y + 2 * S()), ImVec2(x + widths[i], p.y + 2 * S() + h), U32(ImVec4(1, 1, 1, 0.06f)), h * 0.5f);
-        dl->AddText(ImVec2(x + padX, p.y + 2 * S() + 6 * S()), on ? U32(col::Bg) : U32(hovered ? col::Text : col::Dim), options[i].c_str());
+        dl->AddText(ImVec2(x + padX, p.y + 2 * S() + 6 * S()), on ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim), options[i].c_str());
         x += widths[i];
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h + 4 * S() - 8 * S()));
@@ -1168,14 +1209,40 @@ void Tag(const char* text, const ImVec4& color)
 bool GhostButton(const char* label, ImVec2 padding = ImVec2(18, 10))
 {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.10f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.20f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.12f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.07f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.14f));
+    ImGui::PushStyleColor(ImGuiCol_Border, col::Pale);
     ImGui::PushStyleColor(ImGuiCol_Text, col::Text);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.5f, 1.5f * S()));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x * S(), padding.y * S()));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 60.0f * S()); // pill
     const bool clicked = ImGui::Button(label);
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(5);
+    return clicked;
+}
+
+// The one main action on a page: pink pill, dark text, periwinkle offset shadow.
+bool PrimaryButton(const char* label, ImVec2 padding = ImVec2(22, 12))
+{
+    const float off = 2.5f * S();
+    ImGui::PushFont(g_fonts.semibold, ImGui::GetFontSize());
+    const ImVec2 size(ImGui::CalcTextSize(label).x + padding.x * S() * 2, ImGui::GetTextLineHeight() + padding.y * S() * 2);
+    ImGui::PopFont();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x + off, p.y + off), ImVec2(p.x + size.x + off, p.y + size.y + off), U32(col::Accent2), size.y * 0.5f);
+    ImGui::PushStyleColor(ImGuiCol_Button, col::Accent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.36f, 0.58f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 0.45f, 0.65f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, col::Ink);
+    ImGui::PushStyleColor(ImGuiCol_Text, col::Ink);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.5f, 1.5f * S()));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x * S(), padding.y * S()));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 60.0f * S());
+    ImGui::PushFont(g_fonts.semibold, ImGui::GetFontSize());
+    const bool clicked = ImGui::Button(label);
+    ImGui::PopFont();
+    ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(5);
     return clicked;
 }
@@ -1183,10 +1250,15 @@ bool GhostButton(const char* label, ImVec2 padding = ImVec2(18, 10))
 // Begins a rounded, faintly outlined card; content goes inside, then EndCard().
 void BeginCard(const char* id, float width, float height = 0)
 {
+    // Flat rows, not boxes: a hairline above, no fill, no outline.
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + width, p.y), U32(col::Line), 1.0f);
+    }
     ImGui::PushStyleColor(ImGuiCol_ChildBg, col::Card);
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.07f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22 * S(), 18 * S()));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8 * S(), 16 * S()));
     ImGui::BeginChild(id, ImVec2(width, height),
         ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | (height <= 0 ? ImGuiChildFlags_AutoResizeY : 0),
         ImGuiWindowFlags_NoScrollbar);
@@ -1201,7 +1273,7 @@ void EndCard()
 // The small caps label at the top of a card. The first content always starts the same distance below it,
 // whatever that content is (ImGui's item spacing otherwise makes the gap depend on what follows).
 constexpr float kCardLabelBlock = 31.0f;
-void CardLabel(const char* text, const ImVec4& color = col::Dim)
+void CardLabel(const char* text, const ImVec4& color = col::Accent)
 {
     const float y = ImGui::GetCursorPosY();
     Text(g_fonts.semibold, g_fonts.base * 0.72f, color, text);
@@ -1247,7 +1319,6 @@ void StatCard(const char* id, const char* label, const char* value, const char* 
     BeginCard(id, width, h);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 wp = ImGui::GetWindowPos();
-    Glow(dl, ImVec2(wp.x + 70 * S(), wp.y + 66 * S()), 66 * S(), accent, 0.10f);
     dl->AddRectFilled(ImVec2(wp.x, wp.y + 20 * S()), ImVec2(wp.x + 4 * S(), wp.y + h - 20 * S()), U32(accent), 2 * S());
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, label);
     const float labelBottom = ImGui::GetItemRectMax().y;
@@ -1284,7 +1355,6 @@ void DualCard(const char* id, const char* label, const char* a, bool aOn, const 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 wp = ImGui::GetWindowPos();
     const ImVec4 accent = aOn || bOn ? col::Accent2 : col::Line;
-    Glow(dl, ImVec2(wp.x + 70 * S(), wp.y + 66 * S()), 66 * S(), accent, 0.10f);
     dl->AddRectFilled(ImVec2(wp.x, wp.y + 20 * S()), ImVec2(wp.x + 4 * S(), wp.y + h - 20 * S()), U32(accent), 2 * S());
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, label);
 
@@ -1372,7 +1442,7 @@ void LevelMeter(const char* label, float rmsDb, float peakDb, float holdDb, floa
     const float vw = ImGui::CalcTextSize(v).x;
     ImGui::PopFont();
     ImGui::SameLine(ImGui::GetCursorPosX() + width - vw);
-    Text(g_fonts.semibold, g_fonts.base * 0.9f, peakDb > -1.0f ? col::Bad : peakDb <= kFloor ? col::Dim : col::Accent, v);
+    Text(g_fonts.semibold, g_fonts.base * 0.9f, peakDb > -1.0f ? col::Bad : peakDb <= kFloor ? col::Dim : col::Good, v);
 
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float h = 14 * S();
@@ -1385,7 +1455,7 @@ void LevelMeter(const char* label, float rmsDb, float peakDb, float holdDb, floa
     // Fill: cyan -> green -> amber -> red as it gets louder.
     const float fill = width * x01(rmsDb);
     if (fill > 1.0f) {
-        const ImVec4 stops[4] = { col::Accent, col::Good, col::Warn, col::Bad };
+        const ImVec4 stops[4] = { col::Good, col::Good, col::Warn, col::Bad };
         const float at[4] = { 0.0f, x01(-30.0f), x01(-12.0f), 1.0f };
         float x = p.x;
         for (int i = 0; i < 3 && x < p.x + fill; ++i) {
@@ -1669,9 +1739,6 @@ void HeroCard(DriverLink& link, float width)
     BeginCard("hero", width, h);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 wp = ImGui::GetWindowPos();
-    // Glows stay clear of the rounded corners (child clipping is rectangular).
-    Glow(dl, ImVec2(wp.x + width - 150 * S(), wp.y + h * 0.5f), h * 0.78f, streaming ? col::Accent : col::Line, 0.32f);
-    Glow(dl, ImVec2(wp.x + width - 260 * S(), wp.y + h * 0.5f), h * 0.6f, col::Accent2, streaming ? 0.26f : 0.10f);
 
     {
         // Center the three lines (label, name, details) in the card's height.
@@ -1683,7 +1750,7 @@ void HeroCard(DriverLink& link, float width)
     }
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, connected ? "YOUR HEADSET" : "NO HEADSET YET");
     ImGui::Dummy(ImVec2(0, 2 * S()));
-    GlitchText(g_fonts.semibold, g_fonts.base * 2.0f, connected ? link.Stat("headset").c_str() : "Waiting for your Quest");
+    Text(g_fonts.bold, g_fonts.base * 2.0f, col::Text, connected ? link.Stat("headset").c_str() : "Waiting for your Quest");
     ImGui::Dummy(ImVec2(0, 4 * S()));
     const std::string sub = connected
         ? link.Stat("headsetIp") + "   \xc2\xb7   HEVC over Wi-Fi   \xc2\xb7   " + (streaming ? "streaming" : "starting the stream")
@@ -1710,11 +1777,26 @@ void HeroCard(DriverLink& link, float width)
 
     // Big status word on the right.
     const char* word = streaming ? "LIVE" : connected ? "SYNC" : "IDLE";
-    const float size = g_fonts.base * 3.4f;
-    ImGui::PushFont(g_fonts.semibold, size);
-    const ImVec2 ws = ImGui::CalcTextSize(word);
-    GlitchAt(dl, ImVec2(wp.x + width - ws.x - 40 * S(), wp.y + (h - ws.y) * 0.5f), size, word, streaming ? 1.0f : 0.35f);
-    ImGui::PopFont();
+    {
+        // A spiky burst (like the comic-panel stars in the art) in the state's color, with the word inside.
+        const ImVec4 bc = streaming ? col::Good : connected ? col::Warn : col::Track;
+        const float outerR = std::min(h * 0.46f, 62 * S()), innerR = outerR * 0.71f;
+        const ImVec2 c(wp.x + width - outerR - 36 * S(), wp.y + h * 0.5f);
+        constexpr int kPoints = 14;
+        std::vector<ImVec2> star;
+        for (int i = 0; i < kPoints * 2; ++i) {
+            const float a = (static_cast<float>(i) / (kPoints * 2)) * 6.2831853f, r = (i & 1) ? innerR : outerR;
+            star.emplace_back(c.x + std::cos(a) * r, c.y + std::sin(a) * r);
+        }
+        for (size_t i = 0; i < star.size(); ++i) // a triangle fan: the star is concave
+            dl->AddTriangleFilled(c, star[i], star[(i + 1) % star.size()], U32(bc));
+        dl->AddPolyline(star.data(), static_cast<int>(star.size()), U32(col::Ink), ImDrawFlags_Closed, std::max(2.0f, 2.2f * S()));
+        const float size = g_fonts.base * 1.2f;
+        ImGui::PushFont(g_fonts.bold, size);
+        const ImVec2 ws = ImGui::CalcTextSize(word);
+        dl->AddText(ImVec2(c.x - ws.x * 0.5f, c.y - ws.y * 0.5f), U32(col::Ink), word);
+        ImGui::PopFont();
+    }
     EndCard();
 }
 
@@ -1960,6 +2042,245 @@ void UpdateRow(float width)
     EndCard();
 }
 
+// Body tracking: a small 3D skeleton you can turn by dragging, built from the headset, the
+// controllers and any trackers. Joints SteamVR doesn't report are estimated and drawn grey.
+void DrawBodyCard(Ui& ui, float width)
+{
+    const float k = S();
+    Ui::BodyView& b = ui.body;
+    ImGui::PushID("body");
+    {
+        const float y = ImGui::GetCursorPosY();
+        Text(g_fonts.bold, g_fonts.base * 1.2f, col::Text, "Body tracking");
+        ImGui::SameLine(0, 14 * k);
+        ImGui::SetCursorPosY(y + 4 * k);
+        char sub[64];
+        snprintf(sub, sizeof(sub), b.trackers.empty() ? "No trackers" : "%d tracker%s", static_cast<int>(b.trackers.size()),
+            b.trackers.size() == 1 ? "" : "s");
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, sub);
+    }
+    ImGui::Dummy(ImVec2(0, 2 * k));
+    const float viewH = 340 * k, listW = std::min(width * 0.34f, 400.0f * k), viewW = width - listW - 24 * k;
+    // view presets
+    {
+        struct P { const char* n; float yaw, pitch; };
+        const P presets[] = { { "Back", 0, 8 }, { "Side", 90, 8 }, { "Front", 180, 8 }, { "Top", 0, 80 } };
+        for (const P& p : presets) {
+            if (GhostButton(p.n, ImVec2(14, 5))) {
+                ui.viewYaw = p.yaw;
+                ui.viewPitch = p.pitch;
+                ui.viewAuto = false;
+            }
+            ImGui::SameLine(0, 8 * k);
+        }
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2 * k);
+        bool a = ui.viewAuto;
+        if (Switch("##auto", &a))
+            ui.viewAuto = a;
+        ImGui::SameLine(0, 10 * k);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * k);
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, "Auto-turn");
+    }
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##view", ImVec2(viewW, viewH));
+    if (ImGui::IsItemActive()) {
+        const ImVec2 d = ImGui::GetIO().MouseDelta;
+        ui.viewYaw += d.x * 0.5f;
+        ui.viewPitch = std::clamp(ui.viewPitch + d.y * 0.4f, -80.0f, 80.0f);
+        ui.viewAuto = false;
+    } else if (ui.viewAuto) {
+        ui.viewYaw += ImGui::GetIO().DeltaTime * 22.0f;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(p0, ImVec2(p0.x + viewW, p0.y + viewH), true);
+    const ImVec2 c(p0.x + viewW * 0.5f, p0.y + viewH * 0.82f);
+    const float scale = viewH * 0.43f; // pixels per metre
+    const float ya = ui.viewYaw * 3.14159265f / 180.0f, pa = ui.viewPitch * 3.14159265f / 180.0f;
+    const float yawH = std::atan2(b.headFwd[0], -b.headFwd[1]);
+    // world (standing) -> body-local (head at the origin of the floor plane, facing -z) -> screen
+    struct Pt { ImVec2 s; float depth; };
+    auto proj = [&](float x, float y, float z) {
+        x -= b.head[0];
+        z -= b.head[2];
+        const float lx = x * std::cos(yawH) + z * std::sin(yawH), lz = -x * std::sin(yawH) + z * std::cos(yawH);
+        const float x1 = lx * std::cos(ya) + lz * std::sin(ya), z1 = -lx * std::sin(ya) + lz * std::cos(ya);
+        const float y2 = y * std::cos(pa) - z1 * std::sin(pa), z2 = y * std::sin(pa) + z1 * std::cos(pa);
+        return Pt{ ImVec2(c.x + x1 * scale, c.y - y2 * scale), z2 };
+    };
+    // floor ring + front arrow
+    {
+        ImVec2 ring[48];
+        for (int i = 0; i < 48; ++i) {
+            const float t = i / 48.0f * 6.2831853f;
+            // ring point in body-local coordinates, converted back to standing coordinates
+            const float lx = std::cos(t) * 0.55f, lz = std::sin(t) * 0.55f;
+            const float wx = b.head[0] + lx * std::cos(yawH) - lz * std::sin(yawH), wz = b.head[2] + lx * std::sin(yawH) + lz * std::cos(yawH);
+            ring[i] = proj(wx, 0, wz).s;
+        }
+        dl->AddPolyline(ring, 48, U32(col::Pale, 0.30f), ImDrawFlags_Closed, 1.5f * k);
+        const float fx = b.head[0] + 0.55f * std::sin(yawH), fz = b.head[2] - 0.55f * std::cos(yawH);
+        const Pt f = proj(fx, 0, fz);
+        dl->AddCircleFilled(f.s, 5 * k, U32(col::Accent));
+        dl->AddText(g_fonts.semibold, g_fonts.base * 0.7f, ImVec2(f.s.x + 8 * k, f.s.y - 8 * k), U32(col::Accent), "Front");
+    }
+    // joints
+    struct J { float p[3]; bool real; ImVec4 color; };
+    const float hy = std::max(b.head[1], 1.2f);
+    const float hx = b.head[0], hz = b.head[2];
+    auto find = [&](int role) -> const Ui::BodyView::Tracker* {
+        for (const auto& t : b.trackers)
+            if (t.role == role)
+                return &t;
+        return nullptr;
+    };
+    const auto* hipT = find(0);
+    const auto* lfT = find(1);
+    const auto* rfT = find(2);
+    // The body's left/right in standing coordinates (head's right vector).
+    const float rx = std::cos(yawH), rz = std::sin(yawH);
+    auto at = [&](float side, float up, float fwd, float* out) {
+        out[0] = hx + rx * side + std::sin(yawH) * fwd;
+        out[1] = up;
+        out[2] = hz + rz * side - std::cos(yawH) * fwd;
+    };
+    float neck[3], hip[3], shL[3], shR[3], hipL[3], hipR[3], kneeL[3], kneeR[3], footL[3], footR[3], elL[3], elR[3], handL[3], handR[3], head[3] = { hx, hy, hz };
+    at(0, hy - 0.14f, -0.02f, neck);
+    if (hipT)
+        std::copy(hipT->p, hipT->p + 3, hip);
+    else
+        at(0, hy * 0.58f, 0, hip);
+    at(-0.19f, hy - 0.20f, 0, shL);
+    at(0.19f, hy - 0.20f, 0, shR);
+    at(-0.10f, hip[1], 0, hipL);
+    at(0.10f, hip[1], 0, hipR);
+    if (lfT)
+        std::copy(lfT->p, lfT->p + 3, footL);
+    else
+        at(-0.12f, 0.03f, 0, footL);
+    if (rfT)
+        std::copy(rfT->p, rfT->p + 3, footR);
+    else
+        at(0.12f, 0.03f, 0, footR);
+    for (int i = 0; i < 3; ++i) {
+        kneeL[i] = (hipL[i] + footL[i]) * 0.5f;
+        kneeR[i] = (hipR[i] + footR[i]) * 0.5f;
+    }
+    at(-0.22f, hy * 0.62f, 0.05f, handL);
+    at(0.22f, hy * 0.62f, 0.05f, handR);
+    if (b.hand[0])
+        std::copy(b.handPos[0], b.handPos[0] + 3, handL);
+    if (b.hand[1])
+        std::copy(b.handPos[1], b.handPos[1] + 3, handR);
+    for (int i = 0; i < 3; ++i) {
+        elL[i] = (shL[i] + handL[i]) * 0.5f;
+        elR[i] = (shR[i] + handR[i]) * 0.5f;
+    }
+    elL[1] -= 0.06f;
+    elR[1] -= 0.06f;
+    auto bone = [&](const float* a, const float* bb, bool real) {
+        const Pt pa2 = proj(a[0], a[1], a[2]), pb = proj(bb[0], bb[1], bb[2]);
+        const float depth = std::clamp(0.7f - (pa2.depth + pb.depth) * 0.25f, 0.35f, 1.0f);
+        dl->AddLine(pa2.s, pb.s, U32(real ? col::Pale : col::Dim, depth), 3.0f * k);
+    };
+    bone(neck, hip, hipT != nullptr);
+    bone(shL, shR, false);
+    bone(shL, elL, false);
+    bone(elL, handL, b.hand[0]);
+    bone(shR, elR, false);
+    bone(elR, handR, b.hand[1]);
+    bone(hipL, hipR, hipT != nullptr);
+    bone(hipL, kneeL, lfT != nullptr);
+    bone(kneeL, footL, lfT != nullptr);
+    bone(hipR, kneeR, rfT != nullptr);
+    bone(kneeR, footR, rfT != nullptr);
+    bone(neck, head, true);
+    // head
+    {
+        const Pt h = proj(head[0], head[1] + 0.06f, head[2]);
+        dl->AddCircleFilled(h.s, 0.11f * scale, U32(col::Bg));
+        dl->AddCircle(h.s, 0.11f * scale, U32(col::Pale), 32, 2.5f * k);
+        const float fx = head[0] + std::sin(yawH) * 0.12f, fz = head[2] - std::cos(yawH) * 0.12f;
+        const Pt nose = proj(fx, head[1] + 0.06f, fz);
+        dl->AddCircleFilled(nose.s, 4 * k, U32(col::Accent));
+    }
+    // controllers (pink L/R)
+    const char* ln[2] = { "L", "R" };
+    for (int i = 0; i < 2; ++i) {
+        const float* hp = i ? handR : handL;
+        const Pt h = proj(hp[0], hp[1], hp[2]);
+        dl->AddCircleFilled(h.s, 11 * k, U32(b.hand[i] ? col::Accent : col::Dim));
+        dl->AddCircle(h.s, 11 * k, U32(col::Ink), 20, 1.5f * k);
+        dl->AddText(g_fonts.bold, g_fonts.base * 0.62f, ImVec2(h.s.x - 4 * k, h.s.y - 8 * k), U32(col::Ink), ln[i]);
+    }
+    // trackers (acid squares, coral when the battery is low)
+    for (size_t i = 0; i < b.trackers.size(); ++i) {
+        const auto& t = b.trackers[i];
+        const Pt q = proj(t.p[0], t.p[1], t.p[2]);
+        const bool low = t.battery >= 0 && t.battery < 0.2f;
+        const float r = (static_cast<int>(i) == ui.selTracker ? 12.0f : 9.0f) * k;
+        dl->AddRectFilled(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(low ? col::Warn : col::Good), 3 * k);
+        dl->AddRect(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(col::Ink), 3 * k, 0, 1.5f * k);
+    }
+    dl->PopClipRect();
+    // legend
+    {
+        float lx = p0.x + 4 * k;
+        const float ly = p0.y + viewH - 4 * k - g_fonts.base * 0.7f;
+        auto key = [&](const ImVec4& cl, const char* text, bool square) {
+            if (square)
+                dl->AddRectFilled(ImVec2(lx, ly + 3 * k), ImVec2(lx + 10 * k, ly + 13 * k), U32(cl), 2 * k);
+            else
+                dl->AddCircleFilled(ImVec2(lx + 5 * k, ly + 8 * k), 5 * k, U32(cl));
+            dl->AddText(g_fonts.regular, g_fonts.base * 0.7f, ImVec2(lx + 16 * k, ly), U32(col::Dim), text);
+            ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.7f);
+            lx += 16 * k + ImGui::CalcTextSize(text).x + 16 * k;
+            ImGui::PopFont();
+        };
+        key(col::Accent, "Controllers", false);
+        key(col::Good, "Trackers", true);
+        key(col::Dim, "Estimated", false);
+    }
+    // tracker list
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + viewW + 24 * k, p0.y));
+    ImGui::BeginChild("##trk", ImVec2(listW, viewH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    if (b.trackers.empty()) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + listW);
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim,
+            "No trackers found. Turn on hip or foot trackers in SteamVR and they show up here, so the body above follows you.");
+        ImGui::PopTextWrapPos();
+    }
+    static const char* roleName[] = { "Hip", "Left foot", "Right foot", "Tracker" };
+    for (size_t i = 0; i < b.trackers.size(); ++i) {
+        const auto& t = b.trackers[i];
+        ImGui::PushID(static_cast<int>(i));
+        const ImVec2 rp = ImGui::GetCursorScreenPos();
+        const float rh = 54 * k;
+        if (ImGui::InvisibleButton("##t", ImVec2(listW, rh)))
+            ui.selTracker = ui.selTracker == static_cast<int>(i) ? -1 : static_cast<int>(i);
+        const bool sel = ui.selTracker == static_cast<int>(i);
+        if (sel || ImGui::IsItemHovered())
+            dl->AddRectFilled(rp, ImVec2(rp.x + listW, rp.y + rh), U32(ImVec4(1, 1, 1, sel ? 0.10f : 0.05f)), 10 * k);
+        const bool low = t.battery >= 0 && t.battery < 0.2f;
+        dl->AddRectFilled(ImVec2(rp.x + 10 * k, rp.y + rh * 0.5f - 7 * k), ImVec2(rp.x + 24 * k, rp.y + rh * 0.5f + 7 * k),
+            U32(low ? col::Warn : col::Good), 3 * k);
+        dl->AddText(g_fonts.semibold, g_fonts.base * 0.95f, ImVec2(rp.x + 36 * k, rp.y + 8 * k), U32(col::Text), roleName[std::clamp(t.role, 0, 3)]);
+        if (t.battery >= 0) {
+            const float bx = rp.x + 36 * k, by = rp.y + 34 * k, bw = listW - 100 * k;
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + 8 * k), U32(col::Track), 4 * k);
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw * std::clamp(t.battery, 0.0f, 1.0f), by + 8 * k), U32(low ? col::Warn : col::Good), 4 * k);
+            char pc[16];
+            snprintf(pc, sizeof(pc), "%.0f%%", t.battery * 100);
+            dl->AddText(g_fonts.semibold, g_fonts.base * 0.8f, ImVec2(bx + bw + 10 * k, by - 6 * k), U32(low ? col::Warn : col::Dim), pc);
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + viewH));
+    ImGui::Dummy(ImVec2(0, 6 * k));
+    Text(g_fonts.regular, g_fonts.base * 0.82f, col::Dim, "Drag to turn the view. Grey joints are estimated from your headset and controllers.");
+    ImGui::PopID();
+}
+
 void DrawOverview(DriverLink& link, Ui& ui, float width)
 {
     const float gap = 16 * S();
@@ -2050,6 +2371,8 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
         }
     }
 
+    ImGui::Dummy(ImVec2(0, 16 * S()));
+    DrawBodyCard(ui, width);
     if (ui.issues.empty()) {
         ImGui::Dummy(ImVec2(0, 8 * S()));
         TroubleshootCard(link, ui, width);
@@ -2058,25 +2381,52 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
     UpdateRow(width);
 }
 
+// A round outlined -/+ button for the slider rows. Returns true when pressed.
+bool StepButton(const char* id, bool plus)
+{
+    const float d = 38 * S();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(d, d));
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 c(p.x + d * 0.5f, p.y + d * 0.5f);
+    if (hovered)
+        dl->AddCircleFilled(c, d * 0.5f, U32(ImVec4(1, 1, 1, 0.08f)), 32);
+    dl->AddCircle(c, d * 0.5f - 1, U32(col::Pale), 32, std::max(1.5f, 1.5f * S()));
+    const float a = d * 0.2f, th = std::max(2.0f, 2.2f * S());
+    dl->AddLine(ImVec2(c.x - a, c.y), ImVec2(c.x + a, c.y), U32(col::Text), th);
+    if (plus)
+        dl->AddLine(ImVec2(c.x, c.y - a), ImVec2(c.x, c.y + a), U32(col::Text), th);
+    return clicked;
+}
+
+// One setting as a flat row: name, restart tag, Reset and the help text on the left; the control
+// (switch, segments, or value + slider with -/+) on the right, vertically centered on the row.
 void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width)
 {
     const float before = r.value; // for Undo
     ImGui::PushID(r.key.c_str());
     BeginCard("card", width);
     const float inner = ImGui::GetContentRegionAvail().x;
-    const float right = ImGui::GetCursorPosX() + inner; // local x of the card's right content edge
+    const float left = ImGui::GetCursorPosX();
+    const float right = left + inner; // local x of the row's right content edge
+    const float ctrlW = std::min(inner * 0.42f, 340.0f * S());
+    const float textW = inner - ctrlW - 36 * S();
+    const float rowTop = ImGui::GetCursorPosY();
+    const float minRow = 56 * S();
+    bool changed = false, stepped = false;
 
-    // Title row: label, restart tag, and the switch / value chip on the right.
+    // ---- left: title (+ tag + reset) and help
     Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, r.label.c_str());
     if (!r.live) {
         ImGui::SameLine(0, 12 * S());
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 1 * S());
         Tag("RESTART STEAMVR", col::Accent2);
     }
-    bool changed = false;
     // Differences too small to see (a laser drag landing at 1.003) don't count as changed.
-    if (std::fabs(r.value - r.defaultValue) > std::max(1e-4f, (r.max - r.min) * 0.004f)) {
-        ImGui::SameLine(0, 8 * S());
+    const bool modified = std::fabs(r.value - r.defaultValue) > std::max(1e-4f, (r.max - r.min) * 0.004f);
+    if (modified) {
+        ImGui::SameLine(0, 10 * S());
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 3 * S());
         if (ResetButton("##reset")) {
             r.value = r.defaultValue;
@@ -2084,16 +2434,26 @@ void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width)
             ui.Changed("Reset " + r.label, { { r.key, before } });
         }
     }
+    if (!r.description.empty()) {
+        ImGui::PushTextWrapPos(left + textW);
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, r.description.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    const float leftBottom = ImGui::GetCursorPosY();
+    const float rowH = std::max(leftBottom - rowTop - ImGui::GetStyle().ItemSpacing.y, minRow);
+
+    // ---- right: the control
     if (r.kind == "choice") {
         std::vector<std::string> options;
         std::stringstream ss(r.unit);
         for (std::string o; std::getline(ss, o, '/');)
             options.push_back(o);
+        const float segH = LineHeightOf(g_fonts.semibold, g_fonts.base * 0.9f) + 16 * S();
+        ImGui::SetCursorPos(ImVec2(left, rowTop + (rowH - segH) * 0.5f + 6 * S())); // Segmented lifts itself by 6
         if (Segmented(options, &r.value, right))
             changed = true;
     } else if (r.kind == "bool") {
-        ImGui::SameLine(right - 50 * S());
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 3 * S()); // centered on the title's line
+        ImGui::SetCursorPos(ImVec2(right - 50 * S() - 4 * S(), CenteredY(rowTop, rowH, 28 * S())));
         bool on = r.value > 0.5f;
         if (Switch("##switch", &on)) {
             r.value = on ? 1.0f : 0.0f;
@@ -2108,33 +2468,31 @@ void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width)
         std::string shown = v;
         if (!r.unit.empty())
             shown += (r.unit == "x" ? "" : " ") + r.unit;
-        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 1.0f);
-        const ImVec2 ts = ImGui::CalcTextSize(shown.c_str());
-        const ImVec2 pad(12 * S(), 5 * S());
-        ImGui::SameLine(right - ts.x - pad.x * 2);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - pad.y + 1 * S());
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p, ImVec2(p.x + ts.x + pad.x * 2, p.y + ts.y + pad.y * 2), U32(col::Accent, 0.10f), 8 * S());
-        dl->AddText(ImVec2(p.x + pad.x, p.y + pad.y), U32(col::Accent), shown.c_str());
-        ImGui::Dummy(ImVec2(ts.x + pad.x * 2, ts.y + pad.y * 2 - 8 * S()));
-        ImGui::PopFont();
-    }
-    if (!r.description.empty()) {
-        ImGui::PushTextWrapPos(right - 80 * S());
-        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, r.description.c_str());
-        ImGui::PopTextWrapPos();
-    }
-
-    if (r.kind != "bool" && r.kind != "choice") {
-        ImGui::Dummy(ImVec2(0, 2 * S()));
-        ImGui::SetNextItemWidth(-1);
-        // The real slider is invisible; we draw a thin track, a gradient fill and a round knob over it.
+        const float valueH = LineHeightOf(g_fonts.bold, g_fonts.base * 1.0f);
+        const float sliderH = 38 * S();
+        const float ctrlH = valueH + 4 * S() + sliderH;
+        const float cx = right - ctrlW - 4 * S(), cy = rowTop + (rowH - ctrlH) * 0.5f;
+        ImGui::SetCursorPos(ImVec2(cx, cy));
+        Text(g_fonts.bold, g_fonts.base * 1.0f, col::Good, shown.c_str());
+        // -  slider  +
+        const float btn = 38 * S(), gap = 8 * S();
+        ImGui::SetCursorPos(ImVec2(cx, cy + valueH + 4 * S()));
+        const float span = r.max - r.min;
+        const float stepAmt = r.kind == "int" ? (span > 100 ? 5.0f : 1.0f) : span / 40.0f;
+        if (StepButton("##minus", false)) {
+            r.value = std::max(r.min, r.value - stepAmt);
+            stepped = true;
+        }
+        ImGui::SameLine(0, gap);
+        const float sliderW = ctrlW - btn * 2 - gap * 2;
+        ImGui::SetNextItemWidth(sliderW);
+        // The real slider is invisible; we draw the track, the pink fill and the thumb over it.
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12 * S(), (sliderH - ImGui::GetFontSize()) * 0.5f));
         if (r.kind == "int") {
             int iv = static_cast<int>(r.value);
             if (ImGui::SliderInt("##v", &iv, static_cast<int>(r.min), static_cast<int>(r.max), "")) {
@@ -2144,52 +2502,64 @@ void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width)
         } else if (ImGui::SliderFloat("##v", &r.value, r.min, r.max, "")) {
             changed = true;
         }
+        ImGui::PopStyleVar();
         ImGui::PopStyleColor(5);
+        const bool sliderActivated = ImGui::IsItemActivated(), sliderActive = ImGui::IsItemActive(),
+                   sliderDeactivated = ImGui::IsItemDeactivated(), sliderReleased = ImGui::IsItemDeactivatedAfterEdit();
         {
             const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-            const float knob = 11 * S(), cy = (a.y + b.y) * 0.5f, x0 = a.x + knob, x1 = b.x - knob;
-            const float t = r.max > r.min ? std::clamp((r.value - r.min) / (r.max - r.min), 0.0f, 1.0f) : 0.0f;
-            const float kx = x0 + (x1 - x0) * t, th = 3 * S();
-            const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
-            const ImVec4 end = Mix(col::Accent, col::Accent2, t);
+            const float knob = 13 * S(), cyy = (a.y + b.y) * 0.5f, x0 = a.x + knob, x1 = b.x - knob;
+            const float t = span > 0 ? std::clamp((r.value - r.min) / span, 0.0f, 1.0f) : 0.0f;
+            const float kx = x0 + (x1 - x0) * t, th = 4 * S();
             ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(ImVec2(x0 - th, cy - th), ImVec2(x1 + th, cy + th), U32(ImVec4(0.16f, 0.18f, 0.23f, 1)), th);
-            GradientBar(dl, ImVec2(x0 - th, cy - th), ImVec2(kx + th, cy + th), col::Accent, end);
-            if (r.defaultValue > r.min && r.defaultValue < r.max) { // small tick at the default
-                const float dx = x0 + (x1 - x0) * (r.defaultValue - r.min) / (r.max - r.min);
-                dl->AddRectFilled(ImVec2(dx - 1 * S(), cy + th + 5 * S()), ImVec2(dx + 1 * S(), cy + th + 10 * S()), U32(col::Dim, 0.6f));
+            dl->AddRectFilled(ImVec2(x0 - th, cyy - th), ImVec2(x1 + th, cyy + th), U32(col::Track), th);
+            dl->AddRectFilled(ImVec2(x0 - th, cyy - th), ImVec2(kx + th, cyy + th), U32(col::Accent), th);
+            if (r.defaultValue > r.min && r.defaultValue < r.max) { // tick at the default
+                const float dx = x0 + (x1 - x0) * (r.defaultValue - r.min) / span;
+                dl->AddRectFilled(ImVec2(dx - 1.5f * S(), cyy - 9 * S()), ImVec2(dx + 1.5f * S(), cyy + 9 * S()), U32(col::Dim, 0.8f), 2 * S());
             }
-            if (hot) // glow only while pointed at or dragged: "you're grabbing this"
-                dl->AddCircleFilled(ImVec2(kx, cy), knob + 8 * S(), U32(end, 0.25f), 32);
-            dl->AddCircleFilled(ImVec2(kx, cy + 1 * S()), knob, U32(ImVec4(0, 0, 0, 0.4f)), 32);
-            dl->AddCircleFilled(ImVec2(kx, cy), knob, U32(col::Text), 32);
-            dl->AddCircleFilled(ImVec2(kx, cy), knob - 4.5f * S(), U32(end), 32);
+            const bool hot = ImGui::IsItemHovered() || sliderActive;
+            dl->AddCircleFilled(ImVec2(kx, cyy), knob + (hot ? 5.0f : 3.0f) * S(), U32(col::Accent), 32); // pink ring
+            dl->AddCircleFilled(ImVec2(kx, cyy), knob, U32(col::Ink), 32);
+            dl->AddCircleFilled(ImVec2(kx, cyy), knob - 2.5f * S(), U32(col::Pale), 32);
         }
-        if (ImGui::IsItemActivated())
+        ImGui::SameLine(0, gap);
+        if (StepButton("##plus", true)) {
+            r.value = std::min(r.max, r.value + stepAmt);
+            stepped = true;
+        }
+        if (sliderActivated)
             ui.dragStart[r.key] = before;
-        if (ImGui::IsItemActive())
+        if (sliderActive)
             link.editing = r.key;
-        if (ImGui::IsItemDeactivated())
+        if (sliderDeactivated)
             link.editing.clear();
+        // Gains and offsets follow the slider live; whole-number and restart-only settings
+        // apply on release so a stray laser click can't jump the stream around.
+        const bool followDrag = r.live && r.kind == "float";
+        // Float sliders snap to the default when let go close to it, so "back to normal" is
+        // easy to hit with a laser.
+        if (sliderReleased && r.kind == "float" && std::fabs(r.value - r.defaultValue) < span * 0.02f)
+            r.value = r.defaultValue;
+        if ((changed && followDrag) || sliderReleased || stepped)
+            link.Set(r);
+        if (stepped)
+            ui.Changed("Changed " + r.label, { { r.key, before } });
+        if (sliderReleased) {
+            auto it = ui.dragStart.find(r.key);
+            if (it != ui.dragStart.end() && it->second != r.value)
+                ui.Changed("Changed " + r.label, { { r.key, it->second } });
+        }
     }
-    // Gains and offsets follow the slider live; whole-number and restart-only settings
-    // apply on release so a stray laser click can't jump the stream around.
-    const bool followDrag = r.live && r.kind == "float";
-    const bool instant = r.kind == "bool" || r.kind == "choice";
-    const bool released = !instant && ImGui::IsItemDeactivatedAfterEdit();
-    // Float sliders snap to the default when let go close to it, so "back to normal" is
-    // easy to hit with a laser.
-    if (released && r.kind == "float" && std::fabs(r.value - r.defaultValue) < (r.max - r.min) * 0.02f)
-        r.value = r.defaultValue;
-    if ((changed && (followDrag || instant)) || released)
-        link.Set(r);
-    if (changed && instant)
-        ui.Changed("Changed " + r.label, { { r.key, before } });
-    if (released) {
-        auto it = ui.dragStart.find(r.key);
-        if (it != ui.dragStart.end() && it->second != r.value)
-            ui.Changed("Changed " + r.label, { { r.key, it->second } });
+    if (r.kind == "bool" || r.kind == "choice") {
+        if (changed) {
+            link.Set(r);
+            ui.Changed("Changed " + r.label, { { r.key, before } });
+        }
     }
+    // Close the row at its full height.
+    ImGui::SetCursorPos(ImVec2(left, rowTop + rowH));
+    ImGui::Dummy(ImVec2(0, 0));
     EndCard();
     ImGui::PopID();
 }
@@ -2362,6 +2732,41 @@ void QuickSetupCard(DriverLink& link, Ui& ui, float width)
 
 void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
 {
+    // Title row: page name, how many settings differ from the defaults, and Reset page.
+    int changedCount = 0;
+    for (const SettingRow& r : link.settings)
+        if (r.group == group && std::fabs(r.value - r.defaultValue) > std::max(1e-4f, (r.max - r.min) * 0.004f))
+            ++changedCount;
+    {
+        const float y = ImGui::GetCursorPosY();
+        const float titleSize = g_fonts.base * 1.6f;
+        Text(g_fonts.bold, titleSize, col::Text, group);
+        char sub[48];
+        snprintf(sub, sizeof(sub), changedCount ? "%d changed" : "All defaults", changedCount);
+        ImGui::SameLine(0, 16 * S());
+        ImGui::SetCursorPosY(y + (LineHeightOf(g_fonts.bold, titleSize) - LineHeightOf(g_fonts.regular, g_fonts.base * 0.9f)) * 0.5f);
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, sub);
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        const float bw = ImGui::CalcTextSize("Reset page").x + 2 * 18 * S();
+        ImGui::PopFont();
+        ImGui::SameLine(width - bw);
+        ImGui::SetCursorPosY(y);
+        ImGui::BeginDisabled(changedCount == 0);
+        if (GhostButton("Reset page", ImVec2(18, 8))) {
+            std::vector<std::pair<std::string, float>> undo;
+            for (SettingRow& r : link.settings) {
+                if (r.group == group && r.value != r.defaultValue) {
+                    undo.emplace_back(r.key, r.value);
+                    r.value = r.defaultValue;
+                    link.Set(r);
+                }
+            }
+            if (!undo.empty())
+                ui.Changed(std::string("Reset the ") + group + " page", std::move(undo));
+        }
+        ImGui::EndDisabled();
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+    }
     if (std::strcmp(group, "Picture") == 0) {
         QuickSetupCard(link, ui, width);
         ImGui::Dummy(ImVec2(0, 4 * S()));
@@ -2371,25 +2776,502 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
         ImGui::Dummy(ImVec2(0, 4 * S()));
     }
     for (SettingRow& r : link.settings) {
-        if (r.group == group) {
+        if (r.group == group)
             DrawSettingCard(link, ui, r, width);
-            ImGui::Dummy(ImVec2(0, 4 * S()));
-        }
-    }
-    ImGui::Dummy(ImVec2(0, 4 * S()));
-    if (GhostButton("Reset this page to defaults")) {
-        std::vector<std::pair<std::string, float>> undo;
-        for (SettingRow& r : link.settings) {
-            if (r.group == group && r.value != r.defaultValue) {
-                undo.emplace_back(r.key, r.value);
-                r.value = r.defaultValue;
-                link.Set(r);
-            }
-        }
-        if (!undo.empty())
-            ui.Changed(std::string("Reset the ") + group + " page", std::move(undo));
     }
     ImGui::Dummy(ImVec2(0, 10 * S()));
+}
+
+// ---------------------------------------------------------------- Play space page
+
+namespace psui {
+
+const char* BtnName(int b)
+{
+    static const char* n[] = { "stick click", "grip", "trigger", "A / X", "B / Y" };
+    return n[std::clamp(b, 0, 4)];
+}
+std::string Summary(const playspace::Binding& b)
+{
+    if (!b.set)
+        return "Not set";
+    static const char* hands[] = { "left", "right", "either" };
+    std::string s;
+    char t[32];
+    if (b.mod == playspace::kModGrip)
+        s += "Hold grip, then ";
+    else if (b.mod == playspace::kModTrigger)
+        s += "Hold trigger, then ";
+    const char* how = b.how == playspace::kHold ? "Hold" : b.how == playspace::kDoubleTap ? "Double-tap" : "Press";
+    s += how;
+    s += std::string(" ") + hands[std::clamp(b.hand, 0, 2)] + " " + BtnName(b.btn);
+    if (b.how == playspace::kHold) {
+        snprintf(t, sizeof(t), " for %.1f s", b.time);
+        s += t;
+    }
+    return s;
+}
+
+// A flat row like the settings rows: title + help on the left, `control` (drawn with the cursor
+// at the row's right edge, vertically centered) on the right.
+template <class F>
+void Row(const char* id, float width, const char* title, const char* help, float ctrlW, F control)
+{
+    ImGui::PushID(id);
+    BeginCard("row", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    const float left = ImGui::GetCursorPosX(), right = left + inner;
+    const float rowTop = ImGui::GetCursorPosY();
+    const float textW = inner - ctrlW - 36 * S();
+    Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, title);
+    if (help && *help) {
+        ImGui::PushTextWrapPos(left + textW);
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, help);
+        ImGui::PopTextWrapPos();
+    }
+    const float rowH = std::max(ImGui::GetCursorPosY() - rowTop - ImGui::GetStyle().ItemSpacing.y, 52 * S());
+    control(rowTop, rowH, left, right);
+    ImGui::SetCursorPos(ImVec2(left, rowTop + rowH));
+    ImGui::Dummy(ImVec2(0, 0));
+    EndCard();
+    ImGui::PopID();
+}
+
+bool SwitchRow(const char* id, float width, const char* title, const char* help, bool* on)
+{
+    bool changed = false;
+    Row(id, width, title, help, 60 * S(), [&](float top, float h, float, float right) {
+        ImGui::SetCursorPos(ImVec2(right - 54 * S(), CenteredY(top, h, 28 * S())));
+        changed = Switch("##sw", on);
+    });
+    return changed;
+}
+
+bool SegRow(const char* id, float width, const char* title, const char* help, const std::vector<std::string>& opts, int* idx)
+{
+    bool changed = false;
+    Row(id, width, title, help, 420 * S(), [&](float top, float h, float left, float right) {
+        const float segH = LineHeightOf(g_fonts.semibold, g_fonts.base * 0.9f) + 16 * S();
+        ImGui::SetCursorPos(ImVec2(left, top + (h - segH) * 0.5f + 6 * S()));
+        float v = static_cast<float>(*idx);
+        if (Segmented(opts, &v, right)) {
+            *idx = static_cast<int>(v + 0.5f);
+            changed = true;
+        }
+    });
+    return changed;
+}
+
+// Filled slider with the value above it (same look as the settings sliders). Returns true while changing.
+bool Slider(const char* id, float* v, float lo, float hi, float w, const char* fmt, float defTick = -1)
+{
+    char shown[48];
+    snprintf(shown, sizeof(shown), fmt, *v);
+    const float sx = ImGui::GetCursorPosX();
+    Text(g_fonts.bold, g_fonts.base, col::Good, shown);
+    ImGui::SetCursorPosX(sx);
+    const float h = 38 * S();
+    ImGui::SetNextItemWidth(w);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12 * S(), (h - ImGui::GetFontSize()) * 0.5f));
+    const bool changed = ImGui::SliderFloat(id, v, lo, hi, "");
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(5);
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    const float knob = 13 * S(), cy = (a.y + b.y) * 0.5f, x0 = a.x + knob, x1 = b.x - knob, th = 4 * S();
+    const float t = std::clamp((*v - lo) / (hi - lo), 0.0f, 1.0f), kx = x0 + (x1 - x0) * t;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(x0 - th, cy - th), ImVec2(x1 + th, cy + th), U32(col::Track), th);
+    dl->AddRectFilled(ImVec2(x0 - th, cy - th), ImVec2(kx + th, cy + th), U32(col::Accent), th);
+    if (defTick > lo && defTick < hi) {
+        const float dx = x0 + (x1 - x0) * (defTick - lo) / (hi - lo);
+        dl->AddRectFilled(ImVec2(dx - 1.5f * S(), cy - 9 * S()), ImVec2(dx + 1.5f * S(), cy + 9 * S()), U32(col::Dim, 0.8f), 2 * S());
+    }
+    const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+    dl->AddCircleFilled(ImVec2(kx, cy), knob + (hot ? 5.0f : 3.0f) * S(), U32(col::Accent), 32);
+    dl->AddCircleFilled(ImVec2(kx, cy), knob, U32(col::Ink), 32);
+    dl->AddCircleFilled(ImVec2(kx, cy), knob - 2.5f * S(), U32(col::Pale), 32);
+    return changed;
+}
+
+bool SliderRow(const char* id, float width, const char* title, const char* help, float* v, float lo, float hi, const char* fmt,
+    float defTick = -1)
+{
+    bool changed = false;
+    const float ctrlW = std::min(width * 0.38f, 320.0f * S());
+    Row(id, width, title, help, ctrlW, [&](float top, float h, float, float right) {
+        const float ch = LineHeightOf(g_fonts.bold, g_fonts.base) + 38 * S() + ImGui::GetStyle().ItemSpacing.y;
+        ImGui::SetCursorPos(ImVec2(right - ctrlW - 4 * S(), top + (h - ch) * 0.5f));
+        changed = Slider("##s", v, lo, hi, ctrlW, fmt, defTick);
+    });
+    return changed;
+}
+
+} // namespace psui
+
+void DrawPlaySpacePage(Ui& ui, float width)
+{
+    using namespace playspace;
+    Engine* e = ui.play;
+    const float k = S();
+    {
+        const float y = ImGui::GetCursorPosY();
+        const float titleSize = g_fonts.base * 1.6f;
+        Text(g_fonts.bold, titleSize, col::Text, "Play space");
+        if (!ui.playNotice.empty() && ImGui::GetTime() - ui.playNoticeAt < 5.0) {
+            ImGui::SameLine(0, 16 * k);
+            ImGui::SetCursorPosY(y + (LineHeightOf(g_fonts.bold, titleSize) - LineHeightOf(g_fonts.semibold, g_fonts.base * 0.9f)) * 0.5f);
+            Text(g_fonts.semibold, g_fonts.base * 0.9f, col::Good, ui.playNotice.c_str());
+        }
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        const float bw = ImGui::CalcTextSize("Reset play space").x + 36 * k;
+        ImGui::PopFont();
+        ImGui::SameLine(width - bw);
+        ImGui::SetCursorPosY(y);
+        ImGui::BeginDisabled(!e || e->Current().Zero());
+        if (GhostButton("Reset play space", ImVec2(18, 8)) && e) {
+            e->ResetOffset();
+            e->Save();
+            ui.playNotice = "Play space reset";
+            ui.playNoticeAt = ImGui::GetTime();
+        }
+        ImGui::EndDisabled();
+        ImGui::Dummy(ImVec2(0, 4 * k));
+    }
+    if (!e) {
+        Text(g_fonts.regular, g_fonts.base, col::Dim, "The play space tools need SteamVR.");
+        return;
+    }
+    Settings& s = e->s;
+    bool dirty = false;
+
+    // ---- Set floor: its steps replace the section while it runs
+    if (e->FloorState() != Engine::Floor::Idle) {
+        BeginCard("floor", width);
+        CardLabel("SET FLOOR");
+        const bool done = e->FloorState() == Engine::Floor::Done;
+        const char* head = done ? "Floor set" : e->FloorState() == Engine::Floor::Holding ? "Hold still..." : "Rest a controller on the floor";
+        Text(g_fonts.bold, g_fonts.base * 1.2f, col::Text, head);
+        char msg[160];
+        if (done)
+            snprintf(msg, sizeof(msg), "Your floor moved %.1f cm.", e->FloorMovedCm());
+        else
+            snprintf(msg, sizeof(msg), "1. Put one controller flat on the floor and leave it there.   2. Pull the trigger on the other controller.");
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, msg);
+        ImGui::PopTextWrapPos();
+        ImGui::Dummy(ImVec2(0, 6 * k));
+        if (!done) {
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float w = std::min(width - 40 * k, 520 * k), hh = 10 * k;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + hh), U32(col::Track), hh * 0.5f);
+            dl->AddRectFilled(p, ImVec2(p.x + w * std::clamp(e->FloorProgress(), 0.0f, 1.0f), p.y + hh), U32(col::Good), hh * 0.5f);
+            ImGui::Dummy(ImVec2(w, hh + 8 * k));
+            if (GhostButton("Cancel", ImVec2(18, 8)))
+                e->FloorCancel();
+        } else if (PrimaryButton("Done", ImVec2(24, 8))) {
+            e->FloorCancel();
+        }
+        EndCard();
+        ImGui::Dummy(ImVec2(0, 6 * k));
+    } else {
+        psui::Row("floorrow", width, "Floor height",
+            "If the virtual floor sits above or below your real one, rest a controller on the floor and set it.",
+            200 * k, [&](float top, float h, float, float right) {
+                ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+                const float bw = ImGui::CalcTextSize("Set floor").x + 48 * k;
+                ImGui::PopFont();
+                ImGui::SetCursorPos(ImVec2(right - bw - 4 * k, CenteredY(top, h, 46 * k)));
+                if (PrimaryButton("Set floor", ImVec2(24, 10)))
+                    e->FloorBegin();
+            });
+    }
+
+    // ---- Bindings editor (replaces the list while open)
+    Ui::BindEditor& be = ui.bindEdit;
+    static const char* kBindTitles[] = { "Drag the room", "Turn the room", "Gravity on / off", "Reset play space" };
+    static const char* kBindHelp[] = { "Grab the room with this button and move your hand to move it.",
+        "Hold this and swing your hand around you to turn the room.", "Toggle gravity from anywhere.",
+        "Put the room back where SteamVR had it." };
+    if (be.key >= 0) {
+        BeginCard("bind", width);
+        CardLabel("CHANGE CONTROLS");
+        Text(g_fonts.bold, g_fonts.base * 1.2f, col::Text, kBindTitles[be.key]);
+        ImGui::Dummy(ImVec2(0, 4 * k));
+        Binding& d = be.draft;
+        const float inner = ImGui::GetContentRegionAvail().x, left = ImGui::GetCursorPosX(), right = left + inner;
+        auto line = [&](const char* label, const std::vector<std::string>& opts, int* v) {
+            const float y = ImGui::GetCursorPosY();
+            ImGui::SetCursorPosY(y + 6 * k);
+            Text(g_fonts.semibold, g_fonts.base * 0.95f, col::Text, label);
+            ImGui::SetCursorPos(ImVec2(left, y));
+            float f = static_cast<float>(*v);
+            if (Segmented(opts, &f, right))
+                *v = static_cast<int>(f + 0.5f);
+            ImGui::SetCursorPosY(y + 52 * k);
+            ImGui::Dummy(ImVec2(0, 0));
+        };
+        line("Button", { "Stick click", "Grip", "Trigger", "A / X", "B / Y" }, &d.btn);
+        line("Hand", { "Left", "Right", "Either" }, &d.hand);
+        line("How", { "Press", "Hold", "Double-tap" }, &d.how);
+        line("While holding", { "Nothing", "Grip", "Trigger" }, &d.mod);
+        if (d.how == kHold) {
+            Text(g_fonts.semibold, g_fonts.base * 0.95f, col::Text, "Hold for");
+            ImGui::SameLine(0, 18 * k);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 8 * k);
+            psui::Slider("##hold", &d.time, 0.1f, 1.5f, 320 * k, "%.1f s", 0.3f);
+        }
+        d.set = true;
+        // Conflicts: another binding on the very same press.
+        for (int i = 0; i < kBindCount; ++i) {
+            const Binding& o = s.bind[i];
+            if (i != be.key && o.set && o.btn == d.btn && o.hand == d.hand && o.how == d.how && o.mod == d.mod) {
+                Text(g_fonts.semibold, g_fonts.base * 0.9f, col::Warn, (std::string("Same as \"") + kBindTitles[i] + "\". Both would run.").c_str());
+                break;
+            }
+        }
+        // Listen for a press.
+        if (e->Listening()) {
+            Binding got;
+            if (e->ListenResult(&got)) {
+                d.btn = got.btn;
+                d.hand = got.hand == kEither ? d.hand : got.hand;
+                static const char* hn[] = { "left", "right", "either" };
+                be.found = std::string("Detected: ") + psui::BtnName(d.btn) + " on the " + hn[d.hand] + " controller";
+            }
+            Text(g_fonts.semibold, g_fonts.base * 0.9f, col::Accent2, "Press any button on a controller...");
+            if (GhostButton("Stop listening", ImVec2(16, 6)))
+                e->ListenCancel();
+        } else {
+            if (GhostButton("Listen for a press", ImVec2(16, 6)))
+                e->ListenBegin();
+            if (!be.found.empty()) {
+                ImGui::SameLine(0, 14 * k);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6 * k);
+                Text(g_fonts.regular, g_fonts.base * 0.9f, col::Good, be.found.c_str());
+            }
+        }
+        ImGui::Dummy(ImVec2(0, 8 * k));
+        if (PrimaryButton("Save", ImVec2(26, 9))) {
+            s.bind[be.key] = d;
+            e->ListenCancel();
+            e->Save();
+            be = Ui::BindEditor{};
+        } else {
+            ImGui::SameLine(0, 18 * k);
+            if (GhostButton("Cancel", ImVec2(18, 9))) {
+                e->ListenCancel();
+                be = Ui::BindEditor{};
+            } else {
+                ImGui::SameLine(0, 10 * k);
+                if (GhostButton("Clear", ImVec2(18, 9))) {
+                    s.bind[be.key].set = false;
+                    e->ListenCancel();
+                    e->Save();
+                    be = Ui::BindEditor{};
+                }
+            }
+        }
+        EndCard();
+        ImGui::Dummy(ImVec2(0, 6 * k));
+    } else {
+        BeginCard("ctl", width);
+        CardLabel("CONTROLS");
+        ImGui::Dummy(ImVec2(0, 0));
+        EndCard();
+        for (int i = 0; i < kBindCount; ++i) {
+            psui::Row(kBindTitles[i], width, kBindTitles[i], kBindHelp[i], 360 * k, [&](float top, float h, float, float right) {
+                ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.88f);
+                const std::string sum = psui::Summary(s.bind[i]);
+                const float tw = ImGui::CalcTextSize(sum.c_str()).x;
+                ImGui::PopFont();
+                const char* label = s.bind[i].set ? "Change" : "Set";
+                ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+                const float bw = ImGui::CalcTextSize(label).x + 36 * k;
+                ImGui::PopFont();
+                ImGui::SetCursorPos(ImVec2(right - bw - 4 * k, CenteredY(top, h, 44 * k)));
+                if (GhostButton(label, ImVec2(18, 8))) {
+                    be.key = i;
+                    be.draft = s.bind[i];
+                    be.found.clear();
+                }
+                ImGui::SetCursorPos(ImVec2(right - bw - 20 * k - tw, CenteredY(top, h, 20 * k)));
+                Text(g_fonts.regular, g_fonts.base * 0.88f, s.bind[i].set ? col::Pale : col::Warn, sum.c_str());
+            });
+        }
+    }
+
+    // ---- Space drag
+    {
+        BeginCard("dragsec", width);
+        CardLabel("SPACE DRAG");
+        ImGui::Dummy(ImVec2(0, 0));
+        EndCard();
+        dirty |= psui::SwitchRow("drag", width, "Space drag", "Grab the room and move it around you. Great for walking farther than your room.", &s.drag);
+        if (s.drag) {
+            dirty |= psui::SliderRow("speed", width, "Drag speed", "How far the room moves for each bit your hand moves.", &s.speed, 0.5f, 3.0f, "%.1fx", 1.0f);
+            dirty |= psui::SwitchRow("rot", width, "Turn while dragging", "Turn your hand while holding to turn the room with it.", &s.rot);
+            if (s.rot) {
+                int snap = s.snap;
+                if (psui::SegRow("snap", width, "Turn in steps", "Snap the turn to a fixed angle instead of turning smoothly.", { "Smooth", "15 deg", "45 deg", "90 deg" }, &snap)) {
+                    s.snap = snap;
+                    dirty = true;
+                }
+                dirty |= psui::SwitchRow("anydir", width, "Rotate in every direction", "Off keeps the room upright and only turns left and right.", &s.anyDirection);
+            }
+            dirty |= psui::SwitchRow("level", width, "Keep floor level", "Dragging never changes your height.", &s.levelFloor);
+            dirty |= psui::SwitchRow("buzz", width, "Buzz when you grab", "A short buzz in the hand that grabs the room.", &s.buzz);
+            dirty |= psui::SwitchRow("nodash", width, "Only with the menu closed", "Ignore the buttons while the SteamVR dashboard is open.", &s.noDash);
+        }
+        if (ImGui::GetCursorPosY() >= 0) { // Advanced
+            const float y = ImGui::GetCursorPosY();
+            ImGui::SetCursorPosY(y + 6 * k);
+            ImGui::PushID("adv");
+            if (GhostButton(ui.playAdvanced ? "Hide advanced" : "Advanced", ImVec2(16, 6)))
+                ui.playAdvanced = !ui.playAdvanced;
+            ImGui::PopID();
+            if (ui.playAdvanced)
+                dirty |= psui::SwitchRow("keep", width, "Keep position after SteamVR restarts",
+                    "Off puts the room back where SteamVR had it whenever SteamVR starts.", &s.keep);
+        }
+    }
+
+    // ---- Gravity
+    {
+        ImGui::Dummy(ImVec2(0, 8 * k));
+        BeginCard("gravsec", width);
+        CardLabel("GRAVITY");
+        ImGui::Dummy(ImVec2(0, 0));
+        EndCard();
+        dirty |= psui::SwitchRow("grav", width, "Gravity", "Let go of the room in the air and it falls back to the floor.", &s.gravity);
+        if (s.gravity) {
+            int g = s.gravityPreset;
+            if (psui::SegRow("gp", width, "Strength", "", { "Moon", "Earth", "Sun", "Custom" }, &g)) {
+                s.gravityPreset = g;
+                dirty = true;
+            }
+            if (s.gravityPreset == 3)
+                dirty |= psui::SliderRow("gc", width, "Custom strength", "", &s.gravityCustom, 1.0f, 300.0f, "%.0f");
+            dirty |= psui::SwitchRow("mom", width, "Momentum", "Keep moving after you let go, then slow down.", &s.momentum);
+            if (s.levelFloor)
+                Text(g_fonts.regular, g_fonts.base * 0.88f, col::Warn, "Keep floor level is on, so gravity has nothing to pull on.");
+        }
+    }
+
+    // ---- Position nudges
+    {
+        ImGui::Dummy(ImVec2(0, 8 * k));
+        BeginCard("possec", width);
+        CardLabel("POSITION");
+        ImGui::Dummy(ImVec2(0, 0));
+        EndCard();
+        Offset o = e->Current();
+        struct N
+        {
+            const char* name;
+            const char* help;
+            float Offset::*f;
+            float step;
+            const char* unit;
+        };
+        const N rows[] = {
+            { "Forward / back", "Move the room 10 cm at a time.", &Offset::z, 0.1f, " m" },
+            { "Left / right", "", &Offset::x, 0.1f, " m" },
+            { "Up / down", "", &Offset::y, 0.1f, " m" },
+            { "Turn", "5 degrees at a time.", &Offset::yaw, 5.0f, " deg" },
+            { "Tilt forward / back", "", &Offset::pitch, 5.0f, " deg" },
+            { "Tilt left / right", "", &Offset::roll, 5.0f, " deg" },
+        };
+        bool nudged = false;
+        for (const N& n : rows) {
+            psui::Row(n.name, width, n.name, n.help, 300 * k, [&](float top, float h, float, float right) {
+                const float d = 38 * k;
+                ImGui::SetCursorPos(ImVec2(right - d * 2 - 12 * k, CenteredY(top, h, d)));
+                ImGui::PushID(n.name);
+                const float sign = n.f == &Offset::z ? -1.0f : 1.0f; // forward is a negative z, but "+" reads as forward
+                if (StepButton("##m", false)) {
+                    o.*n.f -= n.step * sign;
+                    nudged = true;
+                }
+                ImGui::SameLine(0, 12 * k);
+                if (StepButton("##p", true)) {
+                    o.*n.f += n.step * sign;
+                    nudged = true;
+                }
+                ImGui::PopID();
+                char v[32];
+                float shown = o.*n.f * sign;
+                snprintf(v, sizeof(v), n.step < 1 ? "%+.1f%s" : "%+.0f%s", shown, n.unit);
+                ImGui::PushFont(g_fonts.bold, g_fonts.base);
+                const float tw = ImGui::CalcTextSize(v).x;
+                ImGui::PopFont();
+                ImGui::SetCursorPos(ImVec2(right - d * 2 - 28 * k - tw, CenteredY(top, h, 24 * k)));
+                Text(g_fonts.bold, g_fonts.base, shown == 0 ? col::Dim : col::Good, v);
+            });
+        }
+        if (nudged) {
+            o.pitch = std::clamp(o.pitch, -180.0f, 180.0f);
+            o.roll = std::clamp(o.roll, -180.0f, 180.0f);
+            e->SetOffset(o);
+            dirty = true;
+        }
+    }
+
+    // ---- Saved spots
+    {
+        ImGui::Dummy(ImVec2(0, 8 * k));
+        BeginCard("spots", width);
+        CardLabel("SAVED SPOTS");
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, "Remember where the room is and jump back to it later.");
+        ImGui::Dummy(ImVec2(0, 6 * k));
+        int del = -1, go = -1;
+        const float rowW = ImGui::GetContentRegionAvail().x;
+        float x = 0;
+        for (size_t i = 0; i < e->spots.size(); ++i) {
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+            const float w = ImGui::CalcTextSize(e->spots[i].name.c_str()).x + 36 * k + 44 * k;
+            ImGui::PopFont();
+            if (x > 0 && x + w > rowW)
+                x = 0;
+            else if (x > 0)
+                ImGui::SameLine(0, 10 * k);
+            if (GhostButton(e->spots[i].name.c_str(), ImVec2(18, 8)))
+                go = static_cast<int>(i);
+            ImGui::SameLine(0, 4 * k);
+            if (GhostButton("x", ImVec2(10, 8)))
+                del = static_cast<int>(i);
+            x += w + 10 * k;
+            ImGui::PopID();
+        }
+        ImGui::Dummy(ImVec2(0, 6 * k));
+        if (PrimaryButton("Save this spot", ImVec2(24, 9))) {
+            Spot sp;
+            sp.name = "Spot " + std::to_string(e->spots.size() + 1);
+            sp.o = e->Current();
+            e->spots.push_back(sp);
+            dirty = true;
+        }
+        if (go >= 0) {
+            e->SetOffset(e->spots[go].o);
+            ui.playNotice = "Moved to " + e->spots[go].name;
+            ui.playNoticeAt = ImGui::GetTime();
+            dirty = true;
+        }
+        if (del >= 0) {
+            e->spots.erase(e->spots.begin() + del);
+            dirty = true;
+        }
+        EndCard();
+    }
+    if (dirty)
+        e->Save();
+    ImGui::Dummy(ImVec2(0, 10 * k));
 }
 
 bool StartRestartHelper(DWORD gamePid); // below: restarts SteamVR from a separate process
@@ -2425,6 +3307,7 @@ DWORD RunningGame(std::string* name)
 // Floating bars along the bottom of the page: "N changes need a restart" and the Undo toast.
 // They live in their own top-level window, above the page (child windows of the main window
 // can end up drawn under the page's cards).
+int g_shotScroll = 0; // --scroll N: the page scrolled down N pixels
 bool g_shotNoToast = false; // --screenshot --no-toast: no floating bars, so they don't cover the page's bottom
 
 void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float contentW)
@@ -3877,72 +4760,52 @@ void DrawPanel(DriverLink& link, Ui& ui)
     ImDrawList* bg = ImGui::GetWindowDrawList();
     const bool streaming = link.connected && link.StatB("streaming");
 
-    // ---- backdrop: faint vertical gradient + two big color glows
-    bg->AddRectFilledMultiColor(ImVec2(0, 0), D, U32(ImVec4(0.06f, 0.07f, 0.10f, 1)), U32(ImVec4(0.06f, 0.07f, 0.10f, 1)),
-        U32(col::Bg), U32(col::Bg));
-    Glow(bg, ImVec2(D.x * 0.92f, -80 * k), 620 * k, col::Accent, streaming ? 0.16f : 0.08f);
-    Glow(bg, ImVec2(D.x * 0.30f, D.y + 160 * k), 560 * k, col::Accent2, 0.10f);
+    // ---- backdrop: flat near-black (no glows or effects: they cost frame time in VR)
+    bg->AddRectFilled(ImVec2(0, 0), D, U32(col::Bg));
 
-    // ---- sidebar
-    const float sideW = 260 * k;
-    bg->AddRectFilled(ImVec2(0, 0), ImVec2(sideW, D.y), U32(col::Sidebar, 0.82f));
-    bg->AddRectFilledMultiColor(ImVec2(sideW - 1, 0), ImVec2(sideW, D.y), U32(col::Accent, 0.25f), U32(col::Accent, 0.25f),
-        U32(col::Accent2, 0.25f), U32(col::Accent2, 0.25f));
-    ImGui::SetCursorPos(ImVec2(24 * k, 28 * k));
+    // ---- top bar: logo, tabs, connection state
+    const float barH = 72 * k;
+    bg->AddLine(ImVec2(0, barH), ImVec2(D.x, barH), U32(col::Line), 1.0f);
     if (ui.logo) {
-        const ImVec2 lp = ImGui::GetCursorScreenPos();
-        Glow(bg, ImVec2(lp.x + 27 * k, lp.y + 27 * k), 60 * k, col::Accent2, 0.25f);
-        ImGui::Image(ImTextureRef(ui.logo), ImVec2(54 * k, 54 * k));
-        bg->AddRect(lp, ImVec2(lp.x + 54 * k, lp.y + 54 * k), U32(ImVec4(1, 1, 1, 0.12f)), 0, 0, 1.0f);
-        ImGui::SameLine(0, 14 * k);
+        ImGui::SetCursorPos(ImVec2(24 * k, (barH - 46 * k) * 0.5f));
+        ImGui::Image(ImTextureRef(ui.logo), ImVec2(46 * k, 46 * k));
     }
-    ImGui::BeginGroup();
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5 * k);
-    GlitchText(g_fonts.semibold, g_fonts.base * 1.35f, "FragmentsVR");
-    Text(g_fonts.regular, g_fonts.base * 0.78f, col::Dim, "PC VR streaming");
-    ImGui::EndGroup();
-
-    ImGui::SetCursorPos(ImVec2(28 * k, 118 * k));
-    Text(g_fonts.semibold, g_fonts.base * 0.66f, col::Dim, "MENU");
-    ImGui::SetCursorPos(ImVec2(14 * k, 146 * k));
     const bool faceEyes = HasFaceEyes(link);
-    for (int i = 0; i < IM_ARRAYSIZE(kPages); ++i) {
-        if (!faceEyes && std::strcmp(kPages[i], "Face & eyes") == 0) {
-            if (ui.page == i)
-                ui.page = 0; // was open when the headset changed
-            continue;
+    {
+        float x = 24 * k + 46 * k + 22 * k;
+        const float tabH = 46 * k, tabY = (barH - tabH) * 0.5f, padX = 15 * k, gap = 4 * k;
+        for (int i = 0; i < IM_ARRAYSIZE(kPages); ++i) {
+            if (!faceEyes && std::strcmp(kPages[i], "Face & eyes") == 0) {
+                if (ui.page == i)
+                    ui.page = 0; // was open when the headset changed
+                continue;
+            }
+            const bool selected = ui.page == i;
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.92f);
+            const ImVec2 ts = ImGui::CalcTextSize(kPages[i]);
+            ImGui::PopFont();
+            const ImVec2 size(ts.x + padX * 2, tabH);
+            ImGui::SetCursorPos(ImVec2(x, tabY));
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::PushID(i);
+            if (ImGui::InvisibleButton("nav", size))
+                ui.page = i;
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PopID();
+            if (selected) {
+                bg->AddRectFilled(ImVec2(p.x + 2.5f * k, p.y + 2.5f * k), ImVec2(p.x + size.x + 2.5f * k, p.y + size.y + 2.5f * k), U32(col::Accent2), size.y * 0.5f);
+                bg->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Accent), size.y * 0.5f);
+                bg->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Ink), size.y * 0.5f, 0, 1.5f * k);
+            } else if (hovered) {
+                bg->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Line), size.y * 0.5f, 0, 1.5f * k);
+            }
+            bg->AddText(g_fonts.semibold, g_fonts.base * 0.92f, ImVec2(p.x + padX, p.y + (size.y - ts.y) * 0.5f),
+                selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim), kPages[i]);
+            x += size.x + gap;
         }
-        const bool selected = ui.page == i;
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const ImVec2 size(sideW - 28 * k, 50 * k);
-        ImGui::PushID(i);
-        if (ImGui::InvisibleButton("nav", size))
-            ui.page = i;
-        const bool hovered = ImGui::IsItemHovered();
-        ImGui::PopID();
-        if (selected) {
-            bg->AddRectFilledMultiColor(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Accent, 0.16f), U32(col::Accent, 0.0f),
-                U32(col::Accent, 0.0f), U32(col::Accent, 0.16f));
-            bg->AddRectFilled(ImVec2(p.x, p.y + 10 * k), ImVec2(p.x + 4 * k, p.y + size.y - 10 * k), U32(col::Accent), 2 * k);
-        } else if (hovered) {
-            bg->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), U32(ImVec4(1, 1, 1, 0.04f)), 10 * k);
-        }
-        const ImU32 c = selected ? U32(col::Accent) : U32(hovered ? col::Text : col::Dim);
-        DrawIcon(bg, i, ImVec2(p.x + 34 * k, p.y + size.y * 0.5f), 10 * k, c);
-        ImGui::PushFont(selected ? g_fonts.semibold : g_fonts.regular, g_fonts.base);
-        const float th = ImGui::GetTextLineHeight();
-        bg->AddText(ImVec2(p.x + 62 * k, p.y + (size.y - th) * 0.5f), selected ? U32(col::Text) : c, kPages[i]);
-        ImGui::PopFont();
-        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + size.y + 4 * k));
     }
-    ImGui::SetCursorPos(ImVec2(28 * k, D.y - 46 * k));
-    Text(g_fonts.regular, g_fonts.base * 0.72f, ImVec4(col::Dim.x, col::Dim.y, col::Dim.z, 0.6f), "v0.1  \xc2\xb7  fr4gm3nts");
-
-    // ---- header
-    const float contentX = sideW + 40 * k;
-    const float contentW = D.x - contentX - 40 * k;
-    ImGui::SetCursorPos(ImVec2(contentX, 30 * k));
-    GlitchText(g_fonts.semibold, g_fonts.base * 2.0f, kPages[ui.page]);
+    const float contentX = 40 * k;
+    const float contentW = D.x - contentX * 2;
     {
         const char* state;
         ImVec4 c;
@@ -3962,18 +4825,22 @@ void DrawPanel(DriverLink& link, Ui& ui)
         ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.9f);
         const float pillW = ImGui::CalcTextSize(state).x + 50 * k;
         ImGui::PopFont();
-        ImGui::SetCursorPos(ImVec2(contentX + contentW - pillW, 38 * k));
+        ImGui::SetCursorPos(ImVec2(D.x - 24 * k - pillW, (barH - 38 * k) * 0.5f));
         Pill(state, c);
     }
 
     // ---- page content
-    const float top = 104 * k;
+    const float top = barH + 18 * k;
     ImGui::SetCursorPos(ImVec2(contentX, top));
     ImGui::BeginChild("page", ImVec2(contentW + 14 * k, D.y - top), ImGuiChildFlags_None);
+    if (g_shotScroll > 0)
+        ImGui::SetScrollY(static_cast<float>(g_shotScroll));
     if (std::strcmp(kPages[ui.page], "Add-ons") == 0) {
         DrawAddonsPage(ui, contentW); // works without the driver
     } else if (std::strcmp(kPages[ui.page], "Watch") == 0) {
         DrawWatchPage(ui, contentW);
+    } else if (std::strcmp(kPages[ui.page], "Play space") == 0) {
+        DrawPlaySpacePage(ui, contentW);
     } else if (!link.connected) {
         Text(g_fonts.regular, g_fonts.base, col::Dim,
             "Can't reach the FragmentsVR driver. Start SteamVR with FragmentsVR as the headset.");
@@ -4343,6 +5210,16 @@ int RunOverlay()
     addonHost.Start(ExeDir() / "addons");
     ui.addons = &addonHost;
     ui.wrist = LoadWrist(addonHost.Folder());
+    // Play space tools (space drag, gravity, floor, saved spots) and the body-tracking view.
+    playspace::Engine playEngine;
+    playEngine.Init(addonHost.Folder(), true);
+    playEngine.buzz = [](int hand) {
+        char reply[16];
+        if (vr::IVRDebug* debug = vr::VRDebug())
+            debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, hand ? "buzz 1" : "buzz 0", reply, sizeof(reply));
+    };
+    ui.play = &playEngine;
+    auto lastPlay = std::chrono::steady_clock::now(), lastBody = lastPlay;
     Offscreen hudTexture;
     hudTexture.Create(device.Get(), kHudWidth, kHudHeight);
     vr::VROverlayHandle_t hud = vr::k_ulOverlayHandleInvalid;
@@ -4465,6 +5342,99 @@ int RunOverlay()
         addonHost.Update();
         const bool dashboardOpen = vr::VROverlay()->IsDashboardVisible();
         const bool adjusting = dashboardOpen && visible && ui.page == watchPage;
+        {
+            // ---- Play space: hands and head in the raw tracking universe + the buttons from our driver.
+            playspace::Frame f;
+            f.dashboardOpen = dashboardOpen;
+            f.dt = std::clamp(std::chrono::duration<float>(now - lastPlay).count(), 0.001f, 0.1f);
+            lastPlay = now;
+            vr::IVRSystem* sys = vr::VRSystem();
+            vr::TrackedDevicePose_t raw[vr::k_unMaxTrackedDeviceCount];
+            sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, 0, raw, vr::k_unMaxTrackedDeviceCount);
+            if (raw[vr::k_unTrackedDeviceIndex_Hmd].bPoseIsValid) {
+                f.hasHead = true;
+                std::memcpy(f.head.m, raw[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking.m, sizeof(f.head.m));
+            }
+            for (int h = 0; h < 2; ++h) {
+                const vr::TrackedDeviceIndex_t d = sys->GetTrackedDeviceIndexForControllerRole(
+                    h ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+                if (d < vr::k_unMaxTrackedDeviceCount && raw[d].bPoseIsValid) {
+                    f.hasHand[h] = true;
+                    std::memcpy(f.hand[h].m, raw[d].mDeviceToAbsoluteTracking.m, sizeof(f.hand[h].m));
+                }
+            }
+            char reply[256] = {};
+            if (vr::IVRDebug* debug = vr::VRDebug())
+                debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
+            float in[8] = {};
+            unsigned buttons[2] = {};
+            if (std::sscanf(reply, "%f %f %f %f %f %f %f %f %u %u", &in[0], &in[1], &in[2], &in[3], &in[4], &in[5], &in[6], &in[7],
+                    &buttons[0], &buttons[1]) >= 10) {
+                f.in.valid = true;
+                f.in.grip[0] = in[0], f.in.grip[1] = in[1], f.in.trigger[0] = in[2], f.in.trigger[1] = in[3];
+                f.in.buttons[0] = buttons[0], f.in.buttons[1] = buttons[1];
+            }
+            playEngine.Update(f);
+            std::string note;
+            if (playEngine.TakeNotice(&note)) {
+                ui.playNotice = note;
+                ui.playNoticeAt = ImGui::GetTime();
+            }
+
+            // ---- Body view (Overview page), ~30 times a second, only while that page is showing.
+            if (visible && ui.page == 0 && now - lastBody > std::chrono::milliseconds(33)) {
+                lastBody = now;
+                vr::TrackedDevicePose_t st[vr::k_unMaxTrackedDeviceCount];
+                sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, st, vr::k_unMaxTrackedDeviceCount);
+                Ui::BodyView& b = ui.body;
+                b.trackers.clear();
+                b.valid = st[vr::k_unTrackedDeviceIndex_Hmd].bPoseIsValid;
+                if (b.valid) {
+                    const vr::HmdMatrix34_t& E = st[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
+                    b.head[0] = E.m[0][3], b.head[1] = E.m[1][3], b.head[2] = E.m[2][3];
+                    float fx = -E.m[0][2], fz = -E.m[2][2];
+                    const float len = std::sqrt(fx * fx + fz * fz);
+                    if (len > 0.2f) { // looking straight up or down: keep the last facing
+                        b.headFwd[0] = fx / len, b.headFwd[1] = fz / len;
+                    }
+                    for (int h = 0; h < 2; ++h) {
+                        const vr::TrackedDeviceIndex_t d = sys->GetTrackedDeviceIndexForControllerRole(
+                            h ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+                        b.hand[h] = d < vr::k_unMaxTrackedDeviceCount && st[d].bPoseIsValid;
+                        if (b.hand[h])
+                            for (int a = 0; a < 3; ++a)
+                                b.handPos[h][a] = st[d].mDeviceToAbsoluteTracking.m[a][3];
+                    }
+                    for (vr::TrackedDeviceIndex_t d = 0; d < vr::k_unMaxTrackedDeviceCount; ++d) {
+                        if (!sys->IsTrackedDeviceConnected(d) || sys->GetTrackedDeviceClass(d) != vr::TrackedDeviceClass_GenericTracker ||
+                            !st[d].bPoseIsValid)
+                            continue;
+                        Ui::BodyView::Tracker t;
+                        for (int a = 0; a < 3; ++a)
+                            t.p[a] = st[d].mDeviceToAbsoluteTracking.m[a][3];
+                        char kind[128] = {};
+                        vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+                        sys->GetStringTrackedDeviceProperty(d, vr::Prop_ControllerType_String, kind, sizeof(kind), &err);
+                        std::string ks = kind;
+                        std::transform(ks.begin(), ks.end(), ks.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                        if (ks.find("waist") != std::string::npos || ks.find("hip") != std::string::npos)
+                            t.role = 0;
+                        else if (ks.find("left_foot") != std::string::npos || ks.find("leftfoot") != std::string::npos)
+                            t.role = 1;
+                        else if (ks.find("right_foot") != std::string::npos || ks.find("rightfoot") != std::string::npos)
+                            t.role = 2;
+                        else { // guess from where it is
+                            const float rel = t.p[1] / std::max(b.head[1], 1.0f);
+                            const float side = (t.p[0] - b.head[0]) * E.m[0][0] + (t.p[2] - b.head[2]) * E.m[2][0];
+                            t.role = rel > 0.4f && rel < 0.75f ? 0 : rel <= 0.4f ? (side < 0 ? 1 : 2) : 3;
+                        }
+                        if (sys->GetBoolTrackedDeviceProperty(d, vr::Prop_DeviceProvidesBatteryStatus_Bool, &err))
+                            t.battery = std::clamp(sys->GetFloatTrackedDeviceProperty(d, vr::Prop_DeviceBatteryPercentage_Float, &err), 0.0f, 1.0f);
+                        b.trackers.push_back(std::move(t));
+                    }
+                }
+            }
+        }
         // The watch's content: the clock each minute, media as it changes, batteries every 2 s.
         if (ui.wrist.watch) {
             std::string time, date;
@@ -5266,6 +6236,8 @@ int RunOverlay()
 // Fake stats for checking layouts without SteamVR (--demo).
 bool g_shotStore = false; // --demo-store
 int g_shotUpdate = 0; // --demo-update N: 1 available, 2 downloading, 3 ready, 4 failed
+int g_shotBindEdit = -1;   // --bind-edit N: the Play space controls editor open on binding N
+bool g_shotFloor = false;  // --floor: the Set floor steps showing
 bool g_demoHealthy = false; // --screenshot ... --demo --healthy: no problems to show
 
 void FillDemo(DriverLink& link, int step)
@@ -5343,6 +6315,42 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     Ui ui;
     ui.page = page;
     ui.breakdown = breakdown;
+    // Play space and body tracking with sample content (no SteamVR here).
+    playspace::Engine playEngine;
+    {
+        playEngine.Init(std::filesystem::temp_directory_path() / "fvr_shot_play", false);
+        playEngine.s.gravity = true;
+        playEngine.s.gravityPreset = 3;
+        playEngine.s.snap = 1;
+        playspace::Offset o;
+        o.x = 0.3f, o.z = -0.6f, o.yaw = 15.0f;
+        playEngine.SetOffset(o);
+        playEngine.spots = { { "Spot 1", o }, { "Spot 2", {} } };
+        ui.play = &playEngine;
+        if (g_shotBindEdit >= 0) {
+            ui.bindEdit.key = g_shotBindEdit;
+            ui.bindEdit.draft = playEngine.s.bind[g_shotBindEdit];
+            ui.bindEdit.found = "Detected: stick click on the right controller";
+        }
+        if (g_shotFloor)
+            playEngine.FloorBegin();
+        Ui::BodyView& b = ui.body;
+        b.valid = true;
+        b.head[0] = 0.1f, b.head[1] = 1.68f, b.head[2] = -0.2f;
+        b.headFwd[0] = 0.0f, b.headFwd[1] = -1.0f;
+        b.hand[0] = b.hand[1] = true;
+        const float hl[3] = { -0.28f, 1.05f, -0.45f }, hr[3] = { 0.42f, 1.15f, -0.5f };
+        std::copy(hl, hl + 3, b.handPos[0]);
+        std::copy(hr, hr + 3, b.handPos[1]);
+        Ui::BodyView::Tracker t;
+        t.role = 0, t.battery = 0.86f, t.p[0] = 0.1f, t.p[1] = 0.98f, t.p[2] = -0.2f;
+        b.trackers.push_back(t);
+        t.role = 1, t.battery = 0.88f, t.p[0] = -0.05f, t.p[1] = 0.1f, t.p[2] = -0.1f;
+        b.trackers.push_back(t);
+        t.role = 2, t.battery = 0.18f, t.p[0] = 0.27f, t.p[1] = 0.12f, t.p[2] = -0.3f;
+        b.trackers.push_back(t);
+        ui.viewYaw = 24, ui.viewPitch = 12;
+    }
     g_updaterStarted = true; // no real check in a screenshot
     if (g_shotStore) { // --demo-store: a fixed list (one installed, one with an update, one new) and a result message
         g_store.DebugSet(Store::State::Ready,
@@ -6044,6 +7052,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         if (const size_t du = a.find(L"--demo-update"); du != std::wstring::npos)
             g_shotUpdate = _wtoi(a.c_str() + du + 13);
         g_shotNoToast = a.find(L"--no-toast") != std::wstring::npos;
+        if (const size_t be = a.find(L"--bind-edit"); be != std::wstring::npos) // Play space page with the controls editor open
+            g_shotBindEdit = std::clamp(_wtoi(a.c_str() + be + 11), 0, 3);
+        g_shotFloor = a.find(L"--floor") != std::wstring::npos;
+        if (const size_t sc = a.find(L"--scroll"); sc != std::wstring::npos)
+            g_shotScroll = _wtoi(a.c_str() + sc + 8);
         g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;
         g_shotNoMedia = a.find(L"--no-media") != std::wstring::npos;
         g_shotStats = a.find(L"--stats") != std::wstring::npos;
