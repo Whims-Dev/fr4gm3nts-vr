@@ -40,6 +40,7 @@
 #include <thread>
 #include <vector>
 
+#include "../version.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_dx11.h"
@@ -52,7 +53,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-constexpr const char* kVersion = "0.1.0-beta";
+constexpr const char* kVersion = FVR_VERSION;
 int kWidth = 980, kHeight = 620; // logical pixels, scaled by the monitor's DPI (the uninstaller is smaller)
 constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FragmentsVR";
 constexpr wchar_t kAppKey[] = L"Software\\FragmentsVR";

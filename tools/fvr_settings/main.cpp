@@ -24,6 +24,7 @@
 #include "addons.h"
 #include "media.h"
 #include "perf.h"
+#include "updater.h"
 
 #include <openvr.h>
 
@@ -1817,6 +1818,99 @@ void TroubleshootCard(DriverLink& link, Ui& ui, float width)
     EndCard();
 }
 
+// Update check (updater.cpp): a card when a newer release is out, and a small status row at the bottom of Overview.
+Updater g_updater;
+bool g_updaterStarted = false;
+
+void OpenInBrowser(const std::string& url)
+{
+    // Only GitHub's own pages (or whatever the test override points at).
+    if (url.rfind("https://github.com/", 0) != 0 && !std::getenv("FVR_UPDATE_API"))
+        return;
+    ShellExecuteW(nullptr, L"open", std::wstring(url.begin(), url.end()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void UpdateCard(float width)
+{
+    const Updater::Snapshot s = g_updater.Get();
+    const bool newer = !s.latest.empty() && Updater::IsNewer(s.latest, Updater::Version());
+    const bool show = s.state == Updater::State::Available || s.state == Updater::State::Downloading ||
+                      s.state == Updater::State::Ready || (s.state == Updater::State::Failed && newer);
+    if (!show)
+        return;
+    BeginCard("update", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Accent, "UPDATE AVAILABLE");
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    char title[160];
+    snprintf(title, sizeof title, "FragmentsVR %s is out  (you have %s)", s.latest.c_str(), Updater::Version());
+    Text(g_fonts.semibold, g_fonts.base * 1.1f, col::Text, title);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+    if (!s.notes.empty() && s.state == Updater::State::Available) {
+        std::string notes = s.notes.size() > 360 ? s.notes.substr(0, 360) + "..." : s.notes;
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, notes.c_str());
+    }
+    ImGui::Dummy(ImVec2(0, 6 * S()));
+    if (s.state == Updater::State::Downloading) {
+        char t[64];
+        snprintf(t, sizeof t, "Downloading and checking the installer...  %d%%", (int)(s.progress * 100));
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text, t);
+    } else if (s.state == Updater::State::Ready) {
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text,
+            "Downloaded and checked. The installer opens on your PC: take the headset off, close SteamVR when it asks, "
+            "and plug the headset in with its cable if you want the Quest app updated too (you can skip that).");
+        ImGui::Dummy(ImVec2(0, 6 * S()));
+        if (GhostButton("Open the installer"))
+            g_updater.LaunchInstaller();
+    } else if (s.state == Updater::State::Failed) {
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Bad, s.error.c_str());
+        ImGui::Dummy(ImVec2(0, 6 * S()));
+        if (GhostButton("Try again"))
+            g_updater.CheckNow();
+    } else {
+        if (GhostButton("Update now"))
+            g_updater.Download();
+        ImGui::SameLine(0, 10 * S());
+        if (!s.pageUrl.empty() && GhostButton("Release notes"))
+            OpenInBrowser(s.pageUrl);
+    }
+    ImGui::PopTextWrapPos();
+    EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+}
+
+void UpdateRow(float width)
+{
+    const Updater::Snapshot s = g_updater.Get();
+    BeginCard("updaterow", width);
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "UPDATES");
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    std::string status = std::string("FragmentsVR ") + Updater::Version();
+    ImVec4 color = col::Dim;
+    switch (s.state) {
+    case Updater::State::Checking: status += "  \xc2\xb7  checking..."; break;
+    case Updater::State::UpToDate: status += "  \xc2\xb7  up to date"; color = col::Good; break;
+    case Updater::State::Available: case Updater::State::Downloading: case Updater::State::Ready:
+        status += "  \xc2\xb7  " + s.latest + " is available"; color = col::Accent; break;
+    case Updater::State::Failed: status += "  \xc2\xb7  " + s.error; color = col::Warn; break;
+    default: break;
+    }
+    Text(g_fonts.regular, g_fonts.base * 0.9f, color, status.c_str());
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    if (GhostButton("Check for updates"))
+        g_updater.CheckNow();
+    ImGui::SameLine(0, 24 * S());
+    bool on = g_updater.AutoCheck();
+    if (Switch("##autoupdate", &on))
+        g_updater.SetAutoCheck(on);
+    ImGui::SameLine(0, 10 * S());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4 * S());
+    Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text, "Check automatically");
+    if (ImGui::IsItemHovered())
+        Hint("Asks GitHub once a day for a newer release. Nothing is installed without your click.");
+    EndCard();
+}
+
 void DrawOverview(DriverLink& link, Ui& ui, float width)
 {
     const float gap = 16 * S();
@@ -1825,6 +1919,7 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
     UpdateIssues(link, ui);
     HeroCard(link, width);
     ImGui::Dummy(ImVec2(0, 4 * S()));
+    UpdateCard(width);
     if (!ui.issues.empty()) { // problems go where they're seen first
         TroubleshootCard(link, ui, width);
         ImGui::Dummy(ImVec2(0, 4 * S()));
@@ -1910,6 +2005,8 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
         ImGui::Dummy(ImVec2(0, 8 * S()));
         TroubleshootCard(link, ui, width);
     }
+    ImGui::Dummy(ImVec2(0, 8 * S()));
+    UpdateRow(width);
 }
 
 void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width)
@@ -3629,6 +3726,11 @@ void DrawAddonsPage(Ui& ui, float width)
 
 void DrawPanel(DriverLink& link, Ui& ui)
 {
+    if (!g_updaterStarted) {
+        g_updaterStarted = true;
+        g_updater.Init();
+    }
+    g_updater.Tick();
     ui.Record(link);
     ui.sys = &link.system;
     link.SetLevelsWanted(std::strcmp(kPages[ui.page], "Audio") == 0); // meters poll fast; only when looked at
@@ -5030,6 +5132,7 @@ int RunOverlay()
 // ---------------------------------------------------------------- screenshot (design check)
 
 // Fake stats for checking layouts without SteamVR (--demo).
+int g_shotUpdate = 0; // --demo-update N: 1 available, 2 downloading, 3 ready, 4 failed
 bool g_demoHealthy = false; // --screenshot ... --demo --healthy: no problems to show
 
 void FillDemo(DriverLink& link, int step)
@@ -5107,6 +5210,13 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     Ui ui;
     ui.page = page;
     ui.breakdown = breakdown;
+    g_updaterStarted = true; // no real check in a screenshot
+    if (g_shotUpdate) {
+        const char* notes = "Quest app: pairing steps in the installer. SlashCo timer fixes. Several small bug fixes.";
+        const Updater::State st[] = { Updater::State::Available, Updater::State::Available, Updater::State::Downloading,
+            Updater::State::Ready, Updater::State::Failed };
+        g_updater.DebugSet(st[std::clamp(g_shotUpdate, 1, 4)], "0.2.0-beta", notes, 0.42f, "The download did not match its checksum, so it was thrown away");
+    }
     LoadLogo(device.Get(), ui);
     addons::Host addonHost;
     if (!g_wristReplayLog.empty() && g_wristReplayAt > 0)
@@ -5681,6 +5791,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
     OpenLog(L"fvr_settings.log");
     if (a.find(L"--desktop") != std::wstring::npos)
         return RunDesktop(inst);
+    if (a.find(L"--test-updater") != std::wstring::npos) {
+        // Check, download and verify against FVR_UPDATE_API (see updater.cpp); prints to fvr_updater_test.log, never installs.
+        OpenLog(L"fvr_updater_test.log");
+        Log("IsNewer 0.2.0-beta>0.1.0-beta %d, 0.1.0>0.1.0-beta %d, 0.1.0-beta>0.1.0 %d, 0.1.0-beta10>0.1.0-beta9 %d, same %d",
+            Updater::IsNewer("0.2.0-beta", "0.1.0-beta"), Updater::IsNewer("0.1.0", "0.1.0-beta"),
+            Updater::IsNewer("0.1.0-beta", "0.1.0"), Updater::IsNewer("0.1.0-beta10", "0.1.0-beta9"), Updater::IsNewer("0.1.0-beta", "0.1.0-beta"));
+        g_updater.CheckNow();
+        for (int i = 0; i < 200 && g_updater.Get().state == Updater::State::Checking; ++i)
+            Sleep(100);
+        Updater::Snapshot s = g_updater.Get();
+        Log("check: state %d latest '%s' error '%s' page '%s' notes '%.60s'", (int)s.state, s.latest.c_str(), s.error.c_str(), s.pageUrl.c_str(), s.notes.c_str());
+        if (s.state == Updater::State::Available) {
+            g_updater.Download();
+            for (int i = 0; i < 600 && g_updater.Get().state == Updater::State::Downloading; ++i)
+                Sleep(100);
+            s = g_updater.Get();
+            Log("download: state %d error '%s' progress %.2f", (int)s.state, s.error.c_str(), s.progress);
+        }
+        return 0;
+    }
     const size_t addonTest = a.find(L"--test-addons");
     if (addonTest != std::wstring::npos) {
         // --test-addons "<VRChat log>": run the bundled add-ons over it (see addons::Host::TestRun).
@@ -5707,6 +5837,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         const size_t bd = a.find(L"--breakdown");
         const int breakdown = bd == std::wstring::npos ? -1 : std::clamp(_wtoi(a.c_str() + bd + 11), 0, 3);
         g_demoHealthy = a.find(L"--healthy") != std::wstring::npos;
+        if (const size_t du = a.find(L"--demo-update"); du != std::wstring::npos)
+            g_shotUpdate = _wtoi(a.c_str() + du + 13);
         g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;
         g_shotNoMedia = a.find(L"--no-media") != std::wstring::npos;
         g_shotStats = a.find(L"--stats") != std::wstring::npos;

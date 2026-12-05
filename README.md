@@ -24,6 +24,7 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Display controls: local dimming, gamma, brightness, contrast, saturation, and the headset's own
   picture filter (off, sharpening, or sharpening + super sampling)
 - Headset battery in SteamVR and the panel
+- Update check: the panel looks for a newer release on GitHub (once a day, can be turned off on the Overview page), downloads its installer, verifies the SHA-256 published beside it and opens it. Nothing installs without a click
 - Headset-aware: Quest Pro and Quest 2 tested (Quest 3/3S should work, untested). The panel hides eye/face
   settings on headsets without them, and switching headsets needs no SteamVR restart (the driver starts
   with the union of the headsets it has seen)

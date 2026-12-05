@@ -16,7 +16,7 @@ foreach ($f in $base, $apk, (Join-Path $pkg 'bin\win64\driver_fragments.dll'), (
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') {
     if (-not (Test-Path (Join-Path $AdbDir $f))) { throw "Missing $f in $AdbDir (platform-tools)." }
 }
-$version = ([regex]::Match((Get-Content (Join-Path $root 'tools\fvr_setup\main.cpp') -Raw), 'kVersion = "([^"]+)"')).Groups[1].Value
+$version = ([regex]::Match((Get-Content (Join-Path $root 'tools\version.h') -Raw), 'FVR_VERSION "([^"]+)"')).Groups[1].Value
 
 # What goes in: relative path inside the install folder -> source file.
 $files = [ordered]@{}
@@ -47,3 +47,7 @@ try {
     $w.Flush()
 } finally { $fs.Close() }
 '{0} files, {1:N1} MB -> {2}' -f $files.Count, ((Get-Item $out).Length / 1MB), $out
+# The panel's update check downloads this beside the installer and compares it (attach both to the GitHub release).
+$hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+Set-Content -Path "$out.sha256" -Value "$hash  $(Split-Path $out -Leaf)" -Encoding ascii
+'sha256 {0} -> {1}.sha256' -f $hash, $out
