@@ -1052,6 +1052,42 @@ bool Switch(const char* id, bool* on)
     return clicked;
 }
 
+// Height of one line of text in this font and size.
+float LineHeightOf(ImFont* font, float size)
+{
+    ImGui::PushFont(font, size);
+    const float h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    return h;
+}
+
+// Cursor Y that centers something `h` tall on a row `rowH` tall starting at `rowTop`.
+float CenteredY(float rowTop, float rowH, float h)
+{
+    return rowTop + (rowH - h) * 0.5f;
+}
+
+// A switch with its label to the right. Both are centered on a row `rowH` tall that starts at
+// the cursor (pass the height of whatever else is on the line, e.g. a button next to it).
+bool LabeledSwitch(const char* id, bool* on, const char* label, float rowH)
+{
+    const float top = ImGui::GetCursorPosY();
+    const float size = g_fonts.base * 0.9f;
+    ImGui::SetCursorPosY(CenteredY(top, rowH, 28 * S()));
+    const bool toggled = Switch(id, on);
+    // The label is drawn by hand: ImGui::Text would add the neighbouring button's text offset.
+    const ImVec2 box = ImGui::GetItemRectMin();
+    ImGui::PushFont(g_fonts.regular, size);
+    const ImVec2 textSize = ImGui::CalcTextSize(label);
+    ImGui::PopFont();
+    const float x = box.x + 50 * S() + 10 * S();
+    ImGui::GetWindowDrawList()->AddText(g_fonts.regular, size, ImVec2(x, box.y + (28 * S() - textSize.y) * 0.5f),
+        U32(col::Text), label);
+    ImGui::SameLine(0, 10 * S());
+    ImGui::Dummy(ImVec2(textSize.x, 28 * S())); // so hovering the label works like the other labels
+    return toggled;
+}
+
 // Row of options like iOS's segmented control, right-aligned at local x `right`.
 // `value` holds the selected index. Returns true when the user picked a new one.
 bool Segmented(const std::vector<std::string>& options, float* value, float right)
@@ -1637,7 +1673,14 @@ void HeroCard(DriverLink& link, float width)
     Glow(dl, ImVec2(wp.x + width - 150 * S(), wp.y + h * 0.5f), h * 0.78f, streaming ? col::Accent : col::Line, 0.32f);
     Glow(dl, ImVec2(wp.x + width - 260 * S(), wp.y + h * 0.5f), h * 0.6f, col::Accent2, streaming ? 0.26f : 0.10f);
 
-    ImGui::Dummy(ImVec2(0, 4 * S()));
+    {
+        // Center the three lines (label, name, details) in the card's height.
+        const float sp = ImGui::GetStyle().ItemSpacing.y;
+        const float block = LineHeightOf(g_fonts.semibold, g_fonts.base * 0.72f) + 2 * S() +
+                            LineHeightOf(g_fonts.semibold, g_fonts.base * 2.0f) + 4 * S() +
+                            LineHeightOf(g_fonts.regular, g_fonts.base) + 4 * sp;
+        ImGui::SetCursorPosY((h - block) * 0.5f);
+    }
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, connected ? "YOUR HEADSET" : "NO HEADSET YET");
     ImGui::Dummy(ImVec2(0, 2 * S()));
     GlitchText(g_fonts.semibold, g_fonts.base * 2.0f, connected ? link.Stat("headset").c_str() : "Waiting for your Quest");
@@ -1907,13 +1950,11 @@ void UpdateRow(float width)
     ImGui::Dummy(ImVec2(0, 4 * S()));
     if (GhostButton("Check for updates"))
         g_updater.CheckNow();
+    const float buttonH = ImGui::GetItemRectSize().y;
     ImGui::SameLine(0, 24 * S());
     bool on = g_updater.AutoCheck();
-    if (Switch("##autoupdate", &on))
+    if (LabeledSwitch("##autoupdate", &on, "Check automatically", buttonH))
         g_updater.SetAutoCheck(on);
-    ImGui::SameLine(0, 10 * S());
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4 * S());
-    Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text, "Check automatically");
     if (ImGui::IsItemHovered())
         Hint("Asks GitHub once a day for a newer release. Nothing is installed without your click.");
     EndCard();
@@ -2052,6 +2093,7 @@ void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width)
             changed = true;
     } else if (r.kind == "bool") {
         ImGui::SameLine(right - 50 * S());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 3 * S()); // centered on the title's line
         bool on = r.value > 0.5f;
         if (Switch("##switch", &on)) {
             r.value = on ? 1.0f : 0.0f;
@@ -2383,8 +2425,12 @@ DWORD RunningGame(std::string* name)
 // Floating bars along the bottom of the page: "N changes need a restart" and the Undo toast.
 // They live in their own top-level window, above the page (child windows of the main window
 // can end up drawn under the page's cards).
+bool g_shotNoToast = false; // --screenshot --no-toast: no floating bars, so they don't cover the page's bottom
+
 void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float contentW)
 {
+    if (g_shotNoToast)
+        return;
     ImGuiIO& io = ImGui::GetIO();
     const float barH = g_fonts.base * 3.0f, gap = 10 * S();
     const bool showToast = ImGui::GetTime() - ui.toast.shownAt < 6.0 && !ui.toast.undo.empty();
@@ -3561,11 +3607,15 @@ void WristCard(Ui& ui, float width)
     if (Segmented({ "Left", "Right" }, &w.hand, inner) && w.custom)
         MirrorPose(w.pose); // keep your placement, on the other wrist
     ImGui::Dummy(ImVec2(0, 8 * S()));
+    // One row as tall as the switch; the labels sit in its middle.
+    const float previewTop = ImGui::GetCursorPosY(), previewH = 28 * S();
+    ImGui::SetCursorPosY(CenteredY(previewTop, previewH, LineHeightOf(g_fonts.semibold, g_fonts.base)));
     Text(g_fonts.semibold, g_fonts.base, col::Text, "Preview");
     ImGui::SameLine(0, 10 * S());
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * S());
+    ImGui::SetCursorPosY(CenteredY(previewTop, previewH, LineHeightOf(g_fonts.regular, g_fonts.base * 0.85f)));
     Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "With the watch off: shows a sample while you line it up.");
     ImGui::SameLine(inner - 50 * S());
+    ImGui::SetCursorPosY(previewTop);
     Switch("preview", &w.preview);
     ImGui::Dummy(ImVec2(0, 10 * S()));
 
@@ -3617,7 +3667,8 @@ void DrawWatchPage(Ui& ui, float width)
         Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, detail);
         ImGui::PopTextWrapPos();
         const float after = ImGui::GetCursorPosY();
-        ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 50 * S(), y + 6 * S()));
+        const float textH = after - y - ImGui::GetStyle().ItemSpacing.y; // title + detail, without the gap below
+        ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 50 * S(), CenteredY(y, textH, 28 * S())));
         Switch(id, value);
         ImGui::SetCursorPosY(std::max(after, ImGui::GetCursorPosY()) + 10 * S());
         ImGui::Dummy(ImVec2(0, 0)); // (ImGui wants an item after moving the cursor)
@@ -3788,7 +3839,9 @@ void DrawAddonsPage(Ui& ui, float width)
             ImGui::Dummy(ImVec2(pw + 28 * S(), y - p.y + 12 * S()));
         }
         const ImVec2 end = ImGui::GetCursorPos();
-        ImGui::SetCursorPos(ImVec2(start.x + inner - 50 * S(), start.y + 4 * S()));
+        // Centered on the name's line.
+        ImGui::SetCursorPos(ImVec2(start.x + inner - 50 * S(),
+            CenteredY(start.y, LineHeightOf(g_fonts.semibold, g_fonts.base * 1.1f), 28 * S()) + 3 * S()));
         bool on = a->enabled;
         if (Switch("on", &on))
             host.SetEnabled(*a, on);
@@ -5373,7 +5426,8 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     DriverLink link;
     if (demo) {
         ui.tuneApplied = 1;                                      // show the finder's result
-        ui.Changed("Applied the best settings", { { "bitrateMbps", 150.0f } }); // and an Undo toast
+        if (!g_shotNoToast)
+            ui.Changed("Applied the best settings", { { "bitrateMbps", 150.0f } }); // and an Undo toast
         for (int i = 0; i < 40; ++i) {
             FillDemo(link, i);
             io.DeltaTime = 1.0f / 60.0f;
@@ -5989,6 +6043,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         g_shotStore = a.find(L"--demo-store") != std::wstring::npos;
         if (const size_t du = a.find(L"--demo-update"); du != std::wstring::npos)
             g_shotUpdate = _wtoi(a.c_str() + du + 13);
+        g_shotNoToast = a.find(L"--no-toast") != std::wstring::npos;
         g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;
         g_shotNoMedia = a.find(L"--no-media") != std::wstring::npos;
         g_shotStats = a.find(L"--stats") != std::wstring::npos;
