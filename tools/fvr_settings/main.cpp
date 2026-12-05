@@ -3653,8 +3653,9 @@ void StoreCard(addons::Host& host, float width)
     ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 78 * S(), headY));
     if (GhostButton("Refresh", ImVec2(12, 4)))
         g_store.Refresh();
-    ImGui::Dummy(ImVec2(0, 2 * S()));
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+    ImGui::SetCursorPosY(headY + 20 * S()); // the text starts right under the title, beside the button
+    ImGui::Dummy(ImVec2(0, 0));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner - 90 * S());
     if (s.state == Store::State::Loading || (s.state == Store::State::Idle)) {
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, "Loading the list...");
     } else if (s.state == Store::State::Failed) {
