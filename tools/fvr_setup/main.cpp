@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -477,6 +478,41 @@ void InstallFiles()
                 done += n;
                 g.filesPct = 0.92f * (float)done / (float)std::max<uint64_t>(g.payload.total, 1);
             }
+        }
+        // Files an earlier version installed that this one no longer has: delete only those. The list of what
+        // was installed (installed_files.txt, one relative path per line) is written below, so nothing
+        // else in the folder, and nothing outside it, is ever touched. Settings and add-ons live elsewhere.
+        {
+            std::set<std::string> now;
+            for (const auto& e : g.payload.entries)
+                now.insert(e.path);
+            now.insert("uninstall.exe");
+            const fs::path list = g.dir / L"installed_files.txt";
+            std::ifstream old(list);
+            const fs::path root = fs::weakly_canonical(g.dir, ec);
+            std::vector<fs::path> dirs;
+            for (std::string line; std::getline(old, line);) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                    line.pop_back();
+                if (line.empty() || now.count(line) || line.find("..") != std::string::npos || line.find(':') != std::string::npos ||
+                    line[0] == '/' || line[0] == '\\')
+                    continue;
+                const fs::path file = g.dir / Widen(line);
+                const fs::path canon = fs::weakly_canonical(file, ec);
+                // Must really be inside the install folder (no tricks with links or odd names).
+                if (ec || canon.native().size() <= root.native().size() || _wcsnicmp(canon.c_str(), root.c_str(), root.native().size()) != 0)
+                    continue;
+                if (fs::is_regular_file(file, ec) && fs::remove(file, ec))
+                    dirs.push_back(file.parent_path());
+            }
+            old.close();
+            for (auto d : dirs) // folders left empty by that
+                while (d != g.dir && d.native().size() > g.dir.native().size() && fs::is_directory(d, ec) && fs::is_empty(d, ec) && fs::remove(d, ec))
+                    d = d.parent_path();
+            std::ofstream out(list, std::ios::trunc);
+            for (const auto& n : now)
+                if (n != "uninstall.exe")
+                    out << n << "\n";
         }
         // The uninstaller is this program without the payload.
         {

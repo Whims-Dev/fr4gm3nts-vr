@@ -18,8 +18,10 @@
 #include <vector>
 
 #include "../version.h"
+#include "netutil.h"
 
 namespace fs = std::filesystem;
+using namespace net;
 
 namespace {
 
@@ -35,150 +37,6 @@ std::string TestApi()
     return n > 0 && n < sizeof buf ? std::string(buf, n) : std::string();
 }
 
-std::wstring Widen(const std::string& s)
-{
-    if (s.empty())
-        return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    return w;
-}
-
-// GET a URL. The body goes to `sink` in pieces; `total` is the Content-Length when the server says (else 0).
-bool HttpGet(const std::string& url, const std::function<bool(const char*, size_t, uint64_t total)>& sink, std::string& error)
-{
-    std::wstring wurl = Widen(url);
-    URL_COMPONENTS uc{ sizeof uc };
-    wchar_t host[256]{}, path[2048]{};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 2048;
-    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) {
-        error = "Bad address";
-        return false;
-    }
-    HINTERNET ses = WinHttpOpen(L"FragmentsVR-Updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
-    if (!ses) {
-        error = "Could not start the connection";
-        return false;
-    }
-    WinHttpSetTimeouts(ses, 10000, 10000, 20000, 30000);
-    HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
-    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                             uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;
-    bool ok = false;
-    if (req) {
-        const wchar_t* hdr = L"Accept: application/vnd.github+json\r\n";
-        if (WinHttpSendRequest(req, hdr, (DWORD)-1, nullptr, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
-            DWORD status = 0, sz = sizeof status;
-            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-            if (status != 200) {
-                error = "The server answered " + std::to_string(status);
-            } else {
-                wchar_t len[32]{};
-                sz = sizeof len;
-                uint64_t total = 0;
-                if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, len, &sz, WINHTTP_NO_HEADER_INDEX))
-                    total = _wcstoui64(len, nullptr, 10);
-                std::vector<char> buf(64 * 1024);
-                ok = true;
-                for (;;) {
-                    DWORD got = 0;
-                    if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got)) {
-                        error = "The connection dropped";
-                        ok = false;
-                        break;
-                    }
-                    if (got == 0)
-                        break;
-                    if (!sink(buf.data(), got, total)) {
-                        error = "Stopped";
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        } else {
-            error = "Could not reach the server (no internet?)";
-        }
-    } else {
-        error = "Could not open the connection";
-    }
-    if (req)
-        WinHttpCloseHandle(req);
-    if (con)
-        WinHttpCloseHandle(con);
-    WinHttpCloseHandle(ses);
-    return ok;
-}
-
-// The string after `"key":` in JSON text, unescaped. Empty when missing.
-std::string JsonString(const std::string& json, const std::string& key, size_t from = 0, size_t* end = nullptr)
-{
-    const std::string pat = "\"" + key + "\"";
-    size_t p = json.find(pat, from);
-    while (p != std::string::npos) {
-        size_t q = p + pat.size();
-        while (q < json.size() && (json[q] == ' ' || json[q] == ':'))
-            ++q;
-        if (q < json.size() && json[q] == '"') {
-            std::string out;
-            for (++q; q < json.size() && json[q] != '"'; ++q) {
-                if (json[q] == '\\' && q + 1 < json.size()) {
-                    char c = json[++q];
-                    if (c == 'n') out += '\n';
-                    else if (c == 'r') {}
-                    else if (c == 't') out += ' ';
-                    else if (c == 'u' && q + 4 < json.size()) {
-                        unsigned cp = (unsigned)strtoul(json.substr(q + 1, 4).c_str(), nullptr, 16);
-                        out += cp < 0x80 ? std::string(1, (char)cp) : std::string("?");
-                        q += 4;
-                    } else out += c;
-                } else {
-                    out += json[q];
-                }
-            }
-            if (end)
-                *end = q;
-            return out;
-        }
-        p = json.find(pat, p + 1); // the key was there but not as a string; look further
-    }
-    return {};
-}
-
-bool Sha256File(const fs::path& file, std::string& hex)
-{
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
-        return false;
-    BCRYPT_HASH_HANDLE h = nullptr;
-    bool ok = BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0;
-    std::ifstream in(file, std::ios::binary);
-    std::vector<char> buf(256 * 1024);
-    while (ok && in) {
-        in.read(buf.data(), buf.size());
-        if (in.gcount() > 0)
-            ok = BCryptHashData(h, (PUCHAR)buf.data(), (ULONG)in.gcount(), 0) == 0;
-    }
-    UCHAR digest[32]{};
-    if (ok)
-        ok = BCryptFinishHash(h, digest, 32, 0) == 0;
-    if (h)
-        BCryptDestroyHash(h);
-    BCryptCloseAlgorithmProvider(alg, 0);
-    if (!ok)
-        return false;
-    hex.clear();
-    char two[3];
-    for (UCHAR b : digest) {
-        snprintf(two, sizeof two, "%02x", b);
-        hex += two;
-    }
-    return true;
-}
 
 fs::path PrefsFile()
 {

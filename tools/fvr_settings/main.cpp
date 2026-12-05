@@ -25,6 +25,7 @@
 #include "media.h"
 #include "perf.h"
 #include "updater.h"
+#include "store.h"
 
 #include <openvr.h>
 
@@ -1820,6 +1821,7 @@ void TroubleshootCard(DriverLink& link, Ui& ui, float width)
 
 // Update check (updater.cpp): a card when a newer release is out, and a small status row at the bottom of Overview.
 Updater g_updater;
+Store g_store;
 bool g_updaterStarted = false;
 
 void OpenInBrowser(const std::string& url)
@@ -3637,6 +3639,71 @@ void DrawWatchPage(Ui& ui, float width)
     WristCard(ui, width);
 }
 
+// The add-on store: free add-ons from the FragmentsVR repository. Get / Update downloads one into the add-ons folder.
+void StoreCard(addons::Host& host, float width)
+{
+    if (g_store.Get().state == Store::State::Idle)
+        g_store.Refresh(); // the first time the page is looked at
+    const Store::Snapshot s = g_store.Get();
+    BeginCard("addonstore", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, "ADD-ON STORE");
+    ImGui::SameLine(inner - 70 * S());
+    if (GhostButton("Refresh"))
+        g_store.Refresh();
+    ImGui::Dummy(ImVec2(0, 2 * S()));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+    if (s.state == Store::State::Loading || (s.state == Store::State::Idle)) {
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, "Loading the list...");
+    } else if (s.state == Store::State::Failed) {
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Warn, ("Could not load the store: " + s.error).c_str());
+    } else {
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim,
+            "Free. Each add-on is checked against the checksum in the list before it goes in your add-ons folder. "
+            "An update keeps your old copy as a .bak file.");
+    }
+    if (!s.message.empty()) {
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        Text(g_fonts.semibold, g_fonts.base * 0.9f, s.messageBad ? col::Bad : col::Good, s.message.c_str());
+    }
+    ImGui::PopTextWrapPos();
+    for (const StoreEntry& e : s.entries) {
+        const addons::Addon* mine = nullptr;
+        for (const auto& a : host.List())
+            if (_stricmp(a->fileName.c_str(), e.file.c_str()) == 0)
+                mine = a.get();
+        const bool update = mine && Updater::IsNewer(e.version, mine->version.empty() ? "0" : mine->version);
+        ImGui::Dummy(ImVec2(0, 8 * S()));
+        ImGui::PushID(e.file.c_str());
+        const float y = ImGui::GetCursorPosY();
+        Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, e.name.c_str());
+        if (!e.version.empty()) {
+            ImGui::SameLine(0, 10 * S());
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * S());
+            Tag(("v" + e.version).c_str(), col::Dim);
+        }
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), y + 24 * S()));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner - 130 * S());
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, e.description.c_str());
+        ImGui::PopTextWrapPos();
+        const float after = ImGui::GetCursorPosY();
+        ImGui::SetCursorPos(ImVec2(inner - 100 * S() + ImGui::GetStyle().WindowPadding.x * 0, y));
+        const bool busy = s.busyFile == e.file;
+        if (busy) {
+            Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, "Downloading...");
+        } else if (mine && !update) {
+            Text(g_fonts.semibold, g_fonts.base * 0.85f, col::Good, "Installed");
+        } else if (GhostButton(update ? "Update" : "Get")) {
+            g_store.Install(e, host.Folder());
+        }
+        ImGui::SetCursorPosY(std::max(after, ImGui::GetCursorPosY()));
+        ImGui::Dummy(ImVec2(0, 2 * S()));
+        ImGui::PopID();
+    }
+    EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+}
+
 void DrawAddonsPage(Ui& ui, float width)
 {
     if (!ui.addons) {
@@ -3666,6 +3733,8 @@ void DrawAddonsPage(Ui& ui, float width)
                                                                 : "Following VRChat's " + host.VrchatLogName();
     Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, following.c_str());
     EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    StoreCard(host, width);
 
     if (host.List().empty()) {
         ImGui::Dummy(ImVec2(0, 4 * S()));
@@ -5132,6 +5201,7 @@ int RunOverlay()
 // ---------------------------------------------------------------- screenshot (design check)
 
 // Fake stats for checking layouts without SteamVR (--demo).
+bool g_shotStore = false; // --demo-store
 int g_shotUpdate = 0; // --demo-update N: 1 available, 2 downloading, 3 ready, 4 failed
 bool g_demoHealthy = false; // --screenshot ... --demo --healthy: no problems to show
 
@@ -5211,6 +5281,13 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     ui.page = page;
     ui.breakdown = breakdown;
     g_updaterStarted = true; // no real check in a screenshot
+    if (g_shotStore) { // --demo-store: a fixed list (one installed, one with an update, one new) and a result message
+        g_store.DebugSet(Store::State::Ready,
+            { { "slashco.lua", "SlashCo", "Round timer and the round's special items, on your wrist, plus your health.", "1.8", std::string(64, 'a') },
+              { "vrchat.lua", "VRChat", "Time in the current instance, with the world's name and how many people are in it.", "1.4", std::string(64, 'b') },
+              { "bingo.lua", "Bingo", "A bingo card on your wrist that ticks itself off as things happen in the world.", "1.0", std::string(64, 'c') } },
+            "Updated SlashCo. Your old copy is kept as slashco.lua.bak");
+    }
     if (g_shotUpdate) {
         const char* notes = "Quest app: pairing steps in the installer. SlashCo timer fixes. Several small bug fixes.";
         const Updater::State st[] = { Updater::State::Available, Updater::State::Available, Updater::State::Downloading,
@@ -5811,6 +5888,42 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         }
         return 0;
     }
+    if (const size_t ts = a.find(L"--test-store"); ts != std::wstring::npos) {
+        // --test-store <folder>: loads the store list (FVR_STORE_URL, see store.cpp) and installs every entry into <folder>.
+        OpenLog(L"fvr_store_test.log");
+        std::wstring folder = a.substr(ts + 12);
+        folder.erase(0, folder.find_first_not_of(L" \""));
+        folder.erase(folder.find_last_not_of(L" \"") + 1);
+        std::filesystem::create_directories(folder);
+        g_store.Refresh();
+        for (int i = 0; i < 200 && g_store.Get().state == Store::State::Loading; ++i)
+            Sleep(100);
+        Store::Snapshot s = g_store.Get();
+        Log("list: state %d, %d entries, error '%s'", (int)s.state, (int)s.entries.size(), s.error.c_str());
+        for (const StoreEntry& e : s.entries) {
+            g_store.Install(e, folder);
+            Sleep(300);
+            for (int i = 0; i < 300 && !g_store.Get().busyFile.empty(); ++i)
+                Sleep(100);
+            const Store::Snapshot r = g_store.Get();
+            Log("install %s v%s: %s%s", e.file.c_str(), e.version.c_str(), r.messageBad ? "FAILED: " : "", r.message.c_str());
+        }
+        Log("safe names: '../x.lua' %d, 'a.lua' %d, 'a b.lua' %d, 'a.exe' %d", Store::SafeFileName("../x.lua"), Store::SafeFileName("a.lua"),
+            Store::SafeFileName("a b.lua"), Store::SafeFileName("a.exe"));
+        return 0;
+    }
+    if (const size_t tb = a.find(L"--test-bundled"); tb != std::wstring::npos) {
+        // --test-bundled <bundled folder>: starts the add-on host with that bundled folder (user folder: FVR_ADDONS_DIR) and logs what it did.
+        OpenLog(L"fvr_bundled_test.log");
+        std::wstring dir = a.substr(tb + 14);
+        dir.erase(0, dir.find_first_not_of(L" \""));
+        dir.erase(dir.find_last_not_of(L" \"") + 1);
+        addons::Host host;
+        host.SetLogger([](const std::string& line) { Log("%s", line.c_str()); });
+        host.Start(dir);
+        Log("started");
+        return 0;
+    }
     const size_t addonTest = a.find(L"--test-addons");
     if (addonTest != std::wstring::npos) {
         // --test-addons "<VRChat log>": run the bundled add-ons over it (see addons::Host::TestRun).
@@ -5837,6 +5950,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         const size_t bd = a.find(L"--breakdown");
         const int breakdown = bd == std::wstring::npos ? -1 : std::clamp(_wtoi(a.c_str() + bd + 11), 0, 3);
         g_demoHealthy = a.find(L"--healthy") != std::wstring::npos;
+        g_shotStore = a.find(L"--demo-store") != std::wstring::npos;
         if (const size_t du = a.find(L"--demo-update"); du != std::wstring::npos)
             g_shotUpdate = _wtoi(a.c_str() + du + 13);
         g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;

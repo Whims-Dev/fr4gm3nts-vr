@@ -1,4 +1,5 @@
 #include "addons.h"
+#include "netutil.h"
 
 #include <lua.hpp>
 
@@ -412,9 +413,48 @@ Host::~Host()
     g_host = nullptr;
 }
 
+// Which file contents we installed (".addon-hashes": "name sha256" per line). An add-on whose current
+// contents still match what we installed is untouched by the user, so a newer bundled copy may replace it.
+static std::vector<std::pair<std::string, std::string>> ReadHashes(const fs::path& folder)
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    std::istringstream in(ReadFile(folder / ".addon-hashes"));
+    for (std::string line; std::getline(in, line);) {
+        line.erase(line.find_last_not_of("\r ") + 1);
+        const size_t sp = line.find(' ');
+        if (sp != std::string::npos && sp > 0)
+            out.emplace_back(line.substr(0, sp), line.substr(sp + 1));
+    }
+    return out;
+}
+
+static void WriteHashes(const fs::path& folder, const std::vector<std::pair<std::string, std::string>>& h)
+{
+    std::ofstream out(folder / ".addon-hashes", std::ios::binary | std::ios::trunc);
+    for (const auto& e : h)
+        out << e.first << ' ' << e.second << "\n";
+}
+
+void RecordInstalledHash(const fs::path& folder, const std::string& file, const std::string& sha256)
+{
+    auto h = ReadHashes(folder);
+    auto it = std::find_if(h.begin(), h.end(), [&](const auto& e) { return e.first == file; });
+    if (it != h.end())
+        it->second = sha256;
+    else
+        h.emplace_back(file, sha256);
+    WriteHashes(folder, h);
+}
+
 void Host::Start(const fs::path& bundled)
 {
     m_folder = KnownFolder(FOLDERID_Documents) / "FragmentsVR" / "Add-ons";
+    {
+        // Testing: FVR_ADDONS_DIR=<folder> uses that folder instead of the real one.
+        wchar_t over[1024]{};
+        if (const DWORD n = GetEnvironmentVariableW(L"FVR_ADDONS_DIR", over, 1024); n > 0 && n < 1024)
+            m_folder = over;
+    }
     std::error_code ec;
     fs::create_directories(m_folder, ec);
 
@@ -429,14 +469,55 @@ void Host::Start(const fs::path& bundled)
             continue;
         if (installed.find(name + "\n") != std::string::npos)
             continue;
-        if (!fs::exists(m_folder / name))
+        if (!fs::exists(m_folder / name)) {
             fs::copy_file(e.path(), m_folder / name, ec);
+            std::string h;
+            if (!ec && net::Sha256File(m_folder / name, h))
+                RecordInstalledHash(m_folder, name, h);
+        }
         installed += name + "\n";
         markerChanged = true;
         Log("add-ons: installed example " + name);
     }
     if (markerChanged)
         std::ofstream(marker, std::ios::binary) << installed;
+
+    // Newer bundled copies (an app update) replace the installed ones, but only for files the user
+    // hasn't touched: contents still exactly what we installed. An edited file is never overwritten
+    // (the store's Update button is the way to take a newer one, and it keeps a .bak).
+    {
+        auto hashes = ReadHashes(m_folder);
+        bool hashesChanged = false;
+        auto find = [&](const std::string& n) { return std::find_if(hashes.begin(), hashes.end(), [&](const auto& e) { return e.first == n; }); };
+        for (const auto& e : fs::directory_iterator(bundled, ec)) {
+            const std::string name = e.path().filename().string();
+            if (e.path().extension() != ".lua" && name != "README.md")
+                continue;
+            const fs::path mine = m_folder / name;
+            std::string bundledHash, userHash;
+            if (!fs::exists(mine, ec) || !net::Sha256File(e.path(), bundledHash) || !net::Sha256File(mine, userHash))
+                continue; // the user deleted it, or unreadable: leave it
+            auto it = find(name);
+            if (userHash == bundledHash) {
+                if (it == hashes.end()) {
+                    hashes.emplace_back(name, bundledHash);
+                    hashesChanged = true;
+                } else if (it->second != bundledHash) {
+                    it->second = bundledHash;
+                    hashesChanged = true;
+                }
+            } else if (it != hashes.end() && it->second == userHash) {
+                fs::copy_file(e.path(), mine, fs::copy_options::overwrite_existing, ec);
+                if (!ec) {
+                    it->second = bundledHash;
+                    hashesChanged = true;
+                    Log("add-ons: updated " + name + " to the bundled version");
+                }
+            }
+        }
+        if (hashesChanged)
+            WriteHashes(m_folder, hashes);
+    }
 
     std::istringstream disabled(ReadFile(m_folder / "disabled.txt"));
     for (std::string line; std::getline(disabled, line);) {

@@ -16,6 +16,9 @@ struct lua_State;
 
 namespace addons {
 
+// Remembers that `file` in the add-ons folder holds exactly this content (so a newer bundled copy may replace it).
+void RecordInstalledHash(const std::filesystem::path& folder, const std::string& file, const std::string& sha256);
+
 // One line on the wrist display.
 struct HudLine
 {

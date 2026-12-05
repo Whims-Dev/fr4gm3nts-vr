@@ -30,6 +30,8 @@ Steam overlay (including in-VR store purchases) work as usual.
   with the union of the headsets it has seen)
 - Each headset's field of view and IPD passed to SteamVR
 - Troubleshooting on the panel's Overview: what's wrong (GPU, Wi-Fi, encoder, VRAM...) and what to do
+- Add-on store: the Add-ons page lists free add-ons kept in this repository (`addons/store.json`). Get / Update downloads one into your add-ons folder after checking its SHA-256; an update keeps your old copy as `.bak`. Run `scripts\make_store.ps1` after changing an add-on and push `addons/` so the list matches the files
+- Updates never lose your data: the installer deletes only files an earlier version installed and no longer ships (`installed_files.txt`), and your settings and add-ons in Documents are never touched. Bundled add-ons are refreshed only when you haven't edited them
 - Add-ons: Lua scripts that react to VRChat's log and show things on a wrist display you
   place by grabbing it (see [`addons/README.md`](addons/README.md)); includes a SlashCo
   round timer with the round's special items
