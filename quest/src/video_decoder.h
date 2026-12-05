@@ -12,6 +12,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace fvr {
 
@@ -55,6 +56,7 @@ private:
     AImageReader* m_reader = nullptr;
     ANativeWindow* m_window = nullptr;
     AMediaCodec* m_codec = nullptr;
+    std::vector<uint8_t> m_csd; // parameter sets the running codec was configured with
     // Pictures we've shown, newest last. The GPU runs a frame or so behind, so one is only
     // handed back to the decoder (which then writes the next picture into it) once newer
     // ones have been on screen for a couple of frames; handing it back at once let the

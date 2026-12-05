@@ -146,6 +146,7 @@ bool VideoDecoder::ConfigureFromKeyframe(const ReceivedFrame& keyframe)
         ReleaseCodec();
         return false;
     }
+    m_csd = csd;
     LOGI("HEVC decoder started (%zu bytes of parameter sets)", csd.size());
     return true;
 }
@@ -167,6 +168,15 @@ void VideoDecoder::ThreadMain()
                     m_queue.pop_front();
                     haveFrame = true;
                 }
+            }
+        }
+        // New parameter sets (the PC restarted its encoder or the stream was re-set up):
+        // start a fresh decoder rather than feeding a codec configured for the old ones.
+        if (haveFrame && m_codec && frame.keyframe) {
+            const std::vector<uint8_t> csd = ExtractParameterSets(frame.data);
+            if (!csd.empty() && csd != m_csd) {
+                LOGI("parameter sets changed (%zu -> %zu bytes): rebuilding the decoder", m_csd.size(), csd.size());
+                ReleaseCodec();
             }
         }
         if (haveFrame && !m_codec && !ConfigureFromKeyframe(frame)) {
