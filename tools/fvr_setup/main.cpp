@@ -1233,7 +1233,7 @@ void DrawQuestStep()
         static const char* steps[] = {
             "1. Install the Meta Horizon app on your phone and sign in with the same Meta account as the headset.",
             "2. Pair the headset (skip this if it already says Connected): tap Menu, then Devices, then Pair new headset, and pick your model. The app asks for a 5-digit pairing code.",
-            "3. Code not showing on the headset? Put it on, open Settings and look in About (it may be under System). The pairing code is listed there and never changes.",
+            "3. Code not showing on the headset? Put it on, open Settings and look in About. The pairing code is listed there and never changes.",
             "4. Tap your headset in the Devices list and wait until it says Connected.",
             "5. Tap Headset settings, then Developer mode, and turn it on (it may ask you to set up a free developer account). Restart the headset if it asks.",
             "6. Plug the headset into this PC with a USB cable.",
