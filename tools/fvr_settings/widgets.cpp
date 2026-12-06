@@ -212,6 +212,43 @@ bool GhostButton(const char* label, ImVec2 padding)
     return clicked;
 }
 
+// A page's title row: the name, big; a dim note beside it ("2 changed", "on your wrist"); and
+// pill buttons at the right edge, in order. Returns the index of the button clicked, or -1.
+int PageTitleRow(const char* title, const char* sub, float width, std::initializer_list<std::pair<const char*, bool>> buttons)
+{
+    const float y = ImGui::GetCursorPosY();
+    const float titleSize = g_fonts.base * 1.6f, subSize = g_fonts.base * 0.9f;
+    Text(g_fonts.bold, titleSize, col::Text, title);
+    if (sub && *sub) {
+        ImGui::SameLine(0, 16 * S());
+        ImGui::SetCursorPosY(y + (LineHeightOf(g_fonts.bold, titleSize) - LineHeightOf(g_fonts.regular, subSize)) * 0.5f);
+        Text(g_fonts.regular, subSize, col::Dim, sub);
+    }
+    const float gap = 14 * S();
+    float total = 0;
+    ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+    for (const auto& b : buttons)
+        total += ImGui::CalcTextSize(b.first).x + 2 * 18 * S() + (total > 0 ? gap : 0);
+    ImGui::PopFont();
+    int clicked = -1, i = 0;
+    float x = width - total;
+    for (const auto& b : buttons) {
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        const float bw = ImGui::CalcTextSize(b.first).x + 2 * 18 * S();
+        ImGui::PopFont();
+        ImGui::SameLine(x);
+        ImGui::SetCursorPosY(y);
+        ImGui::BeginDisabled(!b.second);
+        if (GhostButton(b.first, ImVec2(18, 8)))
+            clicked = i;
+        ImGui::EndDisabled();
+        x += bw + gap;
+        ++i;
+    }
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    return clicked;
+}
+
 // The one main action on a page: pink pill, dark text, periwinkle offset shadow.
 bool PrimaryButton(const char* label, ImVec2 padding)
 {
@@ -270,86 +307,118 @@ void CardLabel(const char* text, const ImVec4& color)
     ImGui::SetCursorPosY(y + kCardLabelBlock * S());
 }
 
-// Area chart of recent values; newest at the right.
-static void Sparkline(ImDrawList* dl, const std::vector<float>& v, ImVec2 a, ImVec2 b, const ImVec4& color)
+constexpr float kStatH = 150;
+
+void BeginTile(const char* id, float width, float height, ImVec2 padding)
 {
-    if (v.size() < 2)
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, col::Tile);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 20 * S());
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding.x * S(), padding.y * S()));
+    ImGui::BeginChild(id, ImVec2(width, height), ImGuiChildFlags_AlwaysUseWindowPadding | (height <= 0 ? ImGuiChildFlags_AutoResizeY : 0),
+        ImGuiWindowFlags_NoScrollbar);
+}
+void EndTile()
+{
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor();
+}
+
+void TagPill(ImDrawList* dl, ImVec2 topRight, const char* text, const ImVec4& color)
+{
+    ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.72f);
+    const ImVec2 ts = ImGui::CalcTextSize(text);
+    const ImVec2 pad(12 * S(), 4 * S());
+    const ImVec2 a(topRight.x - ts.x - pad.x * 2, topRight.y), b(topRight.x, topRight.y + ts.y + pad.y * 2);
+    dl->AddRectFilled(a, b, U32(color, 0.14f), (b.y - a.y) * 0.5f);
+    dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), U32(color), text);
+    ImGui::PopFont();
+}
+
+// Recent values as chunky bars (newest at the right), each the average of a slice of the
+// history so the row reads calm; ten quads, cheaper than a line.
+static void BarHistory(ImDrawList* dl, const std::vector<float>& v, ImVec2 a, ImVec2 b, const ImVec4& color)
+{
+    constexpr int kBars = 10;
+    const size_t per = std::max<size_t>(1, kHistory / kBars);
+    float bars[kBars];
+    int n = 0; // bars filled, from the right
+    for (; n < kBars; ++n) {
+        const size_t used = static_cast<size_t>(n) * per;
+        if (used >= v.size())
+            break;
+        const size_t end = v.size() - used, begin = end > per ? end - per : 0;
+        float sum = 0;
+        for (size_t i = begin; i < end; ++i)
+            sum += v[i];
+        bars[kBars - 1 - n] = sum / static_cast<float>(end - begin);
+    }
+    if (n == 0)
         return;
-    float lo = *std::min_element(v.begin(), v.end()), hi = *std::max_element(v.begin(), v.end());
+    float lo = FLT_MAX, hi = 0;
+    for (int i = kBars - n; i < kBars; ++i)
+        lo = std::min(lo, bars[i]), hi = std::max(hi, bars[i]);
     const float span = std::max({ hi - lo, hi * 0.2f, 0.5f });
     lo = std::max(0.0f, (hi + lo) * 0.5f - span * 0.65f);
     hi = lo + span * 1.3f;
-    const size_t n = v.size();
-    std::vector<ImVec2> pts;
-    pts.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        const float x = b.x - (b.x - a.x) * static_cast<float>(n - 1 - i) / (kHistory - 1);
-        const float y = b.y - (b.y - a.y) * std::clamp((v[i] - lo) / (hi - lo), 0.0f, 1.0f);
-        pts.emplace_back(x, y);
+    const float gap = 5 * S(), w = std::min(11 * S(), ((b.x - a.x) - gap * (kBars - 1)) / kBars);
+    for (int i = kBars - n; i < kBars; ++i) {
+        const float x1 = b.x - (kBars - 1 - i) * (w + gap), x0 = x1 - w;
+        const float frac = 0.25f + 0.75f * std::clamp((bars[i] - lo) / (hi - lo), 0.0f, 1.0f);
+        dl->AddRectFilled(ImVec2(x0, b.y - (b.y - a.y) * frac), ImVec2(x1, b.y), U32(color), 4 * S(), ImDrawFlags_RoundCornersTop);
     }
-    const ImDrawListFlags flags = dl->Flags;
-    dl->Flags &= ~ImDrawListFlags_AntiAliasedFill; // no seams between the fill quads
-    for (size_t i = 0; i + 1 < n; ++i) {
-        dl->AddRectFilledMultiColor(ImVec2(pts[i].x, std::min(pts[i].y, pts[i + 1].y)), ImVec2(pts[i + 1].x, b.y),
-            U32(color, 0.16f), U32(color, 0.16f), U32(color, 0.0f), U32(color, 0.0f));
-    }
-    dl->Flags = flags;
-    dl->AddPolyline(pts.data(), static_cast<int>(n), U32(color, 0.95f), ImDrawFlags_None, 2.0f * S());
-    dl->AddCircleFilled(pts.back(), 7 * S(), U32(color, 0.25f));
-    dl->AddCircleFilled(pts.back(), 3.5f * S(), U32(color));
 }
 
-constexpr float kStatH = 118;
-
-// One live number: label, big value, unit, accent bar and a sparkline.
+// One live number on a filled tile: label (and an optional status tag) on top, the big
+// number in the card's color, bar history at the bottom right.
 void StatCard(const char* id, const char* label, const char* value, const char* unit, const ImVec4& accent, float width,
-    const std::vector<float>* history)
+    const std::vector<float>* history, const char* tag, const ImVec4* tagColor)
 {
     const float h = kStatH * S();
-    BeginCard(id, width, h);
+    BeginTile(id, width, h);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 wp = ImGui::GetWindowPos();
-    dl->AddRectFilled(ImVec2(wp.x, wp.y + 20 * S()), ImVec2(wp.x + 4 * S(), wp.y + h - 20 * S()), U32(accent), 2 * S());
+    const bool idle = accent.x == col::Line.x && accent.y == col::Line.y && accent.z == col::Line.z; // nothing to show yet
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, label);
-    const float labelBottom = ImGui::GetItemRectMax().y;
+    if (tag && *tag)
+        TagPill(dl, ImVec2(wp.x + width - 22 * S(), wp.y + 16 * S()), tag, tagColor ? *tagColor : accent);
     ImGui::Dummy(ImVec2(0, 2 * S()));
-    ImGui::PushFont(g_fonts.semibold, g_fonts.base * 2.4f);
-    ImGui::PushStyleColor(ImGuiCol_Text, col::Text);
+    const float bigSize = g_fonts.base * 2.9f, unitSize = g_fonts.base * 1.0f;
+    ImGui::PushFont(g_fonts.bold, bigSize);
+    ImGui::PushStyleColor(ImGuiCol_Text, idle ? col::Dim : accent);
     ImGui::TextUnformatted(value);
     ImGui::PopStyleColor();
     ImGui::PopFont();
     float textRight = ImGui::GetItemRectMax().x;
     if (unit && *unit) {
-        ImGui::SameLine(0, 6 * S());
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g_fonts.base * 1.15f);
-        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, unit);
+        // On the big number's baseline.
+        const float bigH = LineHeightOf(g_fonts.bold, bigSize), unitH = LineHeightOf(g_fonts.semibold, unitSize);
+        ImGui::SameLine(0, 8 * S());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (bigH - unitH) * 0.8f);
+        Text(g_fonts.semibold, unitSize, col::Dim, unit);
         textRight = ImGui::GetItemRectMax().x;
     }
-    // The graph fills whatever is right of the number and below the label, so it never
-    // runs into the text (the text is ~1.4x bigger in VR than on the desktop).
-    const float graphLeft = std::max(textRight + 24 * S(), wp.x + width * 0.45f);
-    const float graphRight = wp.x + width - 20 * S();
-    if (history && graphRight - graphLeft > 40 * S())
-        Sparkline(dl, *history, ImVec2(graphLeft, labelBottom + 12 * S()), ImVec2(graphRight, wp.y + h - 22 * S()), accent);
-    EndCard();
+    const float barsLeft = std::max(textRight + 24 * S(), wp.x + width * 0.5f), barsRight = wp.x + width - 24 * S();
+    const float barsBottom = wp.y + h - 20 * S(), barsTop = barsBottom - h * 0.47f;
+    if (history && barsRight - barsLeft > 40 * S())
+        BarHistory(dl, *history, ImVec2(barsLeft, barsTop), ImVec2(barsRight, barsBottom), idle ? col::Track : accent);
+    EndTile();
 }
 
-// Two on/off indicators in one card, e.g. Game audio / Mic.
-// Two status lights in one card, e.g. Game / Mic: a row each with a dot, the name and a
-// plain-word state on the right, spaced to fill the card like the number cards beside it.
+// Two status lights on one tile, e.g. Game sound / Mic: a row each with a dot, the name and a
+// plain-word state on the right.
 void DualCard(const char* id, const char* label, const char* a, bool aOn, const char* b, bool bOn, const char* onWord,
     const char* offWord, float width)
 {
     const float h = kStatH * S();
-    BeginCard(id, width, h);
+    BeginTile(id, width, h);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 wp = ImGui::GetWindowPos();
-    const ImVec4 accent = aOn || bOn ? col::Accent2 : col::Line;
-    dl->AddRectFilled(ImVec2(wp.x, wp.y + 20 * S()), ImVec2(wp.x + 4 * S(), wp.y + h - 20 * S()), U32(accent), 2 * S());
     Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, label);
 
     const float left = ImGui::GetCursorScreenPos().x;
-    const float right = wp.x + width - 22 * S();
+    const float right = wp.x + width - 26 * S();
     const float top = ImGui::GetItemRectMax().y + 6 * S();
     const float bottom = wp.y + h - 14 * S();
     const float rowH = (bottom - top) / 2;
@@ -365,7 +434,7 @@ void DualCard(const char* id, const char* label, const char* a, bool aOn, const 
         const float th = ImGui::GetTextLineHeight();
         dl->AddText(ImVec2(left + dot * 2 + 12 * S(), cy - th * 0.5f), U32(on ? col::Text : col::Dim), i == 0 ? a : b);
         ImGui::PopFont();
-        ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.9f);
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.9f);
         const char* word = on ? onWord : offWord;
         const ImVec2 ws = ImGui::CalcTextSize(word);
         dl->AddText(ImVec2(right - ws.x, cy - ws.y * 0.5f), U32(c), word);
@@ -373,7 +442,7 @@ void DualCard(const char* id, const char* label, const char* a, bool aOn, const 
         if (i == 0) // hairline between the rows
             dl->AddLine(ImVec2(left, top + rowH), ImVec2(right, top + rowH), U32(ImVec4(1, 1, 1, 0.06f)), 1.0f);
     }
-    EndCard();
+    EndTile();
 }
 
 // Hover hint with proper padding (the panel's global window padding is zero for layout,

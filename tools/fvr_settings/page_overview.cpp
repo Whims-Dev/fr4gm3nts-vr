@@ -196,9 +196,17 @@ static void HeroCard(DriverLink& link, float width)
     ImGui::Dummy(ImVec2(0, 2 * S()));
     Text(g_fonts.bold, g_fonts.base * 2.0f, col::Text, connected ? link.Stat("headset").c_str() : "Waiting for your Quest");
     ImGui::Dummy(ImVec2(0, 4 * S()));
+    // The Quest app this PC carries goes to an older app by itself (driver: questAppUpdate).
+    const std::string appUpdate = link.Stat("questAppUpdate");
+    const bool updSending = appUpdate == "sending", updSent = appUpdate.rfind("sent", 0) == 0;
     const std::string sub = connected
-        ? link.Stat("headsetIp") + "   \xc2\xb7   HEVC over Wi-Fi   \xc2\xb7   " + (streaming ? "streaming" : "starting the stream")
-        : "Open FragmentsVR on the Quest. It finds this PC by itself.";
+        ? link.Stat("headsetIp") + "   \xc2\xb7   HEVC over Wi-Fi   \xc2\xb7   " +
+              (updSending ? "sending an app update" : updSent ? "app update ready" : streaming ? "streaming" : "starting the stream")
+        : updSending ? "Sending the Quest a newer FragmentsVR app."
+        : updSent    ? "The Quest is updating FragmentsVR. Open it again in a moment."
+        : link.StatB("questAppNeedsUsb") ? "Your Quest's FragmentsVR app needs a one-time update: see below."
+        : link.StatB("questAppNewer")    ? "Your Quest's FragmentsVR app is newer than this PC's: see below."
+                     : "Open FragmentsVR on the Quest. It finds this PC by itself.";
     Text(g_fonts.regular, g_fonts.base, col::Dim, sub.c_str());
     if (connected && !link.Stat("headsetBattery").empty() && link.StatF("headsetBattery") >= 0) {
         // Small battery gauge: outline, fill by level, nub on the right.
@@ -246,6 +254,17 @@ static void HeroCard(DriverLink& link, float width)
 
 
 // Looks at the live stats for common problems and says, in plain words, what's going on.
+// The installed setup wizard (<install>\uninstall.exe, three folders up from this exe) on just its
+// Your Quest page: puts the installed APK on a headset over USB.
+static void LaunchQuestInstall()
+{
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    const std::filesystem::path setup = std::filesystem::path(buf).parent_path().parent_path().parent_path().parent_path() / L"uninstall.exe";
+    if (std::filesystem::exists(setup))
+        ShellExecuteW(nullptr, L"open", setup.c_str(), L"/quest", setup.parent_path().c_str(), SW_SHOWNORMAL);
+}
+
 static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link, Ui& ui)
 {
     std::vector<std::pair<std::string, Issue>> out;
@@ -253,6 +272,21 @@ static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link,
     auto add = [&](const char* key, const ImVec4& c, int action = 0) { out.push_back({ key, Issue{ t, d, c, action } }); };
     const SystemSnapshot& sys = ui.system();
 
+    // A Quest app of another protocol version is looking for this PC (driver: discovery probes).
+    if (link.StatB("questAppNeedsUsb")) {
+        snprintf(t, sizeof(t), "Your Quest has an older FragmentsVR app");
+        snprintf(d, sizeof(d), "This version of FragmentsVR can't stream to it, and it is too old to update itself. Plug the Quest into "
+                               "this PC with a USB cable, put it on, and install the new app below. After this one time, it updates "
+                               "itself over Wi-Fi.");
+        add("0quest", col::Warn, 5);
+        return out;
+    }
+    if (link.StatB("questAppNewer")) {
+        snprintf(t, sizeof(t), "Your Quest's FragmentsVR app is newer than this PC's");
+        snprintf(d, sizeof(d), "Update FragmentsVR on this PC (Check for updates, at the bottom of this page), then it connects.");
+        add("0quest", col::Warn);
+        return out;
+    }
     if (!link.StatB("connected")) {
         snprintf(t, sizeof(t), "Headset not connected");
         snprintf(d, sizeof(d), "Open FragmentsVR on the Quest, on the same network as this PC. If it keeps searching, check that "
@@ -337,8 +371,9 @@ static void UpdateIssues(DriverLink& link, Ui& ui)
     const double now = ImGui::GetTime();
     for (auto& [key, issue] : DetectIssues(link, ui))
         ui.issues[key] = { issue, now };
+    const bool testing = static_cast<int>(link.StatF("tuneState")) == 1; // (an issue whose test is running stays, to show its progress)
     for (auto it = ui.issues.begin(); it != ui.issues.end();)
-        it = now - it->second.second > 10.0 ? ui.issues.erase(it) : std::next(it); // cleared 10 s ago
+        it = now - it->second.second > 10.0 && !(testing && it->second.first.action == 1) ? ui.issues.erase(it) : std::next(it); // cleared 10 s ago
 }
 
 static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
@@ -374,8 +409,11 @@ static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
         Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, is.detail.c_str());
         ImGui::Dummy(ImVec2(0, 2 * S()));
         const char* label = is.action == 1 ? "Run the connection test" : is.action == 2 ? "Turn on auto bitrate"
-                          : is.action == 3 ? "Show what's using VRAM" : is.action == 4 ? "Show what's using the GPU" : nullptr;
-        if (label && current) {
+                          : is.action == 3 ? "Show what's using VRAM" : is.action == 4 ? "Show what's using the GPU"
+                          : is.action == 5 ? "Install on my Quest" : nullptr;
+        if (is.action == 1 && static_cast<int>(link.StatF("tuneState")) == 1) {
+            TuneProgress(link, inner - 20 * S()); // the test this button started (the result shows as a note at the bottom when done)
+        } else if (label && current) {
             ImGui::PushID(key.c_str());
             if (GhostButton(label)) {
                 if (is.action == 1) {
@@ -383,6 +421,8 @@ static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
                     ui.tuneApplied = static_cast<int>(link.StatF("tuneRun"));
                 } else if (is.action == 2) {
                     ApplyValues(link, ui, { { "autoBitrate", 1.0f } }, "Turned on auto bitrate");
+                } else if (is.action == 5) {
+                    LaunchQuestInstall();
                 } else {
                     ui.breakdown = is.action == 3 ? 3 : 2;
                 }
@@ -408,9 +448,56 @@ static void OpenInBrowser(const std::string& url)
     ShellExecuteW(nullptr, L"open", std::wstring(url.begin(), url.end()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// One-click update: "Update now" downloads, then the installer takes over (closes the game and
+// SteamVR, installs, starts SteamVR again). A running game is asked about here first.
+static bool g_updateWhenReady = false, g_updateLaunched = false;
+static unsigned long g_updateGamePid = 0;
+static double g_updateConfirmUntil = -1;
+static std::string g_updateGame;
+
+static void StartOneClickUpdate(unsigned long gamePid)
+{
+    g_updateGamePid = gamePid;
+    g_updateWhenReady = true;
+    g_updateConfirmUntil = -1;
+    if (g_updater.Get().state == Updater::State::Ready)
+        return; // launched below, on this frame
+    g_updater.Download();
+}
+
+static void UpdateResultCard(float width, const Updater::Snapshot& s)
+{
+    BeginCard("updated", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel(s.resultOk ? "UPDATED" : "UPDATE DIDN'T FINISH", s.resultOk ? col::Good : col::Bad);
+    std::string line = s.resultOk ? "FragmentsVR " + s.resultText + " is installed." : s.resultText;
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+    Text(g_fonts.semibold, g_fonts.base * (s.resultOk ? 1.1f : 0.95f), col::Text, line.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, 6 * S()));
+    if (!s.resultOk) {
+        if (GhostButton("Try again"))
+            g_updater.CheckNow();
+        ImGui::SameLine(0, 10 * S());
+    }
+    if (GhostButton(s.resultOk ? "OK" : "Dismiss"))
+        g_updater.DismissResult();
+    EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+}
+
 static void UpdateCard(float width)
 {
     const Updater::Snapshot s = g_updater.Get();
+    if (s.resultShown)
+        UpdateResultCard(width, s);
+    if (g_updateWhenReady && !g_updateLaunched && s.state == Updater::State::Ready) {
+        g_updateLaunched = g_updater.LaunchUpdate(g_updateGamePid);
+        if (!g_updateLaunched)
+            g_updateWhenReady = false; // the installer didn't start: the card offers it again
+    }
+    if (g_updateWhenReady && s.state == Updater::State::Failed)
+        g_updateWhenReady = false;
     const bool newer = !s.latest.empty() && Updater::IsNewer(s.latest, Updater::Version());
     const bool show = s.state == Updater::State::Available || s.state == Updater::State::Downloading ||
                       s.state == Updater::State::Ready || (s.state == Updater::State::Failed && newer);
@@ -428,28 +515,62 @@ static void UpdateCard(float width)
         Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, notes.c_str());
     }
     ImGui::Dummy(ImVec2(0, 6 * S()));
-    if (s.state == Updater::State::Downloading) {
-        char t[64];
-        snprintf(t, sizeof t, "Downloading and checking the installer...  %d%%", (int)(s.progress * 100));
+    const bool confirming = ImGui::GetTime() < g_updateConfirmUntil;
+    auto updateButton = [&] {
+        if (confirming) {
+            const std::string q = "This also closes " + g_updateGame + ".";
+            Text(g_fonts.semibold, g_fonts.base * 0.9f, col::Warn, q.c_str());
+            ImGui::Dummy(ImVec2(0, 4 * S()));
+            if (PrimaryButton("Update anyway")) {
+                std::string name;
+                StartOneClickUpdate(RunningGame(&name));
+            }
+            return;
+        }
+        if (PrimaryButton("Update now")) {
+            std::string game;
+            if (RunningGame(&game)) {
+                g_updateGame = game; // ask here in VR, not on the desktop
+                g_updateConfirmUntil = ImGui::GetTime() + 8.0;
+            } else {
+                StartOneClickUpdate(0);
+            }
+        }
+    };
+    if (g_updateLaunched) {
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text,
+            "Updating... SteamVR closes, FragmentsVR installs, and SteamVR starts again by itself (about a minute). "
+            "Your headset reconnects on its own.");
+    } else if (s.state == Updater::State::Downloading) {
+        char t[160];
+        snprintf(t, sizeof t, g_updateWhenReady ? "Downloading and checking...  %d%%   Then SteamVR restarts by itself to install it."
+                                                : "Downloading and checking the installer...  %d%%",
+            (int)(s.progress * 100));
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text, t);
     } else if (s.state == Updater::State::Ready) {
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text,
-            "Downloaded and checked. The installer opens on your PC: take the headset off, close SteamVR when it asks, "
-            "and plug the headset in with its cable if you want the Quest app updated too (you can skip that).");
+            "Downloaded and checked. Updating closes SteamVR, installs, and starts SteamVR again by itself (about a minute).");
         ImGui::Dummy(ImVec2(0, 6 * S()));
-        if (GhostButton("Open the installer"))
-            g_updater.LaunchInstaller();
+        updateButton();
+        if (!confirming) {
+            ImGui::SameLine(0, 10 * S());
+            if (GhostButton("Open the full installer"))
+                g_updater.LaunchInstaller();
+        }
     } else if (s.state == Updater::State::Failed) {
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Bad, s.error.c_str());
         ImGui::Dummy(ImVec2(0, 6 * S()));
         if (GhostButton("Try again"))
             g_updater.CheckNow();
     } else {
-        if (GhostButton("Update now"))
-            g_updater.Download();
-        ImGui::SameLine(0, 10 * S());
-        if (!s.pageUrl.empty() && GhostButton("Release notes"))
-            OpenInBrowser(s.pageUrl);
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "SteamVR restarts by itself to install it (about a minute).");
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        updateButton();
+        if (!confirming) {
+            ImGui::SameLine(0, 10 * S());
+            if (!s.pageUrl.empty() && GhostButton("Release notes"))
+                OpenInBrowser(s.pageUrl);
+        }
     }
     ImGui::PopTextWrapPos();
     EndCard();
@@ -760,25 +881,38 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
 
     const bool streaming = link.StatB("streaming");
     const float fps = link.StatF("sendFps");
+    // The headset's refresh rate, from the frame rate (72 / 80 / 90 / 120 Hz): the frame-time budget.
+    float refresh = 90;
+    for (float hz : { 72.0f, 80.0f, 90.0f, 120.0f })
+        if (std::fabs(fps - hz) < std::fabs(fps - refresh))
+            refresh = hz;
+    const float budgetMs = 1000.0f / refresh;
     snprintf(v, sizeof(v), "%.0f", streaming ? fps : 0.0f);
+    const std::vector<float>& fpsHistory = ui.history["sendFps"];
+    bool steady = fpsHistory.size() >= 6;
+    for (size_t i = fpsHistory.size() > 10 ? fpsHistory.size() - 10 : 0; steady && i < fpsHistory.size(); ++i)
+        steady = std::fabs(fpsHistory[i] - refresh) <= 3.0f;
     StatCard("fps", "FRAME RATE", v, "fps", !streaming ? col::Line : fps >= 85 ? col::Good : fps >= 60 ? col::Warn : col::Bad, cardW,
-        &ui.history["sendFps"]);
+        &fpsHistory, streaming ? (steady ? "steady" : "uneven") : nullptr, steady ? &col::Good : &col::Warn);
     ImGui::SameLine(0, gap);
     snprintf(v, sizeof(v), "%.0f", streaming ? link.StatF("mbps") : 0.0f);
-    const bool autoLowered = link.StatB("autoBitrate") && link.StatF("bitrateTargetMbps") > 0 &&
-                             link.StatF("bitrateTargetMbps") + 0.5f < link.StatF("bitrateMaxMbps");
-    char rateLabel[48];
-    snprintf(rateLabel, sizeof(rateLabel), autoLowered ? "BITRATE  \xc2\xb7  AUTO %.0f" : "BITRATE", link.StatF("bitrateTargetMbps"));
-    StatCard("mbps", rateLabel, v, "Mbps", streaming ? (autoLowered ? col::Warn : col::Accent) : col::Line, cardW, &ui.history["mbps"]);
+    const bool autoRate = link.StatB("autoBitrate");
+    const bool autoLowered = autoRate && link.StatF("bitrateTargetMbps") > 0 && link.StatF("bitrateTargetMbps") + 0.5f < link.StatF("bitrateMaxMbps");
+    char rateTag[32];
+    snprintf(rateTag, sizeof(rateTag), autoLowered ? "auto, lowered to %.0f" : "auto", link.StatF("bitrateTargetMbps"));
+    StatCard("mbps", "BITRATE", v, "Mbps", streaming ? (autoLowered ? col::Warn : col::Accent) : col::Line, cardW, &ui.history["mbps"],
+        autoRate && streaming ? rateTag : nullptr, autoLowered ? &col::Warn : &col::Good);
     ImGui::SameLine(0, gap);
     const float enc = link.StatF("encodeMs");
     snprintf(v, sizeof(v), "%.1f", enc);
-    StatCard("enc", "ENCODE TIME", v, "ms", enc <= 0 ? col::Line : enc < 9 ? col::Good : enc < 11 ? col::Warn : col::Bad, cardW,
-        &ui.history["encodeMs"]);
+    char budget[32];
+    snprintf(budget, sizeof(budget), "of %.1f ms", budgetMs);
+    const ImVec4& encColor = enc <= 0 ? col::Line : enc < budgetMs * 0.8f ? col::Good : enc < budgetMs ? col::Warn : col::Bad;
+    StatCard("enc", "ENCODE TIME", v, "ms", encColor, cardW, &ui.history["encodeMs"], enc > 0 ? budget : nullptr);
 
     ImGui::Dummy(ImVec2(0, 4 * S()));
     snprintf(v, sizeof(v), "%.0f", link.StatF("trackingHz"));
-    StatCard("trk", "HEAD TRACKING", v, "Hz", link.StatF("trackingHz") > 60 ? col::Accent : col::Line, cardW, &ui.history["trackingHz"]);
+    StatCard("trk", "HEAD TRACKING", v, "Hz", link.StatF("trackingHz") > 60 ? col::Accent2 : col::Line, cardW, &ui.history["trackingHz"]);
     ImGui::SameLine(0, gap);
     DualCard("aud", "AUDIO", "Game sound", link.StatB("gameAudio"), "Mic", link.StatB("mic"), "live", "quiet", cardW);
     if (HasFaceEyes(link)) {

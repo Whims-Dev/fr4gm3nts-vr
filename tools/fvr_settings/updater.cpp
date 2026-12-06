@@ -38,6 +38,15 @@ std::string TestApi()
 }
 
 
+fs::path ResultFile()
+{
+    wchar_t* local = nullptr;
+    SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local);
+    fs::path p = fs::path(local ? local : L".") / L"FragmentsVR" / L"update_result.txt";
+    CoTaskMemFree(local);
+    return p;
+}
+
 fs::path PrefsFile()
 {
     wchar_t* local = nullptr;
@@ -92,6 +101,21 @@ void Updater::Init()
     std::string line;
     if (f && std::getline(f, line))
         m_auto = line.find("off") == std::string::npos;
+    {
+        // What the last one-click update did (the installer writes it before starting SteamVR again).
+        std::ifstream r(ResultFile());
+        std::string status, text;
+        if (r && std::getline(r, status)) {
+            std::getline(r, text);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_snap.resultShown = true;
+            m_snap.resultOk = status.rfind("ok", 0) == 0;
+            m_snap.resultText = text;
+        }
+        r.close();
+        std::error_code ec;
+        fs::remove(ResultFile(), ec);
+    }
     m_nextAuto = 20.0; // seconds from now, so the first check does not slow the panel's start
     m_start = GetTickCount64();
 }
@@ -302,6 +326,41 @@ void Updater::DownloadThread()
         m_snap.progress = 1;
         m_snap.state = State::Ready;
     }
+}
+
+void Updater::DebugResult(bool ok, const std::string& text)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_snap.resultShown = true;
+    m_snap.resultOk = ok;
+    m_snap.resultText = text;
+}
+
+void Updater::DismissResult()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_snap.resultShown = false;
+}
+
+bool Updater::LaunchUpdate(unsigned long gamePid)
+{
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_snap.state != State::Ready)
+            return false;
+        path = m_installerPath;
+    }
+    std::wstring cmd = L"\"" + Widen(path) + L"\" /update";
+    if (gamePid)
+        cmd += L" /closepid=" + std::to_wstring(gamePid);
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 }
 
 bool Updater::LaunchInstaller()

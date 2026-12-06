@@ -189,6 +189,7 @@ static std::vector<Ui::Battery> ReadBatteries()
 
 int RunOverlay()
 {
+    g_cardFx = true;
     if (!InitVr(vr::VRApplication_Overlay, 60)) {
         Log("couldn't connect to SteamVR");
         return 1;
@@ -236,6 +237,13 @@ int RunOverlay()
     ui.wrist = LoadWrist(addonHost.Folder());
     // Play space tools (space drag, gravity, floor, saved spots) and the body-tracking view.
     playspace::Engine playEngine;
+    playEngine.log = [](const char* line) { Log("%s", line); };
+    playEngine.driver = [](const std::string& cmd) {
+        char reply[256] = {};
+        if (vr::IVRDebug* debug = vr::VRDebug())
+            debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, cmd.c_str(), reply, sizeof(reply));
+        return std::string(reply);
+    };
     playEngine.Init(addonHost.Folder(), true);
     playEngine.buzz = [](int hand) {
         char reply[16];
@@ -387,16 +395,48 @@ int RunOverlay()
                     std::memcpy(f.hand[h].m, raw[d].mDeviceToAbsoluteTracking.m, sizeof(f.hand[h].m));
                 }
             }
-            char reply[256] = {};
+            char reply[512] = {};
             if (vr::IVRDebug* debug = vr::VRDebug())
                 debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
             float in[8] = {};
             unsigned buttons[2] = {};
-            if (std::sscanf(reply, "%f %f %f %f %f %f %f %f %u %u", &in[0], &in[1], &in[2], &in[3], &in[4], &in[5], &in[6], &in[7],
-                    &buttons[0], &buttons[1]) >= 10) {
+            int used = 0;
+            if (std::sscanf(reply, "%f %f %f %f %f %f %f %f %u %u%n", &in[0], &in[1], &in[2], &in[3], &in[4], &in[5], &in[6], &in[7],
+                    &buttons[0], &buttons[1], &used) >= 10) {
                 f.in.valid = true;
                 f.in.grip[0] = in[0], f.in.grip[1] = in[1], f.in.trigger[0] = in[2], f.in.trigger[1] = in[3];
                 f.in.buttons[0] = buttons[0], f.in.buttons[1] = buttons[1];
+                // Newer drivers add the head and hands in driver space (before Space rotate's
+                // tilt): Space rotate must not feel its own tilt.
+                int ok[3];
+                float pq[3][7];
+                const char* rest = reply + used;
+                bool all = true;
+                for (int d = 0; d < 3 && all; ++d) {
+                    int n = 0;
+                    all = std::sscanf(rest, "%d %f %f %f %f %f %f %f%n", &ok[d], &pq[d][0], &pq[d][1], &pq[d][2], &pq[d][3], &pq[d][4], &pq[d][5],
+                              &pq[d][6], &n) == 8;
+                    rest += n;
+                }
+                if (all) {
+                    auto toMat = [](const float* v, playspace::Mat* m) {
+                        const float w = v[3], x = v[4], y = v[5], z = v[6];
+                        float (*r)[4] = m->m;
+                        r[0][0] = 1 - 2 * (y * y + z * z), r[0][1] = 2 * (x * y - z * w), r[0][2] = 2 * (x * z + y * w);
+                        r[1][0] = 2 * (x * y + z * w), r[1][1] = 1 - 2 * (x * x + z * z), r[1][2] = 2 * (y * z - x * w);
+                        r[2][0] = 2 * (x * z - y * w), r[2][1] = 2 * (y * z + x * w), r[2][2] = 1 - 2 * (x * x + y * y);
+                        r[0][3] = v[0], r[1][3] = v[1], r[2][3] = v[2];
+                    };
+                    f.driverSpace = true;
+                    f.hasHead = ok[0] != 0;
+                    if (f.hasHead)
+                        toMat(pq[0], &f.head);
+                    for (int h = 0; h < 2; ++h) {
+                        f.hasHand[h] = ok[1 + h] != 0;
+                        if (f.hasHand[h])
+                            toMat(pq[1 + h], &f.hand[h]);
+                    }
+                }
             }
             playEngine.Update(f);
             std::string note;
@@ -1122,6 +1162,18 @@ int RunOverlay()
         // The cards: shown, placed and measured only while open (and, on the wrist, while
         // the watch is in view).
         bool cardDirty[kCardCount] = {};
+        // The inked outlines boil: a new drawing ~8 times a second while the watch is in view.
+        const int inkFrame = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() / 125 % kInkFrames);
+        if (inkFrame != g_inkFrame) {
+            g_inkFrame = inkFrame;
+            if (hudShown && hudAlpha > 0.05f)
+                ++watchVersion;
+            for (CardRuntime& rt : cardRt) // (only cards in view redraw)
+                ++rt.version;
+        }
+        for (int k = 0; k < kCardCount; ++k)
+            if (g_cardAppearing[k]) // the turn-on effect plays at full frame rate
+                ++cardRt[k].version;
         const bool panelsChanged = addonHost.HudVersion() != addonPanelSeen;
         addonPanelSeen = addonHost.HudVersion();
         for (int k = 0; k < kCardCount; ++k) {

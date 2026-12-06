@@ -5,7 +5,7 @@
 namespace panel {
 
 // The game SteamVR is running right now (pid + exe name), if any.
-static DWORD RunningGame(std::string* name)
+DWORD RunningGame(std::string* name)
 {
     vr::IVRApplications* apps = vr::VRApplications();
     const uint32_t pid = apps ? apps->GetCurrentSceneProcessId() : 0;
@@ -159,6 +159,7 @@ void DrawPanel(DriverLink& link, Ui& ui)
     g_updater.Tick();
     ui.Record(link);
     ui.sys = &link.system;
+    ApplyTuneResult(link, ui); // whichever page started the test
     link.SetLevelsWanted(std::strcmp(kPages[ui.page], "Audio") == 0); // meters poll fast; only when looked at
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(0, 0));

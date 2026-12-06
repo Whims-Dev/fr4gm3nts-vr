@@ -154,6 +154,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         const size_t bd = a.find(L"--breakdown");
         const int breakdown = bd == std::wstring::npos ? -1 : std::clamp(_wtoi(a.c_str() + bd + 11), 0, 3);
         g_demoHealthy = a.find(L"--healthy") != std::wstring::npos;
+        g_demoOldQuest = a.find(L"--old-quest") != std::wstring::npos;
         g_shotStore = a.find(L"--demo-store") != std::wstring::npos;
         if (const size_t du = a.find(L"--demo-update"); du != std::wstring::npos)
             g_shotUpdate = _wtoi(a.c_str() + du + 13);

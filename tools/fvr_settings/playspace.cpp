@@ -106,6 +106,41 @@ Mat FromVr(const vr::HmdMatrix34_t& a)
     return m;
 }
 
+// Rotation (w x y z) + position -> matrix.
+Mat FromQuat(const float q[4], const float p[3])
+{
+    const float w = q[0], x = q[1], y = q[2], z = q[3];
+    Mat m;
+    m.m[0][0] = 1 - 2 * (y * y + z * z);
+    m.m[0][1] = 2 * (x * y - z * w);
+    m.m[0][2] = 2 * (x * z + y * w);
+    m.m[1][0] = 2 * (x * y + z * w);
+    m.m[1][1] = 1 - 2 * (x * x + z * z);
+    m.m[1][2] = 2 * (y * z - x * w);
+    m.m[2][0] = 2 * (x * z - y * w);
+    m.m[2][1] = 2 * (y * z + x * w);
+    m.m[2][2] = 1 - 2 * (x * x + y * y);
+    for (int i = 0; i < 3; ++i)
+        m.m[i][3] = p[i];
+    return m;
+}
+
+bool Same(const Mat& a, const Mat& b, float eps)
+{
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c)
+            if (std::fabs(a.m[r][c] - b.m[r][c]) > eps)
+                return false;
+    return true;
+}
+
+bool PureTranslation(const Mat& a)
+{
+    Mat r = a;
+    r.m[0][3] = r.m[1][3] = r.m[2][3] = 0;
+    return Same(r, Mat(), 1e-6f);
+}
+
 float Wrap(float a) // radians to -pi..pi
 {
     while (a > kPi)
@@ -131,8 +166,8 @@ bool BtnDown(int btn, int hand, const Input& in, float level = 0.6f)
 
 float Settings::GravityValue() const
 {
-    static const float v[3] = { 1.6f, 9.8f, 274.0f };
-    return gravityPreset >= 0 && gravityPreset < 3 ? v[gravityPreset] : gravityCustom;
+    static const float v[4] = { 1.62f, 3.71f, 9.81f, 24.79f }; // Moon, Mars, Earth, Jupiter
+    return gravityPreset >= 0 && gravityPreset < 4 ? v[gravityPreset] : gravityCustom;
 }
 
 // ---------------------------------------------------------------- saving
@@ -146,7 +181,8 @@ void Engine::Save() const
         return;
     f << "drag=" << s.drag << "\nrot=" << s.rot << "\nany=" << s.anyDirection << "\nlevel=" << s.levelFloor << "\nbuzz=" << s.buzz
       << "\nnodash=" << s.noDash << "\nkeep=" << s.keep << "\ngravity=" << s.gravity << "\nmomentum=" << s.momentum << "\nsnap=" << s.snap
-      << "\ngpreset=" << s.gravityPreset << "\nspeed=" << s.speed << "\ngcustom=" << s.gravityCustom << "\n";
+      << "\ngravity2=" << s.gravityPreset << "\nspeed=" << s.speed << "\ngcustom=" << s.gravityCustom << "\nairfriction=" << s.airFriction
+      << "\nfling=" << s.fling << "\n";
     for (int i = 0; i < kBindCount; ++i) {
         const Binding& b = s.bind[i];
         f << "bind" << i << "=" << b.set << " " << b.btn << " " << b.hand << " " << b.how << " " << b.mod << " " << b.time << "\n";
@@ -184,7 +220,15 @@ void Engine::Init(const std::filesystem::path& folder, bool live)
         else if (k == "gravity") b(&s.gravity);
         else if (k == "momentum") b(&s.momentum);
         else if (k == "snap") in >> s.snap;
-        else if (k == "gpreset") in >> s.gravityPreset;
+        else if (k == "gpreset") { // older presets: moon, earth, sun, custom
+            int g = 1;
+            in >> g;
+            static const int to[4] = { 0, 2, 3, 4 };
+            s.gravityPreset = to[std::clamp(g, 0, 3)];
+        }
+        else if (k == "gravity2") in >> s.gravityPreset;
+        else if (k == "airfriction") in >> s.airFriction;
+        else if (k == "fling") in >> s.fling;
         else if (k == "speed") in >> s.speed;
         else if (k == "gcustom") in >> s.gravityCustom;
         else if (k.rfind("bind", 0) == 0 && k.size() == 5 && k[4] >= '0' && k[4] < '0' + kBindCount) {
@@ -219,6 +263,9 @@ void Engine::Init(const std::filesystem::path& folder, bool live)
     }
     s.speed = std::clamp(s.speed, 0.5f, 3.0f);
     s.snap = std::clamp(s.snap, 0, 3);
+    s.gravityPreset = std::clamp(s.gravityPreset, 0, 4);
+    s.airFriction = std::clamp(s.airFriction, 0.0f, 0.95f);
+    s.fling = std::clamp(s.fling, 0.5f, 3.0f);
     if (!live) {
         m_haveZ = true; // screenshots
         return;
@@ -230,16 +277,30 @@ void Engine::Init(const std::filesystem::path& folder, bool live)
     vr::HmdMatrix34_t z{};
     if (!setup->GetWorkingStandingZeroPoseToRawTrackingPose(&z))
         return; // no calibrated play space yet: Update tries again
-    m_z = FromVr(z);
+    const Mat zs = FromVr(z); // SteamVR's play space (upright)
+    m_z = zs;
+    m_committed = zs;
+    m_haveCommitted = true;
     m_haveZ = true;
+    // Our driver's world transform (Space rotate's tilt): still set if only the panel restarted.
+    if (driver) {
+        float q[4], p[3];
+        if (std::sscanf(driver("world").c_str(), "%f %f %f %f %f %f %f", &q[0], &q[1], &q[2], &q[3], &p[0], &p[1], &p[2]) == 7) {
+            m_haveWorld = true;
+            m_w = FromQuat(q, p);
+            m_z = Mul(Inv(m_w), zs);
+        }
+    }
     if (haveBase) {
         m_z0 = base;
         if (!s.keep) { // a fresh SteamVR session starts from the saved base
             m_z = base;
+            m_w = Mat();
+            m_worldDirty = m_haveWorld;
             m_dirty = true;
         }
     } else {
-        m_z0 = m_z;
+        m_z0 = zs;
         Save();
     }
 }
@@ -251,9 +312,32 @@ Offset Engine::Current() const
     return ToOffset(Mul(Inv(m_z0), m_z));
 }
 
+void Engine::Change(const Mat& x)
+{
+    m_z = Mul(x, m_z);
+    // Turning or tilting goes to the driver (SteamVR's play space can't tilt); moving goes to SteamVR.
+    if (m_useWorld && !PureTranslation(x)) {
+        m_w = Mul(m_w, Inv(x));
+        m_worldDirty = true;
+    }
+    m_dirty = true;
+    ++m_version;
+}
+
+void Engine::SendWorld()
+{
+    m_worldDirty = false;
+    if (!m_live || !m_haveWorld || !driver)
+        return;
+    char b[256];
+    snprintf(b, sizeof(b), "world %.6f %.6f %.6f %.5f %.6f %.6f %.6f %.5f %.6f %.6f %.6f %.5f", m_w.m[0][0], m_w.m[0][1], m_w.m[0][2], m_w.m[0][3],
+        m_w.m[1][0], m_w.m[1][1], m_w.m[1][2], m_w.m[1][3], m_w.m[2][0], m_w.m[2][1], m_w.m[2][2], m_w.m[2][3]);
+    driver(b);
+}
+
 void Engine::SetOffset(const Offset& o)
 {
-    m_z = Mul(m_z0, FromOffset(o));
+    Change(Mul(Mul(m_z0, FromOffset(o)), Inv(m_z)));
     m_vel[0] = m_vel[1] = m_vel[2] = 0;
     m_liftVel = 0;
     m_dirty = true;
@@ -263,6 +347,10 @@ void Engine::SetOffset(const Offset& o)
 void Engine::ResetOffset()
 {
     m_z = m_z0;
+    if (m_haveWorld) {
+        m_w = Mat();
+        m_worldDirty = true;
+    }
     m_vel[0] = m_vel[1] = m_vel[2] = 0;
     m_liftVel = 0;
     m_lift = 0;
@@ -277,7 +365,13 @@ void Engine::Apply()
     vr::IVRChaperoneSetup* setup = vr::VRChaperoneSetup();
     if (!setup)
         return;
-    const vr::HmdMatrix34_t z = ToVr(m_z);
+    // SteamVR gets m_w * m_z: the same as long as only Space rotate moved you (no write then).
+    const Mat zs = Mul(m_w, m_z);
+    if (m_haveCommitted && Same(zs, m_committed, 1e-5f))
+        return;
+    m_committed = zs;
+    m_haveCommitted = true;
+    const vr::HmdMatrix34_t z = ToVr(zs);
     setup->SetWorkingStandingZeroPoseToRawTrackingPose(&z);
     setup->CommitWorkingCopy(vr::EChaperoneConfigFile_Live);
 }
@@ -382,6 +476,8 @@ void Engine::Update(const Frame& f)
                 if (setup->GetWorkingStandingZeroPoseToRawTrackingPose(&z)) {
                     m_z = FromVr(z);
                     m_z0 = m_z;
+                    m_committed = m_z;
+                    m_haveCommitted = true;
                     m_haveZ = true;
                     Save();
                 }
@@ -390,6 +486,7 @@ void Engine::Update(const Frame& f)
         return;
     }
     const float dt = std::clamp(f.dt, 0.001f, 0.1f);
+    m_useWorld = m_haveWorld && f.driverSpace;
 
     // ---- listening for a press (bindings editor)
     if (m_listening && f.in.valid) {
@@ -471,16 +568,18 @@ void Engine::Update(const Frame& f)
     // ---- bindings
     Track drag = Poll(m_tr[kBindDrag], s.bind[kBindDrag], f);
     Track spin = Poll(m_tr[kBindSpin], s.bind[kBindSpin], f);
+    // Gravity and reset only matter when the room can move: with Space drag and Space rotate both off they do nothing.
+    const bool moveTools = s.drag || s.rot;
     Track grav = Poll(m_tr[kBindGravity], s.bind[kBindGravity], f);
     Track reset = Poll(m_tr[kBindReset], s.bind[kBindReset], f);
-    if (grav.started) {
+    if (grav.started && moveTools) {
         s.gravity = !s.gravity;
         Save();
         Notice(s.gravity ? "Gravity on" : "Gravity off");
         if (buzz)
             buzz(grav.hand);
     }
-    if (reset.started) {
+    if (reset.started && moveTools) {
         ResetOffset();
         Notice("Play space back where SteamVR put it");
         if (buzz)
@@ -497,57 +596,58 @@ void Engine::Update(const Frame& f)
 
     // ---- space drag and rotate
     const bool dragNow = s.drag && drag.active && drag.hand >= 0 && f.hasHand[drag.hand] && head;
-    const bool spinNow = spin.active && spin.hand >= 0 && f.hasHand[spin.hand] && head;
+    const bool spinNow = s.rot && spin.active && spin.hand >= 0 && f.hasHand[spin.hand] && head;
     auto handPos = [&](int h, float out[3]) {
         out[0] = f.hand[h].m[0][3];
         out[1] = f.hand[h].m[1][3];
         out[2] = f.hand[h].m[2][3];
     };
-    // Turns the room about the head, following how the hand swings round you.
-    auto turn = [&](int h, bool fullRotation, bool allowSnap) {
-        float p[3];
-        handPos(h, p);
-        const float rel[3] = { p[0] - headPos[0], p[1] - headPos[1], p[2] - headPos[2] };
-        if (m_havePrevRel[h]) {
-            const float* pr = m_prevRel[h];
+    // Space rotate: the room rotates with the controller's own rotation (twist, tilt, roll),
+    // pivoting on your head so you rotate in place and never move. Upright only: just the
+    // change in where the controller points, left / right (with steps if set). Every
+    // direction: the whole rotation, so you can roll yourself upside down.
+    auto rotate = [&](int h, bool fullRotation) {
+        Mat cur = f.hand[h];
+        cur.m[0][3] = cur.m[1][3] = cur.m[2][3] = 0;
+        if (m_havePrevRot[h]) {
             Mat R;
             bool apply = false;
             if (fullRotation) {
-                const float cx = pr[1] * rel[2] - pr[2] * rel[1], cy = pr[2] * rel[0] - pr[0] * rel[2], cz = pr[0] * rel[1] - pr[1] * rel[0];
-                const float cl = std::sqrt(cx * cx + cy * cy + cz * cz);
-                const float la = std::sqrt(pr[0] * pr[0] + pr[1] * pr[1] + pr[2] * pr[2]), lb = std::sqrt(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]);
-                if (cl > 1e-5f && la > 0.08f && lb > 0.08f) {
-                    const float dotv = (pr[0] * rel[0] + pr[1] * rel[1] + pr[2] * rel[2]) / (la * lb);
-                    R = Rot(cx / cl, cy / cl, cz / cl, std::acos(std::clamp(dotv, -1.0f, 1.0f)));
-                    apply = true;
-                }
-            } else if (std::hypot(rel[0], rel[2]) > 0.08f && std::hypot(pr[0], pr[2]) > 0.08f) {
-                float dth = Wrap(std::atan2(rel[0], rel[2]) - std::atan2(pr[0], pr[2]));
-                if (allowSnap && s.snap > 0) {
-                    const float step = (s.snap == 1 ? 15.0f : s.snap == 2 ? 45.0f : 90.0f) * kDeg;
-                    m_snapAcc += dth;
-                    if (std::fabs(m_snapAcc) >= step) {
-                        dth = m_snapAcc > 0 ? step : -step;
-                        m_snapAcc = 0;
-                    } else {
-                        dth = 0;
+                R = Mul(cur, Inv(m_prevHandRot[h]));
+                apply = true;
+            } else {
+                // Heading of the controller's pointing direction (-Z) on the floor plane.
+                const float fx = -cur.m[0][2], fz = -cur.m[2][2], px = -m_prevHandRot[h].m[0][2], pz = -m_prevHandRot[h].m[2][2];
+                if (std::hypot(fx, fz) > 0.2f && std::hypot(px, pz) > 0.2f) { // (pointing straight up or down: no heading)
+                    float dth = Wrap(std::atan2(fx, fz) - std::atan2(px, pz));
+                    if (s.snap > 0) {
+                        const float step = (s.snap == 1 ? 15.0f : s.snap == 2 ? 45.0f : 90.0f) * kDeg;
+                        m_snapAcc += dth;
+                        if (std::fabs(m_snapAcc) >= step) {
+                            dth = m_snapAcc > 0 ? step : -step;
+                            m_snapAcc = 0;
+                        } else {
+                            dth = 0;
+                        }
+                    }
+                    if (dth != 0) {
+                        R = Rot(0, 1, 0, dth);
+                        apply = true;
                     }
                 }
-                if (dth != 0) {
-                    R = Rot(0, 1, 0, dth);
-                    apply = true;
-                }
             }
-            if (apply) {
-                m_z = Mul(About(headPos, R), m_z);
-                m_dirty = true;
-                ++m_version;
-            }
+            if (apply)
+                Change(About(headPos, R));
         }
-        std::copy(rel, rel + 3, m_prevRel[h]);
-        m_havePrevRel[h] = true;
+        m_prevHandRot[h] = cur;
+        m_havePrevRot[h] = true;
     };
-
+    // Where the head is in the room (standing space): stays put while rotating, if all is well.
+    auto headInRoom = [&](float out[3]) {
+        const Mat inv = Inv(m_z);
+        for (int i = 0; i < 3; ++i)
+            out[i] = inv.m[i][0] * headPos[0] + inv.m[i][1] * headPos[1] + inv.m[i][2] * headPos[2] + inv.m[i][3];
+    };
     if (dragNow) {
         const int h = drag.hand;
         float p[3];
@@ -556,10 +656,10 @@ void Engine::Update(const Frame& f)
             m_dragging = true;
             m_dragHand = h;
             m_havePrev[h] = false;
-            m_havePrevRel[h] = false;
             m_snapAcc = 0;
             m_vel[0] = m_vel[1] = m_vel[2] = 0;
             m_liftVel = 0;
+            std::fill(std::begin(m_velHistT), std::end(m_velHistT), -10.0);
             if (s.buzz && buzz)
                 buzz(h);
         }
@@ -570,33 +670,62 @@ void Engine::Update(const Frame& f)
             m_z = Mul(Trans(d[0], d[1], d[2]), m_z);
             for (int i = 0; i < 3; ++i)
                 m_vel[i] += (d[i] / dt - m_vel[i]) * 0.35f;
+            std::copy(m_vel, m_vel + 3, m_velHist[m_velHistNext]);
+            m_velHistT[m_velHistNext] = m_now;
+            m_velHistNext = (m_velHistNext + 1) % kVelHist;
             m_dirty = true;
             ++m_version;
         }
-        if (s.rot)
-            turn(h, s.anyDirection, true);
         std::copy(p, p + 3, m_prevHand[h]);
         m_havePrev[h] = true;
     } else if (m_dragging) {
         m_dragging = false;
         m_havePrev[0] = m_havePrev[1] = false;
-        m_havePrevRel[m_dragHand >= 0 ? m_dragHand : 0] = false;
         if (s.gravity && s.momentum) {
+            // The throw: the fastest moment of the last 0.15 s (the hand slows as you let go).
+            float best = -1;
+            for (int i = 0; i < kVelHist; ++i) {
+                if (m_now - m_velHistT[i] > 0.15)
+                    continue;
+                const float* v = m_velHist[i];
+                const float sp = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                if (sp > best) {
+                    best = sp;
+                    std::copy(v, v + 3, m_vel);
+                }
+            }
+            for (float& v : m_vel)
+                v *= s.fling;
             m_liftVel = -m_vel[1]; // the world moving down is you going up
+            m_vel[1] = 0;
         } else {
             m_vel[0] = m_vel[1] = m_vel[2] = 0;
             m_liftVel = 0;
         }
     }
 
+    const bool wasSpinning = m_spinning;
     m_spinning = false;
     if (spinNow && !dragNow) {
         m_spinning = true;
-        turn(spin.hand, s.anyDirection, true);
-    } else if (!spinNow) {
-        for (int h = 0; h < 2; ++h)
-            if (!(dragNow && h == drag.hand))
-                m_havePrevRel[h] = false;
+        if (!wasSpinning) {
+            m_snapAcc = 0;
+            headInRoom(m_rotateStartHead);
+        }
+        rotate(spin.hand, s.anyDirection);
+    } else {
+        m_havePrevRot[0] = m_havePrevRot[1] = false;
+        if (wasSpinning && log) {
+            float now[3];
+            headInRoom(now);
+            const Offset o = Current();
+            char b[160];
+            snprintf(b, sizeof(b), "space rotate: head moved %.1f cm in the room while rotating; room now yaw %.0f pitch %.0f roll %.0f",
+                100.0f * std::sqrt((now[0] - m_rotateStartHead[0]) * (now[0] - m_rotateStartHead[0]) + (now[1] - m_rotateStartHead[1]) * (now[1] - m_rotateStartHead[1]) +
+                                   (now[2] - m_rotateStartHead[2]) * (now[2] - m_rotateStartHead[2])),
+                o.yaw, o.pitch, o.roll);
+            log(b);
+        }
     }
 
     // ---- gravity and momentum
@@ -613,13 +742,15 @@ void Engine::Update(const Frame& f)
                 m_liftVel = 0;
                 grounded = true;
             }
-            const float friction = grounded ? 6.0f : 0.5f;
+            // In the air a throw keeps nearly all its speed; landing stops it (no sliding).
+            if (grounded)
+                m_vel[0] = m_vel[2] = 0;
+            const float keep = std::pow(1.0f - std::clamp(s.airFriction, 0.0f, 0.95f), dt); // per second -> this frame
             if (s.momentum) {
                 m_z.m[0][3] += m_vel[0] * dt;
                 m_z.m[2][3] += m_vel[2] * dt;
-                const float k = std::exp(-friction * dt);
-                m_vel[0] *= k;
-                m_vel[2] *= k;
+                m_vel[0] *= keep;
+                m_vel[2] *= keep;
             } else {
                 m_vel[0] = m_vel[2] = 0;
             }
@@ -629,6 +760,10 @@ void Engine::Update(const Frame& f)
             ++m_version;
         }
     }
+
+    // ---- the tilt goes to our driver right away (no SteamVR write, so no limit)
+    if (m_worldDirty)
+        SendWorld();
 
     // ---- push to SteamVR, at most ~22 times a second
     if (m_dirty && m_now - m_lastCommit >= 0.045) {

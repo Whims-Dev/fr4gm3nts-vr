@@ -6,10 +6,11 @@ namespace panel {
 
 // Fake stats for checking layouts without SteamVR (--demo).
 bool g_shotStore = false; // --demo-store
-int g_shotUpdate = 0; // --demo-update N: 1 available, 2 downloading, 3 ready, 4 failed
+int g_shotUpdate = 0; // --demo-update N: 1 available, 2 downloading, 3 ready, 4 failed, 5 updated, 6 update didn't finish
 int g_shotBindEdit = -1;   // --bind-edit N: the Play space controls editor open on binding N
 bool g_shotFloor = false;  // --floor: the Set floor steps showing
 bool g_demoHealthy = false; // --screenshot ... --demo --healthy: no problems to show
+bool g_demoOldQuest = false; // --old-quest
 
 static void FillDemo(DriverLink& link, int step)
 {
@@ -27,6 +28,11 @@ static void FillDemo(DriverLink& link, int step)
         link.stats["renderFps"] = "90";
         link.stats["frameWaitMs"] = "0.4";
         link.stats["videoLostRecent"] = "0";
+    }
+    if (g_demoOldQuest) {
+        link.stats["connected"] = "0";
+        link.stats["streaming"] = "0";
+        link.stats["questAppNeedsUsb"] = "1";
     }
     link.system.valid = true;
     link.system.gpuName = "NVIDIA GeForce RTX 2060 SUPER";
@@ -91,7 +97,8 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     {
         playEngine.Init(std::filesystem::temp_directory_path() / "fvr_shot_play", false);
         playEngine.s.gravity = true;
-        playEngine.s.gravityPreset = 3;
+        playEngine.s.gravityPreset = 4;
+        playEngine.s.drag = true;
         playEngine.s.snap = 1;
         playspace::Offset o;
         o.x = 0.3f, o.z = -0.6f, o.yaw = 15.0f;
@@ -134,7 +141,12 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         const char* notes = "Quest app: pairing steps in the installer. SlashCo timer fixes. Several small bug fixes.";
         const Updater::State st[] = { Updater::State::Available, Updater::State::Available, Updater::State::Downloading,
             Updater::State::Ready, Updater::State::Failed };
-        g_updater.DebugSet(st[std::clamp(g_shotUpdate, 1, 4)], "0.2.0-beta", notes, 0.42f, "The download did not match its checksum, so it was thrown away");
+        if (g_shotUpdate >= 5) {
+            g_updater.DebugSet(Updater::State::UpToDate, "0.2.0-beta", "", 0, "");
+            g_updater.DebugResult(g_shotUpdate == 5, g_shotUpdate == 5 ? "0.2.0-beta" : "SteamVR didn't close, so nothing was changed. Close SteamVR and try again.");
+        } else {
+            g_updater.DebugSet(st[std::clamp(g_shotUpdate, 1, 4)], "0.2.0-beta", notes, 0.42f, "The download did not match its checksum, so it was thrown away");
+        }
     }
     LoadLogo(device.Get(), ui);
     addons::Host addonHost;

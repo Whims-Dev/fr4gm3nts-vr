@@ -231,6 +231,37 @@ static const std::vector<Preset>& Presets()
     return presets;
 }
 
+// A finished connection test's result goes in once, whichever page started the test (called
+// every frame from DrawPanel; it used to live on the Picture page, so a test started from the
+// Overview's troubleshooting card never got applied).
+void ApplyTuneResult(DriverLink& link, Ui& ui)
+{
+    const int state = static_cast<int>(link.StatF("tuneState")), run = static_cast<int>(link.StatF("tuneRun"));
+    if (state != 2 || run <= 0 || ui.tuneApplied == -1 || ui.tuneApplied >= run)
+        return;
+    const float mbps = link.StatF("tuneRecommendedMbps");
+    char what[96];
+    snprintf(what, sizeof(what), "Connection test done: bitrate set to %.0f Mbps", mbps);
+    ApplyValues(link, ui, { { "bitrateMbps", mbps }, { "autoBitrate", 1.0f } }, what);
+    ui.tuneApplied = run;
+}
+
+// While the connection test runs: the step it's at and a progress bar, `width` wide.
+void TuneProgress(DriverLink& link, float width)
+{
+    char b[96];
+    snprintf(b, sizeof(b), "Testing your connection at %.0f Mbps...", link.StatF("tuneStepMbps"));
+    Text(g_fonts.semibold, g_fonts.base, col::Text, b);
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float h = 8 * S();
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + h), U32(ImVec4(1, 1, 1, 0.08f)), h * 0.5f);
+    GradientBar(dl, p, ImVec2(p.x + std::max(h, width * std::clamp(link.StatF("tuneProgress"), 0.0f, 1.0f)), p.y + h), col::Accent, col::Accent2);
+    ImGui::Dummy(ImVec2(width, h + 4 * S()));
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "About 12 seconds. The picture may soften or hiccup for a moment while it finds the limit.");
+}
+
 // Plain-words result of the connection test, line by line.
 static std::vector<std::pair<std::string, ImVec4>> TuneExplanation(DriverLink& link)
 {
@@ -270,85 +301,133 @@ static std::vector<std::pair<std::string, ImVec4>> TuneExplanation(DriverLink& l
     return lines;
 }
 
+// The preset tiles' icons, drawn from lines and arcs on a 64-unit grid (no icon font): a
+// target (sharpest), a half-filled dial (balanced), a wave over a line (smoothest). Drawn
+// twice, periwinkle offset under pink, like the page's other "sticker" shadows.
+static void DrawPresetIcon(ImDrawList* dl, int which, ImVec2 at, float size)
+{
+    const float u = size / 64.0f;
+    for (int layer = 0; layer < 2; ++layer) {
+        const ImVec2 o(at.x + (layer == 0 ? 5 * u : 0), at.y + (layer == 0 ? 5 * u : 0));
+        const ImU32 c = U32(layer == 0 ? col::Accent2 : col::Accent);
+        auto P = [&](float x, float y) { return ImVec2(o.x + x * u, o.y + y * u); };
+        const float w = 5 * u;
+        if (which == 0) {
+            dl->AddCircle(P(30, 30), 20 * u, c, 40, w);
+            dl->AddCircleFilled(P(30, 30), 7 * u, c, 20);
+            dl->AddLine(P(30, 2), P(30, 12), c, w);
+            dl->AddLine(P(30, 48), P(30, 58), c, w);
+            dl->AddLine(P(2, 30), P(12, 30), c, w);
+            dl->AddLine(P(48, 30), P(58, 30), c, w);
+        } else if (which == 1) {
+            dl->AddCircle(P(30, 30), 21 * u, c, 40, w);
+            dl->PathArcTo(P(30, 30), 21 * u, -1.5707963f, 1.5707963f, 20);
+            dl->PathFillConvex(c);
+        } else {
+            dl->PathLineTo(P(4, 36));
+            dl->PathBezierCubicCurveTo(P(12, 16), P(18, 16), P(22, 36));
+            dl->PathBezierCubicCurveTo(P(26, 56), P(32, 56), P(40, 36));
+            dl->PathBezierCubicCurveTo(P(48, 16), P(50, 16), P(56, 30));
+            dl->PathStroke(c, ImDrawFlags_None, w);
+            dl->AddLine(P(8, 52), P(52, 52), c, 4 * u);
+        }
+    }
+}
+
 static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
 {
     BeginCard("quick", width);
     const float inner = ImGui::GetContentRegionAvail().x;
     CardLabel("QUICK SETUP");
 
-    // The connection test.
+    // Presets: big tiles, the one in use outlined pale with a periwinkle shadow and an ON tag.
+    const float gap = 16 * S(), shadow = 7 * S();
+    const float bw = (inner - gap * 2 - shadow) / 3;
+    const float tileH = g_fonts.base * 8.4f, rounding = 22 * S();
+    for (size_t i = 0; i < Presets().size(); ++i) {
+        const Preset& pr = Presets()[i];
+        bool active = true;
+        float presetMbps = 0;
+        for (const auto& [key, v] : pr.values) {
+            const SettingRow* r = FindSetting(link, key);
+            if (!r || std::fabs(r->value - v) > 1e-3f)
+                active = false;
+            if (std::strcmp(key, "bitrateMbps") == 0)
+                presetMbps = v;
+        }
+        if (i)
+            ImGui::SameLine(0, gap);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const ImVec2 q(p.x + bw, p.y + tileH);
+        ImGui::PushID(static_cast<int>(i));
+        const bool clicked = ImGui::InvisibleButton("preset", ImVec2(bw, tileH + shadow));
+        const bool hovered = ImGui::IsItemHovered();
+        ImGui::PopID();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (active)
+            dl->AddRectFilled(ImVec2(p.x + shadow, p.y + shadow), ImVec2(q.x + shadow, q.y + shadow), U32(col::Accent2), rounding);
+        dl->AddRectFilled(p, q, active ? U32(ImVec4(0.110f, 0.102f, 0.200f, 1.0f)) : hovered ? U32(col::CardHover) : U32(col::Tile), rounding);
+        dl->AddRect(p, q, active ? U32(col::Pale) : hovered ? U32(col::Dim, 0.5f) : U32(col::Line), rounding, 0, 2.0f * S());
+        const float padX = 28 * S(), padY = 24 * S();
+        const float icon = 46 * S();
+        DrawPresetIcon(dl, static_cast<int>(i), ImVec2(p.x + padX, p.y + padY), icon);
+        const float nameSize = g_fonts.base * 1.45f, blurbSize = g_fonts.base * 0.95f;
+        const float nameY = p.y + padY + icon + 14 * S();
+        dl->AddText(g_fonts.bold, nameSize, ImVec2(p.x + padX, nameY), U32(col::Text), pr.name);
+        char blurb[96];
+        if (active && presetMbps > 0)
+            snprintf(blurb, sizeof(blurb), "%s \xc2\xb7 %.0f Mbps", pr.blurb, presetMbps);
+        else
+            snprintf(blurb, sizeof(blurb), "%s", pr.blurb);
+        dl->AddText(g_fonts.regular, blurbSize, ImVec2(p.x + padX, nameY + LineHeightOf(g_fonts.bold, nameSize) + 4 * S()), U32(col::Dim), blurb);
+        if (active) { // "ON" tag with a drawn check mark (top right)
+            ImGui::PushFont(g_fonts.bold, g_fonts.base * 0.8f);
+            const ImVec2 ts = ImGui::CalcTextSize("ON");
+            ImGui::PopFont();
+            const float check = ts.y * 0.6f, tagPadX = 12 * S(), tagH = ts.y + 8 * S();
+            const float tagW = tagPadX * 2 + check + 6 * S() + ts.x;
+            const ImVec2 ta(q.x - 20 * S() - tagW, p.y + 18 * S());
+            dl->AddRectFilled(ta, ImVec2(ta.x + tagW, ta.y + tagH), U32(col::Pale), tagH * 0.5f);
+            const float cx = ta.x + tagPadX, cy = ta.y + tagH * 0.5f;
+            const ImVec2 tick[3] = { ImVec2(cx, cy), ImVec2(cx + check * 0.38f, cy + check * 0.38f), ImVec2(cx + check, cy - check * 0.45f) };
+            dl->AddPolyline(tick, 3, U32(col::Ink), ImDrawFlags_None, 2.2f * S());
+            dl->AddText(g_fonts.bold, g_fonts.base * 0.8f, ImVec2(cx + check + 6 * S(), ta.y + 4 * S()), U32(col::Ink), "ON");
+        }
+        if (clicked && !active)
+            ApplyValues(link, ui, pr.values, std::string("Applied the ") + pr.name + " preset");
+    }
+
+    // The connection test, under the tiles.
+    ImGui::Dummy(ImVec2(0, 14 * S()));
     const int state = static_cast<int>(link.StatF("tuneState"));
     const bool streaming = link.StatB("streaming");
     const int run = static_cast<int>(link.StatF("tuneRun"));
-    if (state == 2 && run > 0 && ui.tuneApplied < run && ui.tuneApplied != -1) {
-        ApplyValues(link, ui, { { "bitrateMbps", link.StatF("tuneRecommendedMbps") }, { "autoBitrate", 1.0f } }, "Applied the best settings");
-        ui.tuneApplied = run;
-    }
     if (state == 1) {
-        char b[96];
-        snprintf(b, sizeof(b), "Testing your connection at %.0f Mbps...", link.StatF("tuneStepMbps"));
-        Text(g_fonts.semibold, g_fonts.base, col::Text, b);
-        ImGui::Dummy(ImVec2(0, 4 * S()));
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const float h = 8 * S();
-        dl->AddRectFilled(p, ImVec2(p.x + inner, p.y + h), U32(ImVec4(1, 1, 1, 0.08f)), h * 0.5f);
-        GradientBar(dl, p, ImVec2(p.x + std::max(h, inner * std::clamp(link.StatF("tuneProgress"), 0.0f, 1.0f)), p.y + h), col::Accent,
-            col::Accent2);
-        ImGui::Dummy(ImVec2(inner, h + 4 * S()));
-        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "About 12 seconds. The picture may soften or hiccup for a moment while it finds the limit.");
+        TuneProgress(link, inner);
     } else {
+        const float rowY = ImGui::GetCursorPosY();
         ImGui::BeginDisabled(!streaming);
         if (GhostButton("Find the best settings for my setup")) {
             link.Command("tune start");
             ui.tuneApplied = run; // apply the next result, not an old one
         }
         ImGui::EndDisabled();
-        ImGui::SameLine(0, 14 * S());
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10 * S());
-        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim,
+        const float buttonH = ImGui::GetItemRectSize().y;
+        // (drawn, not ImGui::Text: next to a button that would sit at the button's text offset, too low)
+        const ImVec2 bMax = ImGui::GetItemRectMax(), bMin = ImGui::GetItemRectMin();
+        const float hintSize = g_fonts.base * 0.9f;
+        ImGui::GetWindowDrawList()->AddText(g_fonts.regular, hintSize,
+            ImVec2(bMax.x + 18 * S(), CenteredY(bMin.y, buttonH, LineHeightOf(g_fonts.regular, hintSize))), U32(col::Dim),
             streaming ? "Checks your Wi-Fi, PC and a live test, then sets the bitrate." : "Connect your headset first: it needs a live stream.");
+        ImGui::SetCursorPosY(rowY + buttonH);
+        ImGui::Dummy(ImVec2(0, 0));
         if (state == 2 && ui.tuneApplied == run && run > 0) {
-            ImGui::Dummy(ImVec2(0, 4 * S()));
+            ImGui::Dummy(ImVec2(0, 8 * S()));
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
             for (const auto& [line, c] : TuneExplanation(link))
                 Text(g_fonts.regular, g_fonts.base * 0.9f, c, line.c_str());
             ImGui::PopTextWrapPos();
         }
-    }
-
-    // Presets.
-    ImGui::Dummy(ImVec2(0, 10 * S()));
-    const float gap = 12 * S();
-    const float bw = (inner - gap * 2) / 3;
-    for (size_t i = 0; i < Presets().size(); ++i) {
-        const Preset& pr = Presets()[i];
-        bool active = true;
-        for (const auto& [key, v] : pr.values) {
-            const SettingRow* r = FindSetting(link, key);
-            if (!r || std::fabs(r->value - v) > 1e-3f)
-                active = false;
-        }
-        if (i)
-            ImGui::SameLine(0, gap);
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const ImVec2 size(bw, g_fonts.base * 3.2f);
-        ImGui::PushID(static_cast<int>(i));
-        const bool clicked = ImGui::InvisibleButton("preset", size);
-        const bool hovered = ImGui::IsItemHovered();
-        ImGui::PopID();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), active ? U32(col::Accent, 0.14f) : U32(ImVec4(1, 1, 1, hovered ? 0.07f : 0.03f)), 12 * S());
-        dl->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), active ? U32(col::Accent, 0.7f) : U32(ImVec4(1, 1, 1, hovered ? 0.25f : 0.1f)), 12 * S(), 0,
-            active ? 2.0f : 1.0f);
-        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
-        dl->AddText(ImVec2(p.x + 16 * S(), p.y + 10 * S()), active ? U32(col::Accent) : U32(col::Text), pr.name);
-        ImGui::PopFont();
-        ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.8f);
-        dl->AddText(ImVec2(p.x + 16 * S(), p.y + 10 * S() + g_fonts.base * 1.35f), U32(col::Dim), pr.blurb);
-        ImGui::PopFont();
-        if (clicked && !active)
-            ApplyValues(link, ui, pr.values, std::string("Applied the ") + pr.name + " preset");
     }
     EndCard();
 }
@@ -361,21 +440,9 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
         if (r.group == group && std::fabs(r.value - r.defaultValue) > std::max(1e-4f, (r.max - r.min) * 0.004f))
             ++changedCount;
     {
-        const float y = ImGui::GetCursorPosY();
-        const float titleSize = g_fonts.base * 1.6f;
-        Text(g_fonts.bold, titleSize, col::Text, group);
         char sub[48];
         snprintf(sub, sizeof(sub), changedCount ? "%d changed" : "All defaults", changedCount);
-        ImGui::SameLine(0, 16 * S());
-        ImGui::SetCursorPosY(y + (LineHeightOf(g_fonts.bold, titleSize) - LineHeightOf(g_fonts.regular, g_fonts.base * 0.9f)) * 0.5f);
-        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, sub);
-        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
-        const float bw = ImGui::CalcTextSize("Reset page").x + 2 * 18 * S();
-        ImGui::PopFont();
-        ImGui::SameLine(width - bw);
-        ImGui::SetCursorPosY(y);
-        ImGui::BeginDisabled(changedCount == 0);
-        if (GhostButton("Reset page", ImVec2(18, 8))) {
+        if (PageTitleRow(group, sub, width, { { "Reset page", changedCount > 0 } }) == 0) {
             std::vector<std::pair<std::string, float>> undo;
             for (SettingRow& r : link.settings) {
                 if (r.group == group && r.value != r.defaultValue) {
@@ -387,8 +454,6 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
             if (!undo.empty())
                 ui.Changed(std::string("Reset the ") + group + " page", std::move(undo));
         }
-        ImGui::EndDisabled();
-        ImGui::Dummy(ImVec2(0, 4 * S()));
     }
     if (std::strcmp(group, "Picture") == 0) {
         QuickSetupCard(link, ui, width);

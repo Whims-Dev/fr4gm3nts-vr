@@ -16,6 +16,9 @@ public:
         std::string pageUrl;  // the release page
         std::string error;
         float progress = 0;   // 0..1 while downloading
+        // The last one-click update, read once at start (update_result.txt, written by the installer).
+        bool resultShown = false, resultOk = false;
+        std::string resultText; // the version installed, or why it failed
     };
 
     Updater();
@@ -25,6 +28,11 @@ public:
     void CheckNow();                // background; state goes Checking, then UpToDate / Available / Failed
     void Download();                // Available -> Downloading -> Ready (or Failed); verifies the checksum
     bool LaunchInstaller();         // Ready: starts the downloaded installer's wizard
+    // Ready: the one-click update. The installer (its own process, it outlives SteamVR) closes
+    // the game (if any) and SteamVR normally, installs, and starts SteamVR again.
+    bool LaunchUpdate(unsigned long gamePid);
+    void DismissResult();
+    void DebugResult(bool ok, const std::string& text); // screenshots
     Snapshot Get() const;
     bool AutoCheck() const { return m_auto; }
     void SetAutoCheck(bool on);

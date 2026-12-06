@@ -214,9 +214,9 @@ void DrawPlaySpacePage(Ui& ui, float width)
 
     // ---- Bindings editor (replaces the list while open)
     Ui::BindEditor& be = ui.bindEdit;
-    static const char* kBindTitles[] = { "Drag the room", "Turn the room", "Gravity on / off", "Reset play space" };
+    static const char* kBindTitles[] = { "Space drag", "Space rotate", "Gravity on / off", "Reset play space" };
     static const char* kBindHelp[] = { "Grab the room with this button and move your hand to move it.",
-        "Hold this and swing your hand around you to turn the room.", "Toggle gravity from anywhere.",
+        "Hold this and twist or tilt the controller to rotate.", "Toggle gravity from anywhere.",
         "Put the room back where SteamVR had it." };
     if (be.key >= 0) {
         BeginCard("bind", width);
@@ -304,7 +304,11 @@ void DrawPlaySpacePage(Ui& ui, float width)
         CardLabel("CONTROLS");
         ImGui::Dummy(ImVec2(0, 0));
         EndCard();
+        // Gravity and reset do nothing while the room can't move (Space drag and Space rotate both off).
+        const bool moveTools = s.drag || s.rot;
         for (int i = 0; i < kBindCount; ++i) {
+            const bool off = !moveTools && (i == kBindGravity || i == kBindReset);
+            ImGui::BeginDisabled(off);
             psui::Row(kBindTitles[i], width, kBindTitles[i], kBindHelp[i], 360 * k, [&](float top, float h, float, float right) {
                 ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.88f);
                 const std::string sum = psui::Summary(s.bind[i]);
@@ -323,6 +327,12 @@ void DrawPlaySpacePage(Ui& ui, float width)
                 ImGui::SetCursorPos(ImVec2(right - bw - 20 * k - tw, CenteredY(top, h, 20 * k)));
                 Text(g_fonts.regular, g_fonts.base * 0.88f, s.bind[i].set ? col::Pale : col::Warn, sum.c_str());
             });
+            ImGui::EndDisabled();
+        }
+        if (!moveTools) {
+            ImGui::Indent(8 * k);
+            Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, "Gravity and Reset play space work once Space drag or Space rotate is on.");
+            ImGui::Unindent(8 * k);
         }
     }
 
@@ -335,15 +345,6 @@ void DrawPlaySpacePage(Ui& ui, float width)
         dirty |= psui::SwitchRow("drag", width, "Space drag", "Grab the room and move it around you. Great for walking farther than your room.", &s.drag);
         if (s.drag) {
             dirty |= psui::SliderRow("speed", width, "Drag speed", "How far the room moves for each bit your hand moves.", &s.speed, 0.5f, 3.0f, "%.1fx", 1.0f);
-            dirty |= psui::SwitchRow("rot", width, "Turn while dragging", "Turn your hand while holding to turn the room with it.", &s.rot);
-            if (s.rot) {
-                int snap = s.snap;
-                if (psui::SegRow("snap", width, "Turn in steps", "Snap the turn to a fixed angle instead of turning smoothly.", { "Smooth", "15 deg", "45 deg", "90 deg" }, &snap)) {
-                    s.snap = snap;
-                    dirty = true;
-                }
-                dirty |= psui::SwitchRow("anydir", width, "Rotate in every direction", "Off keeps the room upright and only turns left and right.", &s.anyDirection);
-            }
             dirty |= psui::SwitchRow("level", width, "Keep floor level", "Dragging never changes your height.", &s.levelFloor);
             dirty |= psui::SwitchRow("buzz", width, "Buzz when you grab", "A short buzz in the hand that grabs the room.", &s.buzz);
             dirty |= psui::SwitchRow("nodash", width, "Only with the menu closed", "Ignore the buttons while the SteamVR dashboard is open.", &s.noDash);
@@ -361,6 +362,27 @@ void DrawPlaySpacePage(Ui& ui, float width)
         }
     }
 
+    // ---- Space rotate (its own button; dragging never rotates)
+    {
+        ImGui::Dummy(ImVec2(0, 8 * k));
+        BeginCard("turnsec", width);
+        CardLabel("SPACE ROTATE");
+        ImGui::Dummy(ImVec2(0, 0));
+        EndCard();
+        dirty |= psui::SwitchRow("rot", width, "Space rotate",
+            "Hold the Space rotate button (left stick by default) and twist or tilt that controller: you rotate with it, in place.", &s.rot);
+        if (s.rot)
+            dirty |= psui::SwitchRow("anydir", width, "Rotate in every direction",
+            "Rotate the room on any axis, even upside down. Off keeps it upright and only rotates left and right.", &s.anyDirection);
+        if (s.rot && !s.anyDirection) {
+            int snap = s.snap;
+            if (psui::SegRow("snap", width, "Rotate in steps", "Snap to a fixed angle instead of rotating smoothly.", { "Smooth", "15 deg", "45 deg", "90 deg" }, &snap)) {
+                s.snap = snap;
+                dirty = true;
+            }
+        }
+    }
+
     // ---- Gravity
     {
         ImGui::Dummy(ImVec2(0, 8 * k));
@@ -368,19 +390,35 @@ void DrawPlaySpacePage(Ui& ui, float width)
         CardLabel("GRAVITY");
         ImGui::Dummy(ImVec2(0, 0));
         EndCard();
+        const bool gravOff = !s.drag && !s.rot;
+        if (gravOff) {
+            ImGui::Indent(8 * k);
+            Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, "Turn on Space drag or Space rotate to use gravity.");
+            ImGui::Unindent(8 * k);
+        }
+        ImGui::BeginDisabled(gravOff);
         dirty |= psui::SwitchRow("grav", width, "Gravity", "Let go of the room in the air and it falls back to the floor.", &s.gravity);
         if (s.gravity) {
             int g = s.gravityPreset;
-            if (psui::SegRow("gp", width, "Strength", "", { "Moon", "Earth", "Sun", "Custom" }, &g)) {
+            if (psui::SegRow("gp", width, "Strength", "", { "Moon", "Mars", "Earth", "Jupiter", "Custom" }, &g)) {
                 s.gravityPreset = g;
                 dirty = true;
             }
-            if (s.gravityPreset == 3)
-                dirty |= psui::SliderRow("gc", width, "Custom strength", "", &s.gravityCustom, 1.0f, 300.0f, "%.0f");
-            dirty |= psui::SwitchRow("mom", width, "Momentum", "Keep moving after you let go, then slow down.", &s.momentum);
+            if (s.gravityPreset == 4)
+                dirty |= psui::SliderRow("gc", width, "Custom strength", "Metres per second, every second. Earth is 9.8.", &s.gravityCustom, 0.5f, 50.0f, "%.1f", 9.81f);
+            dirty |= psui::SwitchRow("mom", width, "Momentum", "Let go mid-drag and you fly the way you threw yourself, until you land.", &s.momentum);
+            if (s.momentum) {
+                dirty |= psui::SliderRow("fling", width, "Throw strength", "How hard a throw sends you, from your hand's speed.", &s.fling, 0.5f, 3.0f, "%.1fx", 1.0f);
+                float pct = s.airFriction * 100.0f;
+                if (psui::SliderRow("airf", width, "Air friction", "How much of a throw's speed is lost each second in the air.", &pct, 0.0f, 95.0f, "%.0f%%", 0.0f)) {
+                    s.airFriction = pct / 100.0f;
+                    dirty = true;
+                }
+            }
             if (s.levelFloor)
                 Text(g_fonts.regular, g_fonts.base * 0.88f, col::Warn, "Keep floor level is on, so gravity has nothing to pull on.");
         }
+        ImGui::EndDisabled();
     }
 
     // ---- Position nudges

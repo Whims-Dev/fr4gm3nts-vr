@@ -35,19 +35,21 @@ enum BindId { kBindDrag, kBindSpin, kBindGravity, kBindReset, kBindCount };
 
 struct Settings
 {
-    bool drag = true;       // space drag on/off
-    bool rot = true;        // turn the room while dragging
-    bool anyDirection = false; // rotate in every direction, not only left/right
+    bool drag = false;      // Space drag on/off (off until you turn it on)
+    bool rot = false;       // Space rotate on/off (off until you turn it on)
+    bool anyDirection = true;  // Space rotate on every axis (upside down too), not only left/right
     bool levelFloor = false;   // dragging never changes your height
     bool buzz = true;       // a short buzz when a grab starts
     bool noDash = true;     // ignore the buttons while the SteamVR dashboard is open
     bool keep = false;      // keep the moved play space after SteamVR restarts
     bool gravity = false;
-    bool momentum = true;
+    bool momentum = true;   // with gravity: a thrown room keeps moving, then slows down
     int snap = 0;           // 0 smooth, 1 = 15 deg, 2 = 45 deg, 3 = 90 deg
-    int gravityPreset = 1;  // 0 moon, 1 earth, 2 sun, 3 custom
+    int gravityPreset = 2;  // 0 Moon, 1 Mars, 2 Earth, 3 Jupiter, 4 custom
     float speed = 1.0f;     // drag multiplier
     float gravityCustom = 20.0f;
+    float airFriction = 0.0f; // share of a throw's speed lost per second in the air (0..0.95)
+    float fling = 1.0f;       // throw speed multiplier
     Binding bind[kBindCount];
     Settings()
     {
@@ -85,7 +87,8 @@ struct Frame
     bool dashboardOpen = false;
     float dt = 0.011f;
     bool hasHead = false, hasHand[2] = {};
-    Mat head, hand[2]; // raw tracking poses
+    Mat head, hand[2]; // raw tracking poses, or the driver's own (driverSpace)
+    bool driverSpace = false; // poses straight from our driver, before its world transform (Space rotate)
 };
 
 class Engine
@@ -94,6 +97,9 @@ public:
     Settings s;
     std::vector<Spot> spots;
     std::function<void(int hand)> buzz; // a short buzz on that hand (set by the panel)
+    std::function<void(const char*)> log; // a line for fvr_settings.log (set by the panel)
+    // A command to our driver and its reply ("" when there is no driver). Set before Init.
+    std::function<std::string(const std::string&)> driver;
 
     // live = talk to SteamVR's chaperone; false = screenshots (pure state).
     void Init(const std::filesystem::path& folder, bool live);
@@ -141,18 +147,36 @@ private:
 
     bool m_live = false;
     std::filesystem::path m_ini;
-    Mat m_z0, m_z;             // base and current standing zero pose -> raw
+    // m_z: standing zero pose -> driver space (what you see). SteamVR's play space can only
+    // turn left/right, so tilts live in the driver's world transform m_w (driver -> raw):
+    // SteamVR gets m_w * m_z, which Space rotate never changes (it changes m_w instead).
+    Mat m_z0, m_z;             // base and current
+    Mat m_w;                   // our driver's world transform (identity unless Space rotate tilted you)
+    Mat m_committed;           // the standing zero pose last given to SteamVR
+    bool m_haveWorld = false;  // the driver takes a world transform
+    bool m_useWorld = false;   // ... and this frame's poses are in driver space
+    bool m_worldDirty = false, m_haveCommitted = false;
+    void SendWorld();
+    void Change(const Mat& x); // move the room by x (driver frame)
     bool m_haveZ = false, m_dirty = false;
     double m_now = 0, m_lastCommit = -10;
     uint64_t m_version = 1;
     Track m_tr[kBindCount];
     bool m_dragging = false, m_spinning = false;
     int m_dragHand = -1;
-    bool m_havePrev[2] = {}, m_havePrevRel[2] = {};
-    float m_prevHand[2][3] = {}, m_prevRel[2][3] = {};
+    bool m_havePrev[2] = {}, m_havePrevRot[2] = {};
+    float m_prevHand[2][3] = {};
+    Mat m_prevHandRot[2];           // the rotating hand's orientation last frame (Space rotate follows its rotation)
+    float m_rotateStartHead[3] = {}; // where the head was in the room when Space rotate started (for the log)
     bool m_lp[2][kBtnCount] = {};
     bool m_lpInit = false;
     float m_vel[3] = {};      // world velocity in raw metres per second
+    // The last moments of a drag (smoothed velocity and when): a throw uses the fastest of these,
+    // since the hand usually slows down just before you let go.
+    static constexpr int kVelHist = 16;
+    float m_velHist[kVelHist][3] = {};
+    double m_velHistT[kVelHist] = {};
+    int m_velHistNext = 0;
     float m_lift = 0, m_liftVel = 0;
     float m_snapAcc = 0;
     // floor

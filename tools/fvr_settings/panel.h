@@ -117,6 +117,7 @@ inline const ImVec4 Track(0.173f, 0.153f, 0.251f, 1.0f);     // #2c2740, empty s
 inline const ImVec4 Good(0.651f, 0.902f, 0.0f, 1.0f);        // acid #a6e600
 inline const ImVec4 Warn(1.0f, 0.416f, 0.302f, 1.0f);        // coral #ff6a4d
 inline const ImVec4 Bad(1.0f, 0.298f, 0.357f, 1.0f);
+inline const ImVec4 Tile(0.071f, 0.067f, 0.122f, 1.0f);      // #12111f, filled tiles (Overview stats, preset tiles)
 } // namespace col
 
 inline ImU32 U32(const ImVec4& c, float alpha = 1.0f)
@@ -181,6 +182,8 @@ struct Ui
 {
     ImTextureID logo = 0;
     ImVec2 logoSize{};
+    ImTextureID texDots = 0;  // 12 px halftone tile, drawn tiled behind wrist cards (see DrawTiled)
+    ImTextureID texNoise = 0; // 128 px static tile for the panel-appear effect
     int page = 0; // index into kPages
     int breakdown = -1; // open resource breakdown: 0 CPU, 1 RAM, 2 GPU, 3 VRAM
     bool restarting = false; // the Restart SteamVR button was pressed
@@ -379,9 +382,16 @@ void BeginCard(const char* id, float width, float height = 0);
 void EndCard();
 void CardLabel(const char* text, const ImVec4& color = col::Accent);
 void StatCard(const char* id, const char* label, const char* value, const char* unit, const ImVec4& accent, float width,
-    const std::vector<float>* history);
+    const std::vector<float>* history, const char* tag = nullptr, const ImVec4* tagColor = nullptr);
 void DualCard(const char* id, const char* label, const char* a, bool aOn, const char* b, bool bOn, const char* onWord,
     const char* offWord, float width);
+// A page's title row (name, dim note, pill buttons at the right); returns the button clicked or -1.
+int PageTitleRow(const char* title, const char* sub, float width, std::initializer_list<std::pair<const char*, bool>> buttons);
+// A filled rounded tile (Overview stats, preset tiles): content inside, then EndTile().
+void BeginTile(const char* id, float width, float height, ImVec2 padding = ImVec2(26, 20));
+void EndTile();
+// A small rounded tag filled with its color at low alpha, text in the color (e.g. "steady").
+void TagPill(ImDrawList* dl, ImVec2 topRight, const char* text, const ImVec4& color);
 void Hint(const char* text);
 bool ResetButton(const char* id);
 void LevelsCard(DriverLink& link, Ui& ui, float width);
@@ -395,6 +405,8 @@ void DrawOverview(DriverLink& link, Ui& ui, float width);
 bool StepButton(const char* id, bool plus);
 SettingRow* FindSetting(DriverLink& link, const char* key);
 void ApplyValues(DriverLink& link, Ui& ui, const std::vector<std::pair<const char*, float>>& values, std::string what);
+void ApplyTuneResult(DriverLink& link, Ui& ui);   // page_settings.cpp: applies a finished connection test once
+void TuneProgress(DriverLink& link, float width); // page_settings.cpp: the running test's step and progress bar
 void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width);
 
 // page_playspace.cpp
@@ -428,12 +440,29 @@ void DrawAddonsPage(Ui& ui, float width);
 bool CreateDevice(ComPtr<ID3D11Device>* device, ComPtr<ID3D11DeviceContext>* context);
 bool InitVr(vr::EVRApplicationType type, int attempts);
 void LoadLogo(ID3D11Device* device, Ui& ui);
+// Tiled images (halftone, static): ImGui's DX11 backend clamps textures, so a draw callback
+// switches to a wrapping sampler for just those quads. TilingReady() is false until RenderTo
+// has run once (then DrawTiled draws nothing rather than a stretched streak).
+void UseWrapSampler(const ImDrawList* list, const ImDrawCmd* cmd);
+bool TilingReady();
 void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui,
     ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* const* cardRtvs = nullptr);
 
 // overlay.cpp
 std::string Utf8String(const wchar_t* w);
 int RunOverlay();
+
+// Cards play their turn-on effect when they open (only in the live overlay: screenshots and
+// tests keep it off so their pictures stay the same).
+inline bool g_cardFx = false;
+// The turn-on timing (seconds), and which cards are still playing it (set by DrawCardWindow;
+// RunOverlay redraws those every frame, since a card otherwise only redraws when it changes).
+inline constexpr float kSpark = 0.03f, kSquash = 0.08f, kAppearTime = 0.2f;
+inline bool g_cardAppearing[kCardCount] = {};
+// Which of the hand-inked outline's drawings is shown (they swap a few times a second, like a
+// hand-drawn line boiling). 0 outside the live overlay so screenshots stay the same.
+inline constexpr int kInkFrames = 3;
+inline int g_inkFrame = 0;
 
 // screenshot.cpp
 int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bool demo, int breakdown);
@@ -447,6 +476,7 @@ int RunVrView(HINSTANCE inst);
 // restart.cpp
 int RunRestartSteamVr(const std::wstring& steamVrDir, DWORD gamePid);
 bool StartRestartHelper(DWORD gamePid);
+DWORD RunningGame(std::string* name); // the game SteamVR is running (its pid; 0 = none), and its name
 
 // ---------------------------------------------------------------- globals
 // Set from the command line (main.cpp) for --screenshot and the test modes; the updater and store.
@@ -461,6 +491,7 @@ extern int g_shotUpdate; // screenshot.cpp
 extern int g_shotBindEdit; // screenshot.cpp
 extern bool g_shotFloor; // screenshot.cpp
 extern bool g_demoHealthy; // screenshot.cpp
+extern bool g_demoOldQuest; // screenshot.cpp: --old-quest, a Quest app too old for this PC is searching
 extern bool g_shotNoWatch, g_shotNoMedia, g_shotStats; // screenshot.cpp
 extern bool g_shotFloating; // screenshot.cpp
 extern std::string g_shotPress; // screenshot.cpp

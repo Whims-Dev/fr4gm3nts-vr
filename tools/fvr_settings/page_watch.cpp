@@ -45,28 +45,55 @@ static bool WristSlider(const char* label, float* v, float mn, float mx, float d
     return changed;
 }
 
+// One on/off row: title and help on the left, the switch on the row's right edge (the same
+// edge as the settings pages' switches), centered on the text. A hairline above all but the first.
+static void ToggleRow(const char* id, const char* title, const char* detail, bool* value, bool enabled, bool first)
+{
+    const float inner = ImGui::GetContentRegionAvail().x, left = ImGui::GetCursorPosX(), right = left + inner;
+    if (!first) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y - 8 * S()), ImVec2(p.x + inner, p.y - 8 * S()), U32(col::Line), 1.0f);
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+    }
+    ImGui::BeginDisabled(!enabled);
+    const float y = ImGui::GetCursorPosY();
+    ImGui::PushTextWrapPos(left + inner - 90 * S());
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S())); // title and help close together
+    Text(g_fonts.semibold, g_fonts.base * 1.05f, enabled ? col::Text : col::Dim, title);
+    if (detail && *detail)
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, detail);
+    ImGui::PopStyleVar();
+    ImGui::PopTextWrapPos();
+    const float after = ImGui::GetCursorPosY();
+    const float textH = after - y - 3 * S(); // title + detail, without the gap below
+    ImGui::SetCursorPos(ImVec2(right - 54 * S(), CenteredY(y, textH, 28 * S())));
+    Switch(id, value);
+    ImGui::SetCursorPos(ImVec2(left, std::max(after, ImGui::GetCursorPosY()) + 10 * S()));
+    ImGui::Dummy(ImVec2(0, 0)); // (ImGui wants an item after moving the cursor)
+    ImGui::EndDisabled();
+}
+
 static void WristCard(Ui& ui, float width)
 {
     WristSettings& w = ui.wrist;
     const WristSettings before = w;
     BeginCard("wrist", width);
-    const float inner = ImGui::GetContentRegionAvail().x;
+    const float inner = ImGui::GetContentRegionAvail().x, left = ImGui::GetCursorPosX();
     CardLabel("PLACEMENT");
-    Text(g_fonts.semibold, g_fonts.base, col::Text, "Hand");
-    if (Segmented({ "Left", "Right" }, &w.hand, inner) && w.custom)
-        MirrorPose(w.pose); // keep your placement, on the other wrist
-    ImGui::Dummy(ImVec2(0, 8 * S()));
-    // One row as tall as the switch; the labels sit in its middle.
-    const float previewTop = ImGui::GetCursorPosY(), previewH = 28 * S();
-    ImGui::SetCursorPosY(CenteredY(previewTop, previewH, LineHeightOf(g_fonts.semibold, g_fonts.base)));
-    Text(g_fonts.semibold, g_fonts.base, col::Text, "Preview");
-    ImGui::SameLine(0, 10 * S());
-    ImGui::SetCursorPosY(CenteredY(previewTop, previewH, LineHeightOf(g_fonts.regular, g_fonts.base * 0.85f)));
-    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "With the watch off: shows a sample while you line it up.");
-    ImGui::SameLine(inner - 50 * S());
-    ImGui::SetCursorPosY(previewTop);
-    Switch("preview", &w.preview);
-    ImGui::Dummy(ImVec2(0, 10 * S()));
+    {
+        // Hand: label left, Left / Right on the right edge, both centered on the row.
+        const float y = ImGui::GetCursorPosY();
+        const float segH = LineHeightOf(g_fonts.semibold, g_fonts.base * 0.9f) + 16 * S();
+        ImGui::SetCursorPosY(CenteredY(y, segH, LineHeightOf(g_fonts.semibold, g_fonts.base * 1.05f)));
+        Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, "Hand");
+        ImGui::SetCursorPosY(y + 6 * S()); // Segmented lifts itself by 6
+        if (Segmented({ "Left", "Right" }, &w.hand, left + inner) && w.custom)
+            MirrorPose(w.pose); // keep your placement, on the other wrist
+        ImGui::SetCursorPos(ImVec2(left, y + segH + 18 * S()));
+        ImGui::Dummy(ImVec2(0, 0));
+    }
+    ToggleRow("preview", "Preview", "With the watch off: shows a sample while you line it up.", &w.preview, true, false);
+    ImGui::Dummy(ImVec2(0, 6 * S()));
 
     const float gap = 40 * S(), colW = (inner - gap) * 0.5f;
     const WristSettings def;
@@ -104,34 +131,30 @@ static void WristCard(Ui& ui, float width)
 void DrawWatchPage(Ui& ui, float width)
 {
     WristSettings& w = ui.wrist;
+    const WristSettings def;
+    const bool atDefaults = w.watch == def.watch && w.media == def.media && w.batteries == def.batteries && w.lookToShow == def.lookToShow &&
+                            w.hand == def.hand && w.size == def.size && w.preview == def.preview && !w.custom && w.along == def.along &&
+                            w.up == def.up && w.side == def.side && w.tilt == def.tilt;
+    if (PageTitleRow("Watch", "on your wrist", width, { { "Reset page", !atDefaults } }) == 0) {
+        WristSettings fresh; // everything on this page; open / floating cards stay as they are
+        std::copy(std::begin(w.cards), std::end(w.cards), std::begin(fresh.cards));
+        w = fresh;
+        ++ui.wristVersion;
+        if (ui.addons)
+            SaveWrist(ui.addons->Folder(), w);
+    }
     const WristSettings before = w;
     BeginCard("watch", width);
-    const float inner = ImGui::GetContentRegionAvail().x;
-    CardLabel("WATCH");
-    auto row = [&](const char* id, const char* title, const char* detail, bool* value, bool enabled) {
-        ImGui::BeginDisabled(!enabled);
-        const float y = ImGui::GetCursorPosY();
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner - 80 * S());
-        Text(g_fonts.semibold, g_fonts.base, enabled ? col::Text : col::Dim, title);
-        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, detail);
-        ImGui::PopTextWrapPos();
-        const float after = ImGui::GetCursorPosY();
-        const float textH = after - y - ImGui::GetStyle().ItemSpacing.y; // title + detail, without the gap below
-        ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + inner - 50 * S(), CenteredY(y, textH, 28 * S())));
-        Switch(id, value);
-        ImGui::SetCursorPosY(std::max(after, ImGui::GetCursorPosY()) + 10 * S());
-        ImGui::Dummy(ImVec2(0, 0)); // (ImGui wants an item after moving the cursor)
-        ImGui::EndDisabled();
-    };
-    row("watch", "Watch", "Time and date on your wrist. Add-ons show under it.", &w.watch, true);
-    row("media", "Media",
+    CardLabel("SHOW");
+    ToggleRow("watch", "Watch", "Time and date on your wrist. Add-ons show under it.", &w.watch, true, true);
+    ToggleRow("media", "Media",
         "What's playing on the PC (Spotify, browsers, anything in Windows' media controls), with previous, play/pause and "
         "next. Point your other controller at a button and pull the trigger.",
-        &w.media, w.watch);
-    row("batteries", "Batteries", "Headset, controllers and trackers that report their battery to SteamVR.", &w.batteries, w.watch);
-    row("look", "Only when you look at it",
-        "Fades in as you turn your wrist toward you. Always shown while the SteamVR menu is open, so you can move it.", &w.lookToShow,
-        true);
+        &w.media, w.watch, false);
+    ToggleRow("batteries", "Batteries", "Headset, controllers and trackers that report their battery to SteamVR.", &w.batteries, w.watch, false);
+    ToggleRow("look", "Only when you look at it",
+        "Fades in as you turn your wrist toward you. Always shown while the SteamVR menu is open, so you can move it.", &w.lookToShow, true,
+        false);
     EndCard();
     if (before.watch != w.watch || before.media != w.media || before.batteries != w.batteries || before.lookToShow != w.lookToShow) {
         ++ui.wristVersion;

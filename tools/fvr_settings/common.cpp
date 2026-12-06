@@ -42,20 +42,43 @@ void SetupStyle(float baseSize)
     g_fonts.base = baseSize;
     // Segoe UI, with Windows' Japanese, Chinese, Korean and symbol fonts behind it for
     // characters it lacks (VRChat names are full of them). Glyphs load only when used.
+    // The files are mapped read-only, once each, and shared by every weight: reading them in
+    // (ImGui's AddFontFromFileTTF) cost ~60 MB per weight, ~180 MB of RAM for the fallbacks.
+    // Mapped, only the pages a glyph lookup touches are loaded, and they're the file's, not ours.
     auto addFont = [&](const char* path) -> ImFont* {
-        if (!std::filesystem::exists(path))
-            return nullptr;
-        ImFont* font = io.Fonts->AddFontFromFileTTF(path, baseSize);
+        auto add = [&](const char* file, ImFontConfig cfg) -> ImFont* {
+            static std::map<std::string, std::pair<void*, int>> mapped; // kept for the process's life
+            auto it = mapped.find(file);
+            if (it == mapped.end()) {
+                std::pair<void*, int> view(nullptr, 0);
+                const HANDLE f = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (f != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER size{};
+                    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < INT_MAX) {
+                        if (const HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
+                            if (void* data = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0))
+                                view = { data, static_cast<int>(size.QuadPart) };
+                            CloseHandle(m); // the view keeps the mapping alive
+                        }
+                    }
+                    CloseHandle(f);
+                }
+                it = mapped.emplace(file, view).first;
+            }
+            if (!it->second.first)
+                return nullptr;
+            cfg.FontDataOwnedByAtlas = false; // (ImGui must never free or copy the mapped view)
+            return io.Fonts->AddFontFromMemoryTTF(it->second.first, it->second.second, baseSize, &cfg);
+        };
+        ImFont* font = add(path, ImFontConfig());
         if (!font)
             return nullptr;
         for (const char* fallback : { "C:\\Windows\\Fonts\\seguisym.ttf", "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\msyh.ttc",
                  "C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\seguiemj.ttf" }) {
-            if (!std::filesystem::exists(fallback))
-                continue;
             ImFontConfig merge;
             merge.MergeMode = true;
             merge.DstFont = font;
-            io.Fonts->AddFontFromFileTTF(fallback, baseSize, &merge);
+            add(fallback, merge);
         }
         return font;
     };

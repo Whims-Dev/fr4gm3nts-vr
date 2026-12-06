@@ -2,6 +2,9 @@
 
 #include "panel.h"
 
+#include <cstdlib>
+#include <unordered_map>
+
 namespace panel {
 
 static ImVec4 HudColor(uint32_t rgb)
@@ -9,6 +12,174 @@ static ImVec4 HudColor(uint32_t rgb)
     if (!rgb)
         return col::Text;
     return ImVec4(((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, 1.0f);
+}
+
+static const ImVec4 kIce(0.72f, 0.85f, 0.91f, 1.0f);       // small caps labels on the wrist
+static const ImVec4 kCardFill(0.075f, 0.07f, 0.165f, 0.95f); // wrist card body
+
+// Hand-inked outline of a rounded rectangle, like the mockup's: not one smooth line but short
+// pieces (12-30 px) that each sit a few pixels in or out from the true edge, so the outline
+// steps and breaks into blocks, with now and then a tiny gap and pieces of slightly different
+// weight. Built once per size and reused every frame. `seed` gives each shape its own pattern.
+struct InkShape
+{
+    std::vector<ImVec2> from, to;
+    std::vector<float> weight;
+};
+
+static const InkShape& InkPieces(float w, float h, float radius, int seed)
+{
+    static std::unordered_map<uint64_t, InkShape> cache;
+    const uint64_t key = (static_cast<uint64_t>(std::lround(w)) & 0xFFFF) << 48 | (static_cast<uint64_t>(std::lround(h)) & 0xFFFF) << 32 |
+                         (static_cast<uint64_t>(std::lround(radius)) & 0xFF) << 16 | (static_cast<uint64_t>(seed) & 0xFFFF);
+    if (cache.size() > 256)
+        cache.clear(); // sizes that stopped being used (a resized card) don't pile up
+    InkShape& shape = cache[key];
+    if (!shape.from.empty())
+        return shape;
+    const float r = std::min(radius, std::min(w, h) * 0.5f);
+    std::vector<ImVec2> pts, normals; // the true edge every ~3 px, and which way is out
+    auto add = [&](float x, float y, float nx, float ny) {
+        pts.push_back(ImVec2(x, y));
+        normals.push_back(ImVec2(nx, ny));
+    };
+    auto edge = [&](ImVec2 a, ImVec2 b, ImVec2 n) {
+        const float len = std::hypot(b.x - a.x, b.y - a.y);
+        const int steps = std::max(1, static_cast<int>(len / 3.0f));
+        for (int i = 0; i < steps; ++i)
+            add(a.x + (b.x - a.x) * i / steps, a.y + (b.y - a.y) * i / steps, n.x, n.y);
+    };
+    auto corner = [&](ImVec2 c, float a0) {
+        const int steps = std::max(3, static_cast<int>(1.5707963f * r / 3.0f));
+        for (int i = 0; i < steps; ++i) {
+            const float a = a0 + 1.5707963f * i / steps;
+            add(c.x + std::cos(a) * r, c.y + std::sin(a) * r, std::cos(a), std::sin(a));
+        }
+    };
+    edge(ImVec2(r, 0), ImVec2(w - r, 0), ImVec2(0, -1));
+    corner(ImVec2(w - r, r), -1.5707963f);
+    edge(ImVec2(w, r), ImVec2(w, h - r), ImVec2(1, 0));
+    corner(ImVec2(w - r, h - r), 0.0f);
+    edge(ImVec2(w - r, h), ImVec2(r, h), ImVec2(0, 1));
+    corner(ImVec2(r, h - r), 1.5707963f);
+    edge(ImVec2(0, h - r), ImVec2(0, r), ImVec2(-1, 0));
+    corner(ImVec2(r, r), 3.1415927f);
+    const int n = static_cast<int>(pts.size());
+    uint32_t rng = 2463534242u + static_cast<uint32_t>(seed) * 977u;
+    auto rnd = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return static_cast<float>(rng >> 8) / 16777216.0f;
+    };
+    float off = 0; // the edge drifts in and out in small steps from one piece to the next
+    for (int i = 0; i < n;) {
+        const bool tiny = std::min(w, h) < 70.0f; // chips: shorter pieces, smaller steps, so corners stay round
+        int j = i + (tiny ? 3 + static_cast<int>(rnd() * 3.0f) : 7 + static_cast<int>(rnd() * 8.0f)); // 21-45 px long (9-18 on small shapes)
+        if (n - j < (tiny ? 4 : 8))
+            j = n; // don't leave a stub at the end
+        // A piece is a straight chord, so around a corner it must stay short: end it once the edge has turned ~20 degrees.
+        while (j > i + 1) {
+            const ImVec2& turned = normals[j % n];
+            if (normals[i].x * turned.x + normals[i].y * turned.y >= 0.94f)
+                break;
+            --j;
+        }
+        const float step = tiny ? 0.5f : 0.9f, limit = tiny ? 1.0f : 1.8f;
+        off = std::clamp(off + (static_cast<int>(rnd() * 3.0f) - 1) * step, -limit, limit);
+        const ImVec2 a = ImVec2(pts[i].x + normals[i].x * off, pts[i].y + normals[i].y * off);
+        const int jj = j % n;
+        ImVec2 b = ImVec2(pts[jj].x + normals[jj].x * off, pts[jj].y + normals[jj].y * off);
+        if (j < n && rnd() < 0.1f) { // now and then a hairline gap before the next piece
+            b.x -= (b.x - a.x) * 0.1f;
+            b.y -= (b.y - a.y) * 0.1f;
+        }
+        shape.from.push_back(a);
+        shape.to.push_back(b);
+        shape.weight.push_back(0.92f + 0.16f * rnd());
+        i = j;
+    }    return shape;
+}
+// A texture tiled over a rectangle (`tilePx` per repeat), rounded like the card under it. One
+// quad plus two callbacks that switch to the wrapping sampler and back; nothing is drawn
+// until the sampler exists.
+static void DrawTiled(ImDrawList* dl, ImTextureID tex, ImVec2 a, ImVec2 b, float tilePx, ImU32 tint, float rounding, ImVec2 shift = ImVec2(0, 0))
+{
+    if (!tex || !TilingReady())
+        return;
+    dl->AddCallback(UseWrapSampler, nullptr);
+    dl->AddImageRounded(ImTextureRef(tex), a, b, shift, ImVec2(shift.x + (b.x - a.x) / tilePx, shift.y + (b.y - a.y) / tilePx), tint, rounding);
+    dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+}
+
+static void InkRect(ImDrawList* dl, ImVec2 a, ImVec2 b, float radius, ImU32 color, float thickness, int seed)
+{
+    const InkShape& shape = InkPieces(b.x - a.x, b.y - a.y, radius, seed + 4099 * (g_inkFrame % kInkFrames)); // each frame its own drawing
+    for (size_t i = 0; i < shape.from.size(); ++i)
+        dl->AddLine(ImVec2(a.x + shape.from[i].x, a.y + shape.from[i].y), ImVec2(a.x + shape.to[i].x, a.y + shape.to[i].y), color,
+            thickness * shape.weight[i]);
+}
+// The spiky pill behind the session time: 150 x 66 at scale 1, all spikes the same length and
+// evenly spaced, with a notch (not a lone spike) at each end. Built once.
+static const std::vector<ImVec2>& BurstPoints()
+{
+    static std::vector<ImVec2> pts;
+    if (!pts.empty())
+        return pts;
+    const float b = 22, h = 42, tip = 10, cx = 75, cy = 33;
+    const int spikes = 22;
+    const float quarter = 1.5707963f * b, total = 2 * 3.1415927f * b + 4 * h;
+    auto at = [&](float s, float out[4]) { // position and outward direction, s along the outline from the right end's middle
+        s = std::fmod(s, total);
+        if (s < quarter) {
+            const float t = s / b;
+            out[0] = h + b * std::cos(t), out[1] = b * std::sin(t), out[2] = std::cos(t), out[3] = std::sin(t);
+            return;
+        }
+        s -= quarter;
+        if (s < 2 * h) {
+            out[0] = h - s, out[1] = b, out[2] = 0, out[3] = 1;
+            return;
+        }
+        s -= 2 * h;
+        if (s < 3.1415927f * b) {
+            const float t = 1.5707963f + s / b;
+            out[0] = -h + b * std::cos(t), out[1] = b * std::sin(t), out[2] = std::cos(t), out[3] = std::sin(t);
+            return;
+        }
+        s -= 3.1415927f * b;
+        if (s < 2 * h) {
+            out[0] = -h + s, out[1] = -b, out[2] = 0, out[3] = -1;
+            return;
+        }
+        s -= 2 * h;
+        const float t = 4.7123890f + s / b;
+        out[0] = h + b * std::cos(t), out[1] = b * std::sin(t), out[2] = std::cos(t), out[3] = std::sin(t);
+    };
+    for (int j = 0; j < 2 * spikes; ++j) {
+        float o[4];
+        at(total * j / (2 * spikes), o);
+        const float push = j % 2 ? tip : -2.0f; // odd: spike, even: valley (the ends are valleys)
+        pts.push_back(ImVec2(cx + o[0] + o[2] * push, cy + o[1] + o[3] * push));
+    }
+    return pts;
+}
+
+// The burst centered on `c`, `scale` times its 150 x 66 size.
+static void DrawBurst(ImDrawList* dl, ImVec2 c, float scale, const ImVec4& color)
+{
+    const std::vector<ImVec2>& base = BurstPoints();
+    ImVec2 pts[64];
+    const int n = std::min<int>(static_cast<int>(base.size()), 64);
+    for (int i = 0; i < n; ++i)
+        pts[i] = ImVec2(c.x + (base[i].x - 75.0f) * scale, c.y + (base[i].y - 33.0f) * scale);
+    dl->AddConcavePolyFilled(pts, n, U32(color));
+}
+
+// A round button: lit fill while pressed/hovered/active, pale ring (lime when hovered).
+static void DrawRoundButton(ImDrawList* dl, ImVec2 c, float r, const ImVec4& tint, bool active, bool hover, bool pressed, float fade = 1.0f)
+{
+    dl->AddCircleFilled(c, r, U32(tint, (pressed ? 0.4f : active ? 0.22f : hover ? 0.16f : 0.0f) * fade), 40);
+    dl->AddCircle(c, r - 1.5f, U32(hover || pressed ? col::Good : tint, (active || hover || pressed ? 1.0f : 0.85f) * fade), 40,
+        hover || pressed ? 3.5f : 2.6f);
 }
 
 // Where add-on buttons being drawn right now are recorded (pressing them needs to know where
@@ -91,9 +262,11 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
             }
             const bool hover = index >= 0 && g_buttonSink.ui->AddonButtonLit(index);
             const bool pressed = index >= 0 && g_buttonSink.ui->addonPress == index;
-            const ImVec4 c = line.color ? color : col::Accent;
-            dl->AddRectFilled(a, b, U32(c, pressed ? 0.4f : hover ? 0.26f : 0.14f), h * 0.5f);
-            dl->AddRect(a, b, U32(c, hover || pressed ? 0.95f : 0.5f), h * 0.5f, 0, hover || pressed ? 2.5f : 1.5f);
+            const ImVec4 c = line.color ? color : col::Text;
+            dl->AddRectFilled(a, b, U32(col::Ink, 0.9f), h * 0.5f);
+            if (hover || pressed)
+                dl->AddRectFilled(a, b, U32(col::Good, pressed ? 0.35f : 0.2f), h * 0.5f);
+            dl->AddRect(a, b, U32(hover || pressed ? col::Good : c, 0.95f), h * 0.5f, 0, hover || pressed ? 3.5f : 2.6f);
             dl->AddText(g_fonts.semibold, px, ImVec2(a.x + padX, a.y + padY), U32(c), line.text.c_str());
         }
         return above + h + 4 * s;
@@ -138,12 +311,8 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
         const float tw = SpacedTextWidth(g_fonts.semibold, px, upper, spacing);
         const float th = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, "A").y;
         if (dl) {
-            const ImVec4 c = line.color ? color : col::Dim;
-            const float tx = x + (width - tw) * 0.5f, mid = y + th * 0.55f, rule = 34 * s, gap = 14 * s;
-            AddSpacedText(dl, g_fonts.semibold, px, ImVec2(tx, y), U32(c), upper, spacing);
-            dl->AddRectFilledMultiColor(ImVec2(tx - gap - rule, mid - s), ImVec2(tx - gap, mid + s), U32(c, 0), U32(c, 0.6f), U32(c, 0.6f), U32(c, 0));
-            dl->AddRectFilledMultiColor(ImVec2(tx + tw + gap, mid - s), ImVec2(tx + tw + gap + rule, mid + s), U32(c, 0.6f), U32(c, 0), U32(c, 0),
-                U32(c, 0.6f));
+            const ImVec4 c = line.color ? color : kIce;
+            AddSpacedText(dl, g_fonts.semibold, px, ImVec2(x + (width - tw) * 0.5f, y), U32(c), upper, spacing);
         }
         return th + 8 * s;
     }
@@ -153,13 +322,11 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
         const float padX = 16 * s, padY = 4 * s, dot = 5 * s * line.size;
         const float w = ts.x + 2 * padX + dot * 2 + 10 * s, h = ts.y + 2 * padY;
         if (dl) {
-            const ImVec4 c = line.color ? color : col::Accent;
+            const ImVec4 c = line.color ? color : col::Warn;
             const ImVec2 a(x + (width - w) * 0.5f, y + 3 * s), b(a.x + w, a.y + h);
-            dl->AddRectFilled(a, b, U32(c, 0.14f), h * 0.5f);
-            dl->AddRect(a, b, U32(c, 0.5f), h * 0.5f, 0, 1.5f * s);
-            dl->AddCircleFilled(ImVec2(a.x + padX + dot, a.y + h * 0.5f), dot, U32(c));
-            dl->AddCircle(ImVec2(a.x + padX + dot, a.y + h * 0.5f), dot + 3 * s, U32(c, 0.3f), 0, 2 * s);
-            dl->AddText(g_fonts.semibold, px, ImVec2(a.x + padX + dot * 2 + 10 * s, a.y + padY), U32(c), line.text.c_str());
+            dl->AddRectFilled(a, b, U32(c), h * 0.5f); // solid, dark text and dot on it
+            dl->AddCircleFilled(ImVec2(a.x + padX + dot, a.y + h * 0.5f), dot, U32(col::Ink));
+            dl->AddText(g_fonts.semibold, px, ImVec2(a.x + padX + dot * 2 + 10 * s, a.y + padY), U32(col::Ink), line.text.c_str());
         }
         return h + 6 * s;
     }
@@ -188,11 +355,10 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
             total += gap * (row.size() - 1);
             float cx = x + (width - total) * 0.5f;
             if (dl) {
-                const ImVec4 c = line.color ? color : col::Text;
+                const ImVec4 c = line.color ? color : col::Warn;
                 for (const auto& [chip, w] : row) {
-                    dl->AddRectFilled(ImVec2(cx, cy), ImVec2(cx + w, cy + chipH), U32(c, 0.10f), chipH * 0.5f);
-                    dl->AddRect(ImVec2(cx, cy), ImVec2(cx + w, cy + chipH), U32(c, 0.45f), chipH * 0.5f, 0, 1.2f * s);
-                    dl->AddText(g_fonts.semibold, px, ImVec2(cx + padX, cy + padY), U32(c), chip->c_str());
+                    dl->AddRectFilled(ImVec2(cx, cy), ImVec2(cx + w, cy + chipH), U32(c), chipH * 0.5f); // solid, dark text
+                    dl->AddText(g_fonts.semibold, px, ImVec2(cx + padX, cy + padY), U32(col::Ink), chip->c_str());
                     cx += w + gap;
                 }
             }
@@ -233,23 +399,12 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
         }
         return h + 6 * s;
     }
-    // Plain text; big lines (the timer) in bold with a soft glow behind.
+    // Plain text; big lines (the timer) in bold. One draw each: no glow copies.
     const bool big = line.size >= 1.5f;
     ImFont* font = big ? g_fonts.bold : g_fonts.regular;
     const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
-    if (dl) {
-        const ImVec2 at(x + (width - ts.x) * 0.5f, y);
-        if (big) {
-            // Rings of faint copies: wide and dim outside, a little stronger close in.
-            const ImVec4 glow = line.color ? color : col::Accent;
-            for (const float r : { 9.0f, 6.0f, 3.0f })
-                for (int i = 0; i < 12; ++i) {
-                    const float a = 6.2831853f * (i + r * 0.1f) / 12;
-                    dl->AddText(font, px, ImVec2(at.x + std::cos(a) * r * s, at.y + std::sin(a) * r * s), U32(glow, 0.018f), line.text.c_str());
-                }
-        }
-        dl->AddText(font, px, at, U32(color), line.text.c_str());
-    }
+    if (dl)
+        dl->AddText(font, px, ImVec2(x + (width - ts.x) * 0.5f, y), U32(color), line.text.c_str());
     return big ? ts.y * 0.94f + 4 * s : ts.y;
 }
 
@@ -281,22 +436,13 @@ float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float wi
 // hand can grab it / holds it) and a lit notch in the middle of the top edge.
 static void DrawHudCard(ImDrawList* dl, ImVec2 a, ImVec2 b, const Ui& ui)
 {
-    const ImVec4 edgeColor = ui.wristGrabbed ? col::Accent2 : col::Accent;
+    // A flat dark body with a hand-inked pale outline (no glow, no blur). Grabbable (SteamVR
+    // menu open, other hand close): lime and a bit thicker; held: periwinkle and thicker still.
     const float radius = 30.0f;
-    for (int i = 1; i <= 5; ++i) {
-        const float g = 2.0f * i;
-        dl->AddRect(ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), U32(edgeColor, 0.03f * (6 - i) / 5), radius + g, 0, 2.5f);
-    }
-    dl->AddRectFilled(a, b, U32(ImVec4(0.035f, 0.04f, 0.055f, 0.78f)), radius); // see-through, like glass
-    dl->AddRect(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x - 4, b.y - 4), U32(ImVec4(1, 1, 1, 0.03f)), radius - 4, 0, 1.5f);
-    // Grabbable (SteamVR menu open, other hand close) / held: a soft brighten, not a bold line.
-    const float edge = ui.wristGrabbed ? 0.7f : ui.wristHot ? 0.4f : 0.14f;
-    dl->AddRect(a, b, U32(edgeColor, edge), radius, 0, ui.wristGrabbed ? 2.5f : ui.wristHot ? 2.0f : 1.2f);
-    const float cx = (a.x + b.x) * 0.5f, nw = 90.0f;
-    dl->AddRectFilledMultiColor(ImVec2(cx - nw, a.y - 1.5f), ImVec2(cx, a.y + 1.5f), U32(col::Accent, 0), U32(col::Accent), U32(col::Accent),
-        U32(col::Accent, 0));
-    dl->AddRectFilledMultiColor(ImVec2(cx, a.y - 1.5f), ImVec2(cx + nw, a.y + 1.5f), U32(col::Accent2), U32(col::Accent2, 0), U32(col::Accent2, 0),
-        U32(col::Accent2));
+    dl->AddRectFilled(a, b, U32(kCardFill), radius);
+    DrawTiled(dl, ui.texDots, a, b, 12.0f, U32(col::Pale, 0.09f), radius); // halftone dots, one tiled quad
+    const ImVec4& edge = ui.wristGrabbed ? col::Accent2 : ui.wristHot ? col::Good : col::Pale;
+    InkRect(dl, a, b, radius, U32(edge), ui.wristGrabbed ? 5.0f : ui.wristHot ? 4.5f : 3.6f, 1);
 }
 
 // `text` cut to fit `width` with an ellipsis.
@@ -346,14 +492,15 @@ static void DrawDeviceIcon(ImDrawList* dl, int kind, ImVec2 c, float s, ImU32 co
 // Media buttons: 0 previous, 1 play/pause, 2 next.
 static void DrawMediaButton(ImDrawList* dl, int which, ImVec2 c, float r, bool playing, bool enabled, bool hover, bool pressed)
 {
-    const ImVec4 tint = which == 1 ? col::Accent : col::Text;
+    // Flat discs: a dim slate (lime for play/pause); a lime ring while pointed at.
     const float alpha = enabled ? 1.0f : 0.3f;
     if (which == 1)
-        dl->AddCircleFilled(c, r, U32(col::Accent, (pressed ? 0.45f : hover ? 0.3f : 0.18f) * alpha), 40);
+        dl->AddCircleFilled(c, r, U32(col::Good, (pressed ? 0.8f : 1.0f) * alpha), 40);
     else
-        dl->AddCircleFilled(c, r, U32(col::Text, (pressed ? 0.25f : hover ? 0.14f : 0.06f) * alpha), 40);
-    dl->AddCircle(c, r, U32(tint, (hover || pressed ? 0.9f : 0.45f) * alpha), 40, hover || pressed ? 3.0f : 1.8f);
-    const ImU32 ic = U32(which == 1 ? col::Accent : col::Text, alpha);
+        dl->AddCircleFilled(c, r, U32(col::Track, (pressed ? 1.0f : hover ? 0.85f : 0.7f) * alpha), 40);
+    if (hover || pressed)
+        dl->AddCircle(c, r - 1.5f, U32(which == 1 ? col::Text : col::Good, alpha), 40, 3.5f);
+    const ImU32 ic = U32(which == 1 ? col::Ink : col::Text, alpha);
     const float s = r * 0.36f;
     if (which == 1) {
         if (playing) { // pause: two bars
@@ -398,14 +545,8 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     const float timePx = 84, datePx = 25;
     const ImVec2 ts = g_fonts.bold->CalcTextSizeA(timePx, FLT_MAX, 0.0f, w.time.c_str());
     y -= timePx * 0.14f; // the font's line box has room for accents above the digits: skip it
-    if (dl) {
-        for (const float r : { 7.0f, 4.0f }) // the same soft glow as the add-ons' big numbers
-            for (int i = 0; i < 12; ++i) {
-                const float an = 6.2831853f * (i + r * 0.1f) / 12;
-                dl->AddText(g_fonts.bold, timePx, ImVec2(p.x + std::cos(an) * r, y + std::sin(an) * r), U32(col::Accent, 0.02f), w.time.c_str());
-            }
+    if (dl)
         dl->AddText(g_fonts.bold, timePx, ImVec2(p.x, y), U32(col::Text), w.time.c_str());
-    }
     y += ts.y * 0.92f;
     const ImVec2 ds = g_fonts.regular->CalcTextSizeA(datePx, FLT_MAX, 0.0f, w.date.c_str());
     if (dl)
@@ -441,10 +582,9 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                     }
                     const bool hover = index >= 0 && ui.AddonButtonLit(index), pressed = index >= 0 && ui.addonPress == index;
                     const bool gray = b.dim || !b.enabled;
-                    const ImVec4 tint = gray ? col::Dim : b.color ? HudColor(b.color) : b.active ? col::Accent : col::Text;
+                    const ImVec4 tint = gray ? col::Dim : b.color ? HudColor(b.color) : b.active ? col::Good : col::Text;
                     const float fade = gray ? 0.55f : 1.0f;
-                    dl->AddCircleFilled(bc, r, U32(tint, (pressed ? 0.4f : b.active ? 0.2f : hover ? 0.14f : 0.06f) * fade), 40);
-                    dl->AddCircle(bc, r, U32(tint, (hover || pressed ? 0.9f : 0.45f) * fade), 40, hover || pressed ? 3.0f : 1.8f);
+                    DrawRoundButton(dl, bc, r, tint, b.active, hover, pressed, fade);
                     if (b.icon == "@slimevr") {
                         DrawSlimeIcon(dl, bc, 2 * r - 20, U32(tint, fade));
                         continue;
@@ -455,22 +595,23 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                 }
             }
         }
-        if (dl && !w.session.empty() && left - 16 - 110 > p.x + ts.x + 12) { // (hidden when the buttons crowd it)
-            // Time in VR this session, right-aligned just left of the buttons:
+        const float burstW = 150, burstGap = 14;
+        if (dl && !w.session.empty() && left - burstGap - burstW > p.x + ts.x + 12) { // (hidden when the buttons crowd it)
+            // Time in VR this session: a spiky coral tag just left of the buttons,
             //   IN VR
             //   1h 23m
-            const float labelPx = 15, valuePx = 28, right = left - 16;
+            const float labelPx = 13, valuePx = 25, cxs = left - burstGap - burstW * 0.5f;
+            DrawBurst(dl, ImVec2(cxs, c.y), 1.0f, col::Warn);
             const float lw = SpacedTextWidth(g_fonts.semibold, labelPx, "IN VR", labelPx * 0.16f);
-            const ImVec2 vs = g_fonts.semibold->CalcTextSizeA(valuePx, FLT_MAX, 0.0f, w.session.c_str());
-            const float top = c.y - (labelPx * 1.25f + vs.y) * 0.5f;
-            AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(right - lw, top), U32(col::Dim), "IN VR", labelPx * 0.16f);
-            dl->AddText(g_fonts.semibold, valuePx, ImVec2(right - vs.x, top + labelPx * 1.25f), U32(col::Text, 0.9f), w.session.c_str());
+            const ImVec2 vs = g_fonts.bold->CalcTextSizeA(valuePx, FLT_MAX, 0.0f, w.session.c_str());
+            const float top = c.y - (labelPx * 1.1f + vs.y * 0.85f) * 0.5f;
+            AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(cxs - lw * 0.5f, top), U32(col::Ink), "IN VR", labelPx * 0.16f);
+            dl->AddText(g_fonts.bold, valuePx, ImVec2(cxs - vs.x * 0.5f, top + labelPx * 1.1f), U32(col::Ink), w.session.c_str());
         }
         if (dl) {
             const bool open = ui.wrist.cards[kCardStats].open, hover = ui.watchHover == 3, pressed = ui.watchPress == 3;
-            const ImVec4 tint = open ? col::Accent : col::Text;
-            dl->AddCircleFilled(c, r, U32(tint, pressed ? 0.4f : open ? 0.2f : hover ? 0.14f : 0.06f), 40);
-            dl->AddCircle(c, r, U32(tint, hover || pressed ? 0.9f : 0.45f), 40, hover || pressed ? 3.0f : 1.8f);
+            const ImVec4 tint = open ? col::Good : col::Text;
+            DrawRoundButton(dl, c, r, tint, open, hover, pressed);
             const float bw = 5, gap = 4, base = c.y + 9;
             const float heights[3] = { 8, 18, 12 };
             for (int i = 0; i < 3; ++i) {
@@ -482,12 +623,10 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
 
     // What's playing, with previous / play-pause / next.
     if (ui.wrist.media && w.media.available) {
-        y += 14;
-        if (dl)
-            dl->AddLine(ImVec2(p.x, y), ImVec2(p.x + width, y), U32(col::Line), 1.5f);
         y += 16;
-        const float r = 30, gap = 12, buttonsW = 6 * r + 2 * gap;
-        const float textW = width - buttonsW - 20;
+        const float blockX = 16, blockY = 14; // inside the dark block with its inked outline
+        const float r = 28, gap = 12, buttonsW = 6 * r + 2 * gap;
+        const float textW = width - 2 * blockX - buttonsW - 20;
         const float appPx = 17, titlePx = 30, artistPx = 23;
         std::string app = w.media.app;
         for (char& c : app)
@@ -498,25 +637,30 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
         const float titleH = g_fonts.semibold->CalcTextSizeA(titlePx, FLT_MAX, 0.0f, "A").y;
         const float artistH = artist.empty() ? 0 : g_fonts.regular->CalcTextSizeA(artistPx, FLT_MAX, 0.0f, "A").y;
         const float textH = appH + titleH + artistH, rowH = std::max(textH, 2 * r);
+        const float rowTop = y + blockY;
         if (dl) {
-            float ty = y + (rowH - textH) * 0.5f;
+            const ImVec2 a(p.x, y), z(p.x + width, y + rowH + 2 * blockY);
+            dl->AddRectFilled(a, z, U32(col::Ink, 0.92f), 22);
+            InkRect(dl, a, z, 22, U32(col::Pale), 3.0f, 2);
+            float ty = rowTop + (rowH - textH) * 0.5f;
+            const float tx = p.x + blockX;
             if (!app.empty()) {
-                AddSpacedText(dl, g_fonts.semibold, appPx, ImVec2(p.x, ty), U32(col::Accent, 0.85f), app, appPx * 0.14f);
+                AddSpacedText(dl, g_fonts.semibold, appPx, ImVec2(tx, ty), U32(col::Warn), app, appPx * 0.14f);
                 ty += appH;
             }
-            dl->AddText(g_fonts.semibold, titlePx, ImVec2(p.x, ty), U32(col::Text), title.c_str());
+            dl->AddText(g_fonts.semibold, titlePx, ImVec2(tx, ty), U32(col::Text), title.c_str());
             ty += titleH;
             if (!artist.empty())
-                dl->AddText(g_fonts.regular, artistPx, ImVec2(p.x, ty), U32(col::Dim), artist.c_str());
+                dl->AddText(g_fonts.regular, artistPx, ImVec2(tx, ty), U32(col::Dim), artist.c_str());
         }
         const bool enabled[3] = { w.media.canPrevious, w.media.canPlayPause, w.media.canNext };
         for (int i = 0; i < 3; ++i) {
-            const ImVec2 c(p.x + width - buttonsW + r + i * (2 * r + gap), y + rowH * 0.5f);
+            const ImVec2 c(p.x + width - blockX - buttonsW + r + i * (2 * r + gap), rowTop + rowH * 0.5f);
             ui.watchButtons[i] = enabled[i] ? ImVec4(c.x - r, c.y - r, c.x + r, c.y + r) : ImVec4(0, 0, 0, 0);
             if (dl)
                 DrawMediaButton(dl, i, c, r, w.media.playing, enabled[i], ui.watchHover == i, ui.watchPress == i);
         }
-        y += rowH;
+        y += rowH + 2 * blockY;
     }
 
     // Battery chips: device, level, a bar under it; a bolt while charging.
@@ -541,11 +685,12 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
             const ImVec4 lc = b.charging ? col::Accent : b.level > 0.5f ? col::Good : b.level > 0.2f ? col::Warn : col::Bad;
             if (dl) {
                 const ImVec2 a(x, y), z(x + cw, y + h);
-                dl->AddRectFilled(a, z, U32(col::Line, 0.55f), h * 0.32f);
+                dl->AddRectFilled(a, z, U32(col::Ink, 0.92f), h * 0.32f);
+                InkRect(dl, a, z, h * 0.32f, U32(col::Pale), 2.6f, 3 + static_cast<int>(i));
                 // The level bar along the bottom, inside the chip's rounding.
-                const float inset = h * 0.3f, by = z.y - 7 * scale;
-                dl->AddRectFilled(ImVec2(a.x + inset, by), ImVec2(z.x - inset, by + 3 * scale), U32(col::Bg, 0.9f), 2);
-                dl->AddRectFilled(ImVec2(a.x + inset, by), ImVec2(a.x + inset + (cw - 2 * inset) * std::clamp(b.level, 0.0f, 1.0f), by + 3 * scale),
+                const float inset = h * 0.3f, by = z.y - 8 * scale;
+                dl->AddRectFilled(ImVec2(a.x + inset, by), ImVec2(z.x - inset, by + 4 * scale), U32(col::Track), 2);
+                dl->AddRectFilled(ImVec2(a.x + inset, by), ImVec2(a.x + inset + (cw - 2 * inset) * std::clamp(b.level, 0.0f, 1.0f), by + 4 * scale),
                     U32(lc), 2);
                 const float cy = y + (h - 6 * scale) * 0.5f;
                 DrawDeviceIcon(dl, b.kind, ImVec2(x + (padX + iconW * 0.5f) * scale, cy), 22 * scale, U32(col::Text, 0.85f));
@@ -801,8 +946,20 @@ void DrawCardWindow(Ui& ui, int kind)
     Ui::CardView& view = ui.cards[kind];
     view.list = nullptr;
     view.rect = ImVec4(0, 0, 0, 0);
-    if (!ui.wrist.watch || !ui.wrist.cards[kind].open)
+    static double openAt[kCardCount]; // when each card appeared (0: not open)
+    if (!ui.wrist.watch || !ui.wrist.cards[kind].open) {
+        openAt[kind] = 0;
+        g_cardAppearing[kind] = false;
         return;
+    }
+    const double now = ImGui::GetTime();
+    if (openAt[kind] <= 0)
+        openAt[kind] = std::max(now, 1e-6);
+    // Appearing: a CRT turn-on lasting kAppearTime. Test hook: FVR_FXTIME freezes it at that second.
+    float fxT = g_cardFx ? static_cast<float>(now - openAt[kind]) : 99.0f;
+    if (const char* forced = std::getenv("FVR_FXTIME"))
+        fxT = static_cast<float>(std::atof(forced));
+    g_cardAppearing[kind] = fxT < kAppearTime; // the overlay loop redraws the card every frame while this is set
     const ImVec2 origin(kCardX[kind], kCardY[kind]);
     ImGui::SetNextWindowPos(origin);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight)));
@@ -842,8 +999,40 @@ void DrawCardWindow(Ui& ui, int kind)
     // middle, so resizing (which scales around the middle) grows it in place.
     const bool floating = ui.wrist.cards[kind].floating;
     const float bottom = floating ? origin.y + (H + h) * 0.5f + inner : origin.y + H - pad, top = bottom - h - 2 * inner;
-    DrawHudCard(dl, ImVec2(origin.x + pad, top), ImVec2(origin.x + W - pad, bottom), ui);
     view.rect = ImVec4(pad, top - origin.y, W - pad, bottom - origin.y);
+    const float midY = (top + bottom) * 0.5f;
+    if (fxT < kSpark) { // a bright spark opening from the middle: glow in layers, white core, a flare, a bit of static
+        const float half = (W - 2 * pad) * 0.5f * std::max(0.08f, fxT / kSpark);
+        const float cx = origin.x + W * 0.5f;
+        DrawTiled(dl, ui.texNoise, ImVec2(cx - half - 24, midY - 30), ImVec2(cx + half + 24, midY + 30), 128.0f, U32(col::Text, 0.3f), 20.0f,
+            ImVec2(std::fmod(static_cast<float>(now) * 7.31f, 1.0f), std::fmod(static_cast<float>(now) * 3.77f, 1.0f)));
+        const float glow[5][2] = { { 90.0f, 0.12f }, { 60.0f, 0.2f }, { 38.0f, 0.3f }, { 22.0f, 0.5f }, { 12.0f, 0.75f } };
+        for (const auto& g : glow)
+            dl->AddRectFilled(ImVec2(cx - half - 16, midY - g[0] * 0.5f), ImVec2(cx + half + 16, midY + g[0] * 0.5f), U32(g[0] > 30.0f ? col::Warn : col::Good, g[1]), g[0] * 0.5f);
+        dl->AddRectFilled(ImVec2(cx - half, midY - 4.0f), ImVec2(cx + half, midY + 4.0f), U32(col::Text), 4.0f);
+        const float flare = 1.0f - fxT / kSpark;
+        dl->AddRectFilled(ImVec2(cx - 3.0f, midY - 80.0f), ImVec2(cx + 3.0f, midY + 80.0f), U32(col::Text, 0.95f * flare), 3.0f); // star flare
+        dl->AddRectFilled(ImVec2(cx - 14.0f, midY - 14.0f), ImVec2(cx + 14.0f, midY + 14.0f), U32(col::Text, 0.9f * flare), 14.0f);
+        ImGui::End();
+        return;
+    }
+    const int firstVertex = dl->VtxBuffer.Size;
+    if (fxT < kAppearTime) {
+        // A soft halo behind the card: stacked translucent rounded shapes, each a bit bigger and
+        // fainter (a few quads; no blur). It is drawn inside the range that gets squashed and
+        // torn, so it follows the card, and it stays within the card's texture margin (26 px).
+        const float phase = fxT < kSquash ? 0.0f : std::min(1.0f, (fxT - kSquash) / (kAppearTime - kSquash) * 2.0f);
+        const ImVec4 halo(col::Warn.x + (col::Good.x - col::Warn.x) * phase, col::Warn.y + (col::Good.y - col::Warn.y) * phase,
+            col::Warn.z + (col::Good.z - col::Warn.z) * phase, 1.0f);
+        const float haloFade = fxT < kSquash ? 1.0f : 0.3f + 0.7f * (1.0f - (fxT - kSquash) / (kAppearTime - kSquash));
+        for (int i = 6; i >= 1; --i) {
+            const float grow = i * 3.6f; // up to 21.6 px
+            dl->AddRectFilled(ImVec2(origin.x + pad - grow, top - grow), ImVec2(origin.x + W - pad + grow, bottom + grow), U32(halo, 0.075f * haloFade),
+                30.0f + grow);
+        }
+    }
+    DrawHudCard(dl, ImVec2(origin.x + pad, top), ImVec2(origin.x + W - pad, bottom), ui);
+    const int splitVertex = dl->VtxBuffer.Size, splitIndex = dl->IdxBuffer.Size; // the RGB split copies what is drawn from here on
     DrawCardHeader(ui, kind, dl, ImVec2(origin.x + pad + inner, top + inner), contentW, origin);
     const ImVec2 bodyAt(origin.x + pad + inner, top + inner + headH);
     if (kind >= kCardAddon && ui.addonScrollMax[slot] > 0) {
@@ -859,7 +1048,97 @@ void DrawCardWindow(Ui& ui, int kind)
     } else {
         body(dl, bodyAt);
     }
-    for (int hand = 0; hand < 2; ++hand) { // each hand's pointer, as on the watch
+    if (fxT < kAppearTime) {
+        const float left = origin.x + pad, right = origin.x + W - pad;
+        const bool squash = fxT < kSquash;
+        const float k = std::max(0.08f, (fxT - kSpark) / (kSquash - kSpark)); // how open the squashed card is (squash phase)
+        const float fade = squash ? 1.0f : 1.0f - (fxT - kSquash) / (kAppearTime - kSquash); // 1 -> 0 over the tear
+        const float tearDx = 44.0f * fade;
+        const float pop = squash ? 1.0f + 0.05f * k : 1.0f + 0.05f * fade * fade; // overshoots a little wider, then settles
+        const float midX = origin.x + W * 0.5f;
+        const float tearY = top + (bottom - top) * 0.45f;
+        unsigned seed = static_cast<unsigned>(now * 997.0) * 2654435761u + static_cast<unsigned>(kind);
+        auto rnd = [&]() {
+            seed = seed * 1664525u + 1013904223u;
+            return static_cast<float>(seed >> 8) / 16777216.0f;
+        };
+        // 1. Bend what was drawn: squashed toward the middle line; then every band of rows
+        //    (14 px) slides sideways by its own random amount, like a bad TV signal, with one
+        //    big tear at tearY.
+        constexpr int kBands = 64;
+        float bandShift[kBands];
+        for (float& s : bandShift)
+            s = rnd() < 0.5f ? (rnd() - 0.5f) * 2.0f * tearDx * 0.6f : 0.0f;
+        for (int i = firstVertex; i < dl->VtxBuffer.Size; ++i) {
+            ImDrawVert& v = dl->VtxBuffer[i];
+            v.pos.x = midX + (v.pos.x - midX) * pop;
+            if (squash) {
+                v.pos.y = midY + (v.pos.y - midY) * k;
+            } else {
+                const int band = std::clamp(static_cast<int>((v.pos.y - origin.y) / 14.0f), 0, kBands - 1);
+                v.pos.x += bandShift[band] + (v.pos.y < tearY ? tearDx * 0.6f : -tearDx * 0.5f);
+            }
+        }
+        // 2. RGB split: the text and buttons again, left in red and right in cyan.
+        const int nV = dl->VtxBuffer.Size - splitVertex, nI = dl->IdxBuffer.Size - splitIndex;
+        if (nV > 0 && nI > 0 && dl->VtxBuffer.Size + 2 * nV < 60000) {
+            const std::vector<ImDrawVert> vs(dl->VtxBuffer.Data + splitVertex, dl->VtxBuffer.Data + splitVertex + nV);
+            const std::vector<ImDrawIdx> is(dl->IdxBuffer.Data + splitIndex, dl->IdxBuffer.Data + splitIndex + nI);
+            const float spread = squash ? 16.0f : 3.0f + 14.0f * fade;
+            for (int c = 0; c < 2; ++c) {
+                dl->PrimReserve(nI, nV);
+                const ImDrawIdx base = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+                const uint32_t rgb = c == 0 ? IM_COL32(255, 40, 80, 0) : IM_COL32(40, 230, 255, 0);
+                for (int j = 0; j < nV; ++j) {
+                    ImDrawVert w = vs[j];
+                    w.pos.x += c == 0 ? -spread : spread;
+                    w.col = rgb | (static_cast<uint32_t>(((w.col >> 24) & 255) * 0.8f) << 24);
+                    dl->_VtxWritePtr[j] = w;
+                }
+                for (int j = 0; j < nI; ++j)
+                    dl->_IdxWritePtr[j] = static_cast<ImDrawIdx>(is[j] - splitVertex + base);
+                dl->_VtxWritePtr += nV;
+                dl->_IdxWritePtr += nI;
+                dl->_VtxCurrentIdx += nV;
+            }
+        }
+        // 3. Static, only inside the card's own shape and see-through: a thin veil of speckle
+        //    everywhere, heavier in a few bands that jump around, so the card shows through.
+        const float cTop = squash ? midY - (bottom - top) * k * 0.5f : top, cBottom = squash ? midY + (bottom - top) * k * 0.5f : bottom;
+        const float sx = squash ? 0.0f : bandShift[0] * 0.0f; // (the static stays with the card's frame, the content slides under it)
+        const ImVec2 ca(left + sx, cTop), cb(right + sx, cBottom);
+        const float veil = squash ? 0.35f : 0.12f + 0.2f * fade;
+        // Flashes: white when the card opens, a pale one when the tear starts.
+        const float flashOpen = squash ? std::max(0.0f, 1.0f - (fxT - kSpark) / 0.035f) : 0.0f;
+        const float flashTear = squash ? 0.0f : std::max(0.0f, 1.0f - (fxT - kSquash) / 0.035f);
+        if (flashOpen + flashTear > 0.0f)
+            dl->AddRectFilled(ca, cb, U32(col::Text, 0.7f * flashOpen + 0.4f * flashTear), 20.0f);
+        DrawTiled(dl, ui.texNoise, ca, cb, 128.0f, U32(col::Text, veil), 20.0f, ImVec2(rnd(), rnd()));
+        const int heavyBands = squash ? 2 : 4;
+        for (int i = 0; i < heavyBands; ++i) {
+            const float bh = 10.0f + rnd() * 34.0f;
+            const float by = ca.y + rnd() * std::max(1.0f, cb.y - ca.y - bh);
+            dl->PushClipRect(ImVec2(ca.x, by), ImVec2(cb.x, std::min(by + bh, cb.y)), true);
+            DrawTiled(dl, ui.texNoise, ca, cb, 64.0f, U32(col::Text, 0.75f * (0.4f + 0.6f * fade)), 20.0f, ImVec2(rnd(), rnd()));
+            dl->PopClipRect();
+        }
+        for (float y = ca.y + 2.0f; y < cb.y; y += 6.0f) // scanlines, light
+            dl->AddRectFilled(ImVec2(ca.x + 6, y), ImVec2(cb.x - 6, std::min(y + 2.0f, cb.y)), U32(ImVec4(0, 0, 0, 1), 0.2f));
+        // Thin bars of color riding the card and a few glitch blocks, new every frame.
+        const float spanH = std::max(24.0f, cBottom - cTop);
+        const ImVec4* barColors[3] = { &col::Warn, &col::Good, &kIce };
+        for (int i = 0; i < 5; ++i) {
+            const float y = cTop + rnd() * (spanH - 12.0f);
+            const float bx = (rnd() - 0.5f) * 2.0f * tearDx; // bars overshoot the card's sides a little
+            dl->AddRectFilled(ImVec2(left + 4 + bx, y), ImVec2(right - 4 + bx, y + (i % 3 == 0 ? 10.0f : i % 3 == 1 ? 6.0f : 3.0f)),
+                U32(*barColors[i % 3], 0.95f));
+        }
+        for (int i = 0; i < 8; ++i) {
+            const float bw = 30.0f + rnd() * 120.0f, bh = 6.0f + rnd() * 18.0f;
+            const float x = left + rnd() * (right - left - bw), y = cTop + rnd() * std::max(1.0f, spanH - bh);
+            dl->AddRectFilled(ImVec2(x, y), ImVec2(x + bw, y + bh), U32(i % 3 == 0 ? col::Warn : i % 3 == 1 ? col::Good : col::Accent2, 0.75f * fade + 0.15f));
+        }
+    }    for (int hand = 0; hand < 2; ++hand) { // each hand's pointer, as on the watch
         if (!view.cursorOn[hand])
             continue;
         const ImVec2 c(origin.x + view.cursor[hand].x, origin.y + view.cursor[hand].y);
