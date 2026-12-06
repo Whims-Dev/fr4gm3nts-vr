@@ -1,6 +1,7 @@
 // --vrview: a desktop window mirroring the headset (SteamVR's own VR View stays black with our headset).
 
 #include "panel.h"
+#include "notify.h"
 
 namespace panel {
 
@@ -10,11 +11,18 @@ namespace panel {
 // those. It costs only its own swap chain, and only while it is open.
 
 constexpr wchar_t kVrViewClass[] = L"FragmentsVRView";
-static int g_viewMode = 2; // 0 left, 1 right, 2 both
+static int g_viewMode = 3; // 0 left, 1 right, 2 both, 3 steadycam
 
 const char kVrViewShader[] = R"(
-cbuffer C : register(b0) { float4 rect; };
+cbuffer C : register(b0)
+{
+    float4 rect;           // eye modes: the part of the eye image to show
+    float4 eyeRows[6];     // steadycam: camera -> left eye rotation (rows 0-2), right eye (3-5)
+    float4 eyeTan[2];      // each eye's image edges as tangents: left, right, top, bottom (top < 0)
+    float4 view;           // steadycam: tan of half the view's width, height
+};
 Texture2D tex : register(t0);
+Texture2D texRight : register(t1);
 SamplerState smp : register(s0);
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID)
@@ -25,6 +33,32 @@ V vs(uint id : SV_VertexID)
     return o;
 }
 float4 ps(V i) : SV_Target { return float4(tex.Sample(smp, rect.xy + i.uv * rect.zw).rgb, 1); }
+
+// Where a view direction (eye space: x right, y up, -z ahead) lands in an eye's image, and how
+// far inside its edges it is (0 outside, fading to 1 just inside).
+float2 Project(float3 d, float4 t, out float weight)
+{
+    weight = 0;
+    if (d.z > -1e-4)
+        return float2(0, 0);
+    const float2 tanXY = float2(d.x / -d.z, d.y / d.z); // (right, down)
+    const float2 uv = (tanXY - t.xz) / (t.yw - t.xz);
+    const float2 edge = min(uv, 1 - uv);
+    weight = saturate(min(edge.x, edge.y) / 0.03);
+    return uv;
+}
+float4 psSteady(V i) : SV_Target
+{
+    const float2 ndc = i.uv * 2 - 1;
+    const float3 dc = float3(ndc.x * view.x, -ndc.y * view.y, -1);
+    float wl, wr;
+    const float3 dl = float3(dot(eyeRows[0].xyz, dc), dot(eyeRows[1].xyz, dc), dot(eyeRows[2].xyz, dc));
+    const float3 dr = float3(dot(eyeRows[3].xyz, dc), dot(eyeRows[4].xyz, dc), dot(eyeRows[5].xyz, dc));
+    const float2 uvl = Project(dl, eyeTan[0], wl), uvr = Project(dr, eyeTan[1], wr);
+    // the left eye's picture, filled in from the right eye where the left doesn't reach
+    const float3 l = tex.SampleLevel(smp, uvl, 0).rgb, r = texRight.SampleLevel(smp, uvr, 0).rgb;
+    return float4(l * wl + r * wr * (1 - wl), 1);
+}
 )";
 
 static LRESULT CALLBACK VrViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -33,6 +67,7 @@ static LRESULT CALLBACK VrViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 'L') g_viewMode = 0;
         if (wp == 'R') g_viewMode = 1;
         if (wp == 'B') g_viewMode = 2;
+        if (wp == 'S') g_viewMode = 3;
     }
     if (msg == WM_DESTROY) {
         PostQuitMessage(0);
@@ -53,10 +88,13 @@ int RunVrView(HINSTANCE inst)
         return 1;
     }
 
-    WNDCLASSEXW wc{ sizeof(wc), CS_CLASSDC, VrViewProc, 0, 0, inst, nullptr, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr,
-        kVrViewClass, nullptr };
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // (for the icon)
+    const std::filesystem::path iconFile = ExeDir() / "fvr_settings_icon.png";
+    HICON bigIcon = notify::IconFromPng(iconFile, false), smallIcon = notify::IconFromPng(iconFile, true);
+    WNDCLASSEXW wc{ sizeof(wc), CS_CLASSDC, VrViewProc, 0, 0, inst, bigIcon, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr,
+        kVrViewClass, smallIcon };
     RegisterClassExW(&wc);
-    HWND hwnd = CreateWindowW(kVrViewClass, L"FragmentsVR View   (B both eyes \xb7 L left \xb7 R right)", WS_OVERLAPPEDWINDOW,
+    HWND hwnd = CreateWindowW(kVrViewClass, L"FragmentsVR View   (S steady \xb7 B both eyes \xb7 L left \xb7 R right)", WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720, nullptr, nullptr, inst, nullptr);
 
     DXGI_SWAP_CHAIN_DESC sd{};
@@ -83,10 +121,24 @@ int RunVrView(HINSTANCE inst)
         return 1;
     }
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11PixelShader> ps, psSteady;
     device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs);
     device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps);
-    D3D11_BUFFER_DESC bd{ 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE };
+    ComPtr<ID3DBlob> pssb;
+    D3DCompile(kVrViewShader, sizeof(kVrViewShader) - 1, nullptr, nullptr, nullptr, "psSteady", "ps_5_0", 0, 0, &pssb, &errors);
+    if (!pssb) {
+        Log("vr view steady shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        return 1;
+    }
+    device->CreatePixelShader(pssb->GetBufferPointer(), pssb->GetBufferSize(), nullptr, &psSteady);
+    struct Constants
+    {
+        float rect[4];
+        float eyeRows[6][4];
+        float eyeTan[2][4];
+        float view[4];
+    };
+    D3D11_BUFFER_DESC bd{ sizeof(Constants), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE };
     ComPtr<ID3D11Buffer> cb;
     device->CreateBuffer(&bd, nullptr, &cb);
     D3D11_SAMPLER_DESC smp{};
@@ -101,6 +153,12 @@ int RunVrView(HINSTANCE inst)
     bool srgb = false;
     ComPtr<ID3D11RenderTargetView> rtv;
     UINT rtvW = 0, rtvH = 0;
+    // Steadycam: a camera that follows the head slowly (smoothed turning and tilt).
+    vr::HmdMatrix34_t camera{};
+    bool haveCamera = false;
+    LARGE_INTEGER freq, lastTick;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&lastTick);
     bool running = true;
     while (running) {
         MSG msg;
@@ -169,8 +227,52 @@ int RunVrView(HINSTANCE inst)
             static_cast<ID3D11Texture2D*>(res.Get())->GetDesc(&td);
             const float texAspect = static_cast<float>(td.Width) / td.Height;
 
+            LARGE_INTEGER tick;
+            QueryPerformanceCounter(&tick);
+            const float dt = std::clamp(static_cast<float>(tick.QuadPart - lastTick.QuadPart) / freq.QuadPart, 0.0f, 0.25f);
+            lastTick = tick;
+            if (g_viewMode == 3) {
+                // The head pose of the frame being mirrored (the one the game last rendered for).
+                vr::TrackedDevicePose_t poses[1];
+                if (vr::VRCompositor()->GetLastPoses(poses, 1, nullptr, 0) != vr::VRCompositorError_None || !poses[0].bPoseIsValid)
+                    vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, 1);
+                const vr::HmdMatrix34_t head = poses[0].mDeviceToAbsoluteTracking;
+                // Turn toward the head with a ~0.3 s lag: small shakes are smoothed away, turns follow.
+                camera = haveCamera ? Blend(camera, head, 1.0f - std::exp(-dt / 0.3f), 0.0f) : head;
+                haveCamera = true;
+                // Its whole smoothed turn, tilt included (the head's roll follows with the same lag).
+                float C[3][3]; // camera -> world
+                for (int r = 0; r < 3; ++r)
+                    for (int col = 0; col < 3; ++col)
+                        C[r][col] = camera.m[r][col];
+                Constants k{};
+                for (int eye = 0; eye < 2; ++eye) {
+                    const vr::HmdMatrix34_t eyeWorld = Mul(head, vr::VRSystem()->GetEyeToHeadTransform(static_cast<vr::EVREye>(eye)));
+                    for (int r = 0; r < 3; ++r) // (eye rotation)^T * C
+                        for (int col = 0; col < 3; ++col)
+                            k.eyeRows[eye * 3 + r][col] = eyeWorld.m[0][r] * C[0][col] + eyeWorld.m[1][r] * C[1][col] + eyeWorld.m[2][r] * C[2][col];
+                    vr::VRSystem()->GetProjectionRaw(static_cast<vr::EVREye>(eye), &k.eyeTan[eye][0], &k.eyeTan[eye][1], &k.eyeTan[eye][2],
+                        &k.eyeTan[eye][3]);
+                }
+                k.view[0] = 0.9f; // ~84 degrees across
+                k.view[1] = k.view[0] * static_cast<float>(h) / static_cast<float>(w);
+                D3D11_MAPPED_SUBRESOURCE m;
+                if (SUCCEEDED(context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    memcpy(m.pData, &k, sizeof(k));
+                    context->Unmap(cb.Get(), 0);
+                }
+                D3D11_VIEWPORT vp{ 0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1 };
+                context->RSSetViewports(1, &vp);
+                context->PSSetShader(psSteady.Get(), nullptr, 0);
+                ID3D11ShaderResourceView* both[2] = { mirror[0], mirror[1] };
+                context->PSSetShaderResources(0, 2, both);
+                context->Draw(3, 0);
+                ID3D11ShaderResourceView* none2[2] = {};
+                context->PSSetShaderResources(0, 2, none2);
+            } else
+                haveCamera = false; // (start from the head again next time)
             const int first = g_viewMode == 1 ? 1 : 0, count = g_viewMode == 2 ? 2 : 1;
-            for (int i = 0; i < count; ++i) {
+            for (int i = 0; i < count && g_viewMode != 3; ++i) {
                 const int eye = first + i;
                 const float vpW = static_cast<float>(w) / count, vpH = static_cast<float>(h);
                 // Show the middle of each eye (the edges are mostly lens periphery), cropped to fit.
@@ -181,8 +283,8 @@ int RunVrView(HINSTANCE inst)
                 }
                 D3D11_MAPPED_SUBRESOURCE m;
                 if (SUCCEEDED(context->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-                    const float rect[4] = { 0.5f - fw * 0.5f, 0.5f - fh * 0.5f, fw, fh };
-                    memcpy(m.pData, rect, sizeof(rect));
+                    Constants k{ { 0.5f - fw * 0.5f, 0.5f - fh * 0.5f, fw, fh } };
+                    memcpy(m.pData, &k, sizeof(k));
                     context->Unmap(cb.Get(), 0);
                 }
                 D3D11_VIEWPORT vp{ vpW * i, 0, vpW, vpH, 0, 1 };
@@ -203,6 +305,10 @@ int RunVrView(HINSTANCE inst)
             vr::VRCompositor()->ReleaseMirrorTextureD3D11(m);
     }
     vr::VR_Shutdown();
+    if (bigIcon)
+        DestroyIcon(bigIcon);
+    if (smallIcon)
+        DestroyIcon(smallIcon);
     return 0;
 }
 

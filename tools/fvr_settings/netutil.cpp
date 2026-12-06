@@ -27,7 +27,8 @@ std::wstring Widen(const std::string& s)
 }
 
 // GET a URL. The body goes to `sink` in pieces; `total` is the Content-Length when the server says (else 0).
-bool HttpGet(const std::string& url, const std::function<bool(const char*, size_t, uint64_t total)>& sink, std::string& error)
+bool HttpGet(const std::string& url, const std::function<bool(const char*, size_t, uint64_t total)>& sink, std::string& error,
+    const wchar_t* agent, const wchar_t* headers)
 {
     std::wstring wurl = Widen(url);
     URL_COMPONENTS uc{ sizeof uc };
@@ -40,7 +41,7 @@ bool HttpGet(const std::string& url, const std::function<bool(const char*, size_
         error = "Bad address";
         return false;
     }
-    HINTERNET ses = WinHttpOpen(L"FragmentsVR-Updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    HINTERNET ses = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
     if (!ses) {
         error = "Could not start the connection";
         return false;
@@ -51,8 +52,7 @@ bool HttpGet(const std::string& url, const std::function<bool(const char*, size_
                                              uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;
     bool ok = false;
     if (req) {
-        const wchar_t* hdr = L"Accept: application/vnd.github+json\r\n";
-        if (WinHttpSendRequest(req, hdr, (DWORD)-1, nullptr, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
+        if (WinHttpSendRequest(req, headers, (DWORD)-1, nullptr, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
             DWORD status = 0, sz = sizeof status;
             WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, WINHTTP_NO_HEADER_INDEX);
             if (status != 200) {
@@ -114,8 +114,30 @@ std::string JsonString(const std::string& json, const std::string& key, size_t f
                     else if (c == 't') out += ' ';
                     else if (c == 'u' && q + 4 < json.size()) {
                         unsigned cp = (unsigned)strtoul(json.substr(q + 1, 4).c_str(), nullptr, 16);
-                        out += cp < 0x80 ? std::string(1, (char)cp) : std::string("?");
                         q += 4;
+                        // A surrogate pair (🎵) is one character.
+                        if (cp >= 0xD800 && cp < 0xDC00 && q + 6 < json.size() && json[q + 1] == '\\' && json[q + 2] == 'u') {
+                            const unsigned lo = (unsigned)strtoul(json.substr(q + 3, 4).c_str(), nullptr, 16);
+                            if (lo >= 0xDC00 && lo < 0xE000) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                q += 6;
+                            }
+                        }
+                        if (cp < 0x80) {
+                            out += (char)cp;
+                        } else if (cp < 0x800) {
+                            out += (char)(0xC0 | (cp >> 6));
+                            out += (char)(0x80 | (cp & 0x3F));
+                        } else if (cp < 0x10000) {
+                            out += (char)(0xE0 | (cp >> 12));
+                            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                            out += (char)(0x80 | (cp & 0x3F));
+                        } else {
+                            out += (char)(0xF0 | (cp >> 18));
+                            out += (char)(0x80 | ((cp >> 12) & 0x3F));
+                            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                            out += (char)(0x80 | (cp & 0x3F));
+                        }
                     } else out += c;
                 } else {
                     out += json[q];

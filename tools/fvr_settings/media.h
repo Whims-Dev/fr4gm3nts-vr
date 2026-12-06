@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -14,17 +15,39 @@
 
 namespace media {
 
+// The cover, cropped square and scaled to kArtSize, RGBA (0xAABBGGRR).
+constexpr int kArtSize = 128;
+struct Art
+{
+    std::vector<uint32_t> pixels; // kArtSize * kArtSize
+};
+
+// Seconds on a steady clock (what NowPlaying::positionAt is measured in).
+double SteadyNow();
+
 struct NowPlaying
 {
     bool available = false;         // some app has a media session
-    std::string title, artist, app; // app: "Spotify", "Chrome"...
+    std::string title, artist, album, app; // app: "Spotify", "Chrome"...
     bool playing = false;
     bool canPrevious = false, canNext = false, canPlayPause = false;
+    // Where the song is: `position` seconds at SteadyNow() == positionAt, moving on while playing.
+    // duration 0 = the app doesn't say (some browsers).
+    double position = 0, positionAt = 0, duration = 0;
+    bool canSeek = false;
+    std::shared_ptr<const Art> art; // null = no cover
 
+    double PositionNow(double steadyNow) const
+    {
+        double p = playing ? position + (steadyNow - positionAt) : position;
+        if (duration > 0 && p > duration)
+            p = duration;
+        return p < 0 ? 0 : p;
+    }
     bool operator==(const NowPlaying&) const = default;
 };
 
-enum class Command { Previous, PlayPause, Next };
+enum class Command { Previous, PlayPause, Next, Seek };
 
 class Player
 {
@@ -35,7 +58,7 @@ public:
 
     NowPlaying Get() const;
     uint64_t Version() const { return m_version; } // bumps whenever Get() changes
-    void Send(Command c);
+    void Send(Command c, double seconds = 0); // seconds: for Seek
 
     // For screenshots: fixed content, no thread.
     void SetDemo(const NowPlaying& np);
@@ -47,7 +70,7 @@ private:
     void Run();
     mutable std::mutex m_mutex;
     NowPlaying m_now;
-    std::vector<Command> m_commands;
+    std::vector<std::pair<Command, double>> m_commands;
     std::atomic<uint64_t> m_version{ 1 };
     std::atomic<bool> m_stop{ false };
     std::thread m_thread;

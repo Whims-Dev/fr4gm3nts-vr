@@ -75,6 +75,17 @@ void LoadLogo(ID3D11Device* device, Ui& ui)
     ui.texNoise = noise ? reinterpret_cast<ImTextureID>(noise.Get()) : 0;
 }
 
+void SetMediaArt(ID3D11Device* device, Ui& ui, const std::shared_ptr<const media::Art>& art)
+{
+    static ComPtr<ID3D11ShaderResourceView> keep; // one cover at a time (64 KB)
+    static std::shared_ptr<const media::Art> shown; // held, so a new cover can't reuse its address
+    if (art == shown)
+        return;
+    shown = art;
+    keep = art && device ? MakeTexture(device, media::kArtSize, media::kArtSize, art->pixels) : nullptr;
+    ui.texArt = keep ? reinterpret_cast<ImTextureID>(keep.Get()) : 0;
+}
+
 static ID3D11DeviceContext* g_tileContext = nullptr;
 static ComPtr<ID3D11SamplerState> g_wrapSampler;
 

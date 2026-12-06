@@ -144,6 +144,7 @@ private:
     XrSpace m_baseSpace = XR_NULL_HANDLE;
     XrSpace m_viewSpace = XR_NULL_HANDLE;
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
+    bool m_lite = false; // drawing small because the system menu has focus (see RenderFrame)
     bool m_sessionRunning = false;
     bool m_exit = false;
     std::atomic<bool> m_updateNow{ false }; // a required app update arrived (network thread -> Run)
@@ -831,6 +832,16 @@ void App::RenderFrame()
     XrCompositionLayerProjection layer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
     std::array<XrCompositionLayerProjectionView, 2> projViews{};
 
+    // The Quest menu (or another system panel) in front of us: the session is VISIBLE, not
+    // FOCUSED. Our picture only shows dimmed behind it, so draw it at half size each way (a
+    // quarter of the pixels) and skip the compositor's extra filtering, leaving the GPU to the
+    // menu, which otherwise stutters (2026-12-06: 28-80 fps with us at full size).
+    const bool lite = m_state != XR_SESSION_STATE_FOCUSED;
+    if (lite != m_lite) {
+        m_lite = lite;
+        LOGI("%s", lite ? "not focused (system menu open): drawing at half size" : "focused: drawing at full size");
+    }
+
     if (fs.shouldRender) {
         // Searching: deep blue. Connected, waiting for picture: deep teal. A new app arriving
         // from the PC: deep purple.
@@ -858,7 +869,8 @@ void App::RenderFrame()
             XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
             wi.timeout = XR_INFINITE_DURATION;
             xrWaitSwapchainImage(sc.handle, &wi);
-            m_renderer.DrawEye(sc.images[index].image, sc.width, sc.height, eye, m_haveVideo,
+            const int32_t drawW = lite ? sc.width / 2 : sc.width, drawH = lite ? sc.height / 2 : sc.height;
+            m_renderer.DrawEye(sc.images[index].image, drawW, drawH, eye, m_haveVideo,
                 idle, m_swapchainFormat == kGlSrgb8Alpha8,
                 frameFov[eye], static_cast<int>(m_decoder.Width()),
                 static_cast<int>(m_decoder.Height()), look);
@@ -895,7 +907,7 @@ void App::RenderFrame()
                 pv.fov = views[eye].fov;
             }
             pv.subImage.swapchain = sc.handle;
-            pv.subImage.imageRect = { { 0, 0 }, { sc.width, sc.height } };
+            pv.subImage.imageRect = { { 0, 0 }, { drawW, drawH } };
         }
         layer.space = m_baseSpace;
         layer.viewCount = 2;
@@ -905,7 +917,7 @@ void App::RenderFrame()
         static XrCompositionLayerSettingsFB settings{ XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB };
         settings.layerFlags = (m_compositorFilter >= 2 ? XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB : 0) |
                               (m_compositorFilter >= 1 ? XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB : 0);
-        if (m_hasLayerSettings && m_haveVideo && settings.layerFlags)
+        if (m_hasLayerSettings && m_haveVideo && settings.layerFlags && !lite)
             layer.next = &settings;
         if (headValid || m_haveVideo)
             layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));

@@ -73,6 +73,9 @@ static void FillDemo(DriverLink& link, int step)
 }
 
 bool g_shotNoWatch = false, g_shotNoMedia = false, g_shotStats = false; // --no-watch, --no-media, --stats
+int g_shotWatchButtons = 0; // --watch-buttons N: add-on round buttons beside the performance button
+bool g_shotMediaCard = false; // --media-card
+bool g_shotLyrics = false, g_shotNoArt = false; // --lyrics: the Lyrics switch on with sample lines; --no-art: no cover
 bool g_shotFloating = false; // --floating: cards as popped out
 std::string g_shotPress;     // --press <id>: press add-ons' button <id> (after --wrist-replay)
 int g_shotHover = -1;                               // --hover N: a watch button as if touched
@@ -166,16 +169,62 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         addonHost.FillDemo();
     else
         addonHost.Start(ExeDir() / "addons");
+    if (demo && g_shotWatchButtons > 0 && !addonHost.List().empty())
+        for (int i = 0; i < g_shotWatchButtons; ++i)
+            addonHost.List().front()->buttons.push_back({ "b" + std::to_string(i), "@slimevr" });
     ui.addons = &addonHost;
     Offscreen hudTexture;
     hudTexture.Create(device.Get(), kHudWidth, kHudHeight);
     // The watch, with fixed sample content (--no-watch: without it; --no-media: nothing playing).
     ui.wrist.watch = !g_shotNoWatch;
-    ui.watch.time = "21:55";
+    ui.watch.time = std::getenv("FVR_SHOT_CLOCK") ? std::getenv("FVR_SHOT_CLOCK") : "21:55"; // e.g. "12:11 PM"
     ui.watch.date = "29/11/2026 Sunday";
     ui.watch.session = "2h 14m";
     if (!g_shotNoMedia)
-        ui.watch.media = { true, "Let Me In", "Snowmine", "Spotify", true, true, true, true };
+    {
+        media::NowPlaying& m = ui.watch.media;
+        m.available = true;
+        m.title = "Let Me In";
+        m.artist = "Snowmine";
+        m.app = "Spotify";
+        m.playing = m.canPrevious = m.canNext = m.canPlayPause = true;
+        m.duration = 214;
+        m.position = std::getenv("FVR_SHOT_POS") ? std::atof(std::getenv("FVR_SHOT_POS")) : 83; // seconds into the song
+        m.positionAt = media::SteadyNow();
+        m.canSeek = true;
+        if (!g_shotNoArt) { // a made-up cover: a pink-to-periwinkle sky with a pale sun
+            auto art = std::make_shared<media::Art>();
+            art->pixels.resize(media::kArtSize * media::kArtSize);
+            for (int y = 0; y < media::kArtSize; ++y)
+                for (int x = 0; x < media::kArtSize; ++x) {
+                    const float t = y / float(media::kArtSize - 1);
+                    const float d = std::hypot(x - 84.0f, y - 50.0f);
+                    float r = 255 * (1 - t) + 143 * t, g = 61 * (1 - t) + 155 * t, b = 127 * (1 - t) + 255 * t;
+                    if (d < 26) r = 216, g = 219, b = 240;
+                    if (y > 96) r *= 0.25f, g *= 0.2f, b *= 0.35f;
+                    art->pixels[y * media::kArtSize + x] =
+                        0xFF000000u | (uint32_t(b) << 16) | (uint32_t(g) << 8) | uint32_t(r);
+                }
+            m.art = art;
+            SetMediaArt(device.Get(), ui, m.art);
+        }
+        if (g_shotLyrics) { // sample lines (not a real song's)
+            ui.wrist.lyrics = true;
+            auto r = std::make_shared<lyrics::Result>();
+            r->found = true;
+            r->lines = { { 70, "Counting all the lights along the river" }, { 78, "Every window singing back to me" },
+                { 86, "Hold the door, the night is getting colder" }, { 92, "Leave a little light on in the hallway" }, { 99, "" } };
+            r->key = "demo";
+            ui.watch.lyrics = r;
+            // FVR_SHOT_SLIDE=<seconds>: caught that far into sliding from line 0 to line 1.
+            if (const char* slide = std::getenv("FVR_SHOT_SLIDE")) {
+                ui.lyricKey = r->key;
+                ui.lyricPrev = 0;
+                ui.lyricLine = 1;
+                ui.lyricChangedAt = media::SteadyNow() - std::atof(slide);
+            }
+        }
+    }
     // Headset and five trackers: what shows today (controllers need the DUMP grant).
     ui.watch.batteries = { { 0, 0.73f, false }, { 3, 0.86f, false }, { 3, 0.88f, false }, { 3, 0.89f, false }, { 3, 0.18f, false },
         { 3, 0.52f, true } };
@@ -196,6 +245,16 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         from = comma + 1;
     }
     ui.wrist.cards[kCardStats].open = g_shotStats;
+    ui.wrist.cards[kCardMedia].open = g_shotMediaCard; // --media-card: Now playing open (out_media.png)
+    if (const char* pop = std::getenv("FVR_SHOT_POP")) // caught that many seconds into popping off the watch
+        for (double& at : g_cardPopAt)
+            at = media::SteadyNow() - std::atof(pop);
+    if (const char* back = std::getenv("FVR_SHOT_RETURN")) // that many seconds into flying back to the watch
+        for (double& at : g_cardReturnAt)
+            at = media::SteadyNow() - std::atof(back);
+    if (const char* off = std::getenv("FVR_SHOT_CLOSE")) // that many seconds into switching off
+        for (double& at : g_cardCloseAt)
+            at = media::SteadyNow() - std::atof(off);
     for (int s = 0; s < kPanelSlots; ++s)
         ui.wrist.cards[kCardAddon + s].open = addonHost.PanelAt(s).panel != nullptr;
     for (WristSettings::Card& c : ui.wrist.cards)
@@ -270,7 +329,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (!ui.wrist.cards[k].open)
             continue;
         std::filesystem::path cardOut = out;
-        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
         ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
     }
     link.Stop();

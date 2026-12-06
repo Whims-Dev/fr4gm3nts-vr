@@ -114,6 +114,7 @@ static void WristCard(Ui& ui, float width)
         fresh.watch = w.watch;
         fresh.media = w.media;
         fresh.batteries = w.batteries;
+        fresh.lyrics = w.lyrics;
         fresh.lookToShow = w.lookToShow;
         std::copy(std::begin(w.cards), std::end(w.cards), std::begin(fresh.cards));
         w = fresh;
@@ -132,7 +133,7 @@ void DrawWatchPage(Ui& ui, float width)
 {
     WristSettings& w = ui.wrist;
     const WristSettings def;
-    const bool atDefaults = w.watch == def.watch && w.media == def.media && w.batteries == def.batteries && w.lookToShow == def.lookToShow &&
+    const bool atDefaults = w.watch == def.watch && w.media == def.media && w.batteries == def.batteries && w.lyrics == def.lyrics && w.lookToShow == def.lookToShow &&
                             w.hand == def.hand && w.size == def.size && w.preview == def.preview && !w.custom && w.along == def.along &&
                             w.up == def.up && w.side == def.side && w.tilt == def.tilt;
     if (PageTitleRow("Watch", "on your wrist", width, { { "Reset page", !atDefaults } }) == 0) {
@@ -149,14 +150,19 @@ void DrawWatchPage(Ui& ui, float width)
     ToggleRow("watch", "Watch", "Time and date on your wrist. Add-ons show under it.", &w.watch, true, true);
     ToggleRow("media", "Media",
         "What's playing on the PC (Spotify, browsers, anything in Windows' media controls), with previous, play/pause and "
-        "next. Point your other controller at a button and pull the trigger.",
+        "next, the cover and how far along the song is. Point your other controller at a button and pull the trigger; on the "
+        "progress bar, that jumps to that spot.",
         &w.media, w.watch, false);
+    ToggleRow("lyrics", "Lyrics",
+        "Timed lyrics under the song, line by line. They come from lrclib.net, an open lyrics site: when this is on, it is sent "
+        "each song's title, artist, album and length.",
+        &w.lyrics, w.watch && w.media, false);
     ToggleRow("batteries", "Batteries", "Headset, controllers and trackers that report their battery to SteamVR.", &w.batteries, w.watch, false);
     ToggleRow("look", "Only when you look at it",
         "Fades in as you turn your wrist toward you. Always shown while the SteamVR menu is open, so you can move it.", &w.lookToShow, true,
         false);
     EndCard();
-    if (before.watch != w.watch || before.media != w.media || before.batteries != w.batteries || before.lookToShow != w.lookToShow) {
+    if (before.watch != w.watch || before.media != w.media || before.batteries != w.batteries || before.lyrics != w.lyrics || before.lookToShow != w.lookToShow) {
         ++ui.wristVersion;
         if (ui.addons)
             SaveWrist(ui.addons->Folder(), w);

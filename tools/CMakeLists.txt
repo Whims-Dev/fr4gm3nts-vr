@@ -40,6 +40,7 @@ set(FVR_SETTINGS_SOURCES # see fvr_settings/panel.h for what each file holds
     fvr_settings/restart.cpp
     fvr_settings/addons.cpp
     fvr_settings/media.cpp
+    fvr_settings/lyrics.cpp
     fvr_settings/perf.cpp
     fvr_settings/updater.cpp
     fvr_settings/netutil.cpp

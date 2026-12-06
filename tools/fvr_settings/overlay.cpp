@@ -319,6 +319,9 @@ int RunOverlay()
     // Grabbing the wrist display (SteamVR menu open): the other hand's grip, from the driver.
     vr::HmdMatrix34_t grabOffset{};
     bool gripWasDown = false;
+    // Each hand's laser was on a popped-out card last frame: gripping then moves the card, never
+    // the watch (a card just popped out still floats right over the watch).
+    bool aimsAtFloatingCard[2] = {};
     const int watchPage = static_cast<int>(std::find_if(std::begin(kPages), std::end(kPages),
                                                [](const char* p) { return std::strcmp(p, "Watch") == 0; }) - std::begin(kPages));
     // The watch: what's playing (its own thread), the time, batteries.
@@ -326,6 +329,12 @@ int RunOverlay()
     player.log = [](const std::string& line) { Log("%s", line.c_str()); };
     player.Start();
     ui.player = &player;
+    // Lyrics (Watch page switch, off by default): its thread only starts once they're wanted.
+    lyrics::Fetcher lyricsFetch;
+    lyricsFetch.log = [](const std::string& line) { Log("%s", line.c_str()); };
+    bool lyricsStarted = false;
+    uint64_t lyricsSeen = 0;
+    long long mediaTick = -1; // the playing song's second + lyric line last drawn
     uint64_t mediaSeen = 0, watchVersion = 1, hudShownWatch = 0;
     const uint64_t sessionStart = SteamVrStartTime(); // the watch's "in VR" timer counts from here
     // The watch's cards (performance, people): each its own overlay and texture, above the
@@ -336,6 +345,10 @@ int RunOverlay()
         vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid;
         bool shown = false;
         uint64_t version = 1, shownVersion = 0;
+        uint64_t watchSeen = 0;   // Now playing: the watch content it last drew
+        vr::HmdMatrix34_t popFrom{}; // popping off the watch: where it started (it ends at its pose)
+        vr::HmdMatrix34_t returnFrom{}; // flying back to the watch: where it started, and its width
+        float returnWidth = 0;
         float placedTop = -1;     // attached: the watch card top it was placed for
         uint64_t placedFor = 0;   // ... and the wrist settings version
         bool placedFloating = false, moved = true;
@@ -354,11 +367,12 @@ int RunOverlay()
     } cardRt[kCardCount];
     for (int k = 0; k < kCardCount; ++k) {
         cardRt[k].texture.Create(device.Get(), kStatsWidth, kStatsHeight);
-        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : "FragmentsVR people", &cardRt[k].overlay);
+        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : "FragmentsVR people", &cardRt[k].overlay);
     }
     perf::Probe probe;
     uint64_t addonPanelSeen = 0;                     // add-on panel content, as last drawn
     struct { const addons::Addon* addon = nullptr; std::string id; } slotWas[kPanelSlots]; // to notice a panel opening
+    bool addonClosePending[kPanelSlots] = {}; // closed from the watch: tell the add-on once the turn-off has played
     auto lastBatteryPoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     float hudAlpha = -1; // faded in while you look at it (lookToShow)
     bool triggerWasDown[2] = {}, gripWasDownHand[2] = {};
@@ -587,7 +601,39 @@ int RunOverlay()
             if (player.Version() != mediaSeen) {
                 mediaSeen = player.Version();
                 ui.watch.media = player.Get();
+                SetMediaArt(device.Get(), ui, ui.watch.media.art);
                 ++watchVersion;
+            }
+            const media::NowPlaying& np = ui.watch.media;
+            if (ui.wrist.media && ui.wrist.lyrics && np.available && !np.title.empty()) {
+                if (!lyricsStarted) {
+                    lyricsFetch.Start();
+                    lyricsStarted = true;
+                }
+                lyricsFetch.Want(np.title, np.artist, np.album, np.duration);
+                if (lyricsFetch.Version() != lyricsSeen) {
+                    lyricsSeen = lyricsFetch.Version();
+                    ui.watch.lyrics = lyricsFetch.Get();
+                    ++watchVersion;
+                }
+            } else if (ui.watch.lyrics) {
+                ui.watch.lyrics = nullptr;
+                lyricsSeen = 0;
+                ++watchVersion;
+            }
+            if (media::SteadyNow() - ui.lyricChangedAt < kLyricSlideSeconds + 0.05)
+                ++watchVersion; // a lyric line is sliding: every frame
+            // While a song plays, redraw as its second (progress bar), lyric line or sung words change.
+            if (ui.wrist.media && np.available && np.playing && (np.duration > 0 || ui.watch.lyrics)) {
+                const double pos = np.PositionNow(media::SteadyNow());
+                // Lyrics with word timings: 8 times a second, for the words lighting up as they're sung.
+                const bool words = ui.wrist.lyrics && ui.watch.lyrics && ui.watch.lyrics->found && lyrics::HasWordTimings(*ui.watch.lyrics);
+                const int line = ui.wrist.lyrics && ui.watch.lyrics && ui.watch.lyrics->found ? lyrics::LineAt(*ui.watch.lyrics, pos + 0.25) : -1;
+                const long long tick = static_cast<long long>(pos * (words ? 8 : 1)) * 100000 + line;
+                if (tick != mediaTick) {
+                    mediaTick = tick;
+                    ++watchVersion;
+                }
             }
             if (now - lastBatteryPoll > std::chrono::seconds(2)) {
                 lastBatteryPoll = now;
@@ -655,7 +701,7 @@ int RunOverlay()
                 const float dx = O.m[0][3] - W.m[0][3], dy = O.m[1][3] - W.m[1][3], dz = O.m[2][3] - W.m[2][3];
                 const bool within = std::sqrt(dx * dx + dy * dy + dz * dz) < 0.18f;
                 const bool down = grip > 0.75f;
-                if (!ui.wristGrabbed && down && !gripWasDown && within) {
+                if (!ui.wristGrabbed && down && !gripWasDown && within && !aimsAtFloatingCard[right ? 0 : 1]) {
                     ui.wristGrabbed = true;
                     grabOffset = Mul(Inverse(O), W);
                     ++ui.wristVersion;
@@ -691,53 +737,59 @@ int RunOverlay()
             gripWasDown = false;
         }
 
+        // A card appearing in front of you: straight ahead (by where you face, not your head's
+        // tilt), 70 cm away and 25 cm below your eyes so it's out of your line of sight, upright
+        // and turned to face you; `side` metres to the right. (A card you last sent to the
+        // wrist opens there instead: that's remembered.)
+        auto placeInFront = [&](int card, float side) {
+            vr::TrackedDevicePose_t head{};
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &head, 1);
+            if (!head.bPoseIsValid)
+                return;
+            const vr::HmdMatrix34_t& E = head.mDeviceToAbsoluteTracking;
+            float fx = -E.m[0][2], fz = -E.m[2][2]; // where you face, flattened
+            const float len = std::sqrt(fx * fx + fz * fz);
+            if (len <= 0.1f)
+                return;
+            fx /= len;
+            fz /= len;
+            const float dist = 0.7f, below = 0.25f;
+            const float px = E.m[0][3] + fx * dist - fz * side, py = E.m[1][3] - below, pz = E.m[2][3] + fz * dist + fx * side;
+            // Its +Z (the side you see) points back at your eyes; +Y stays mostly up.
+            float zx = E.m[0][3] - px, zy = E.m[1][3] - py, zz = E.m[2][3] - pz;
+            const float zl = std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx /= zl, zy /= zl, zz /= zl;
+            float xx = zz, xz = -zx; // x = up x z, kept level
+            const float xl = std::sqrt(xx * xx + xz * xz);
+            xx /= xl, xz /= xl;
+            const float yx = zy * xz - 0 * zz, yy = zz * xx - zx * xz, yz = zx * 0 - zy * xx; // y = z x x
+            WristSettings::Card& c = ui.wrist.cards[card];
+            const float pose[3][4] = { { xx, yx, zx, px }, { 0, yy, zy, py }, { xz, yz, zz, pz } };
+            std::memcpy(c.pose, pose, sizeof(pose));
+            c.width = 0.42f;
+            c.floating = true;
+            cardRt[card].moved = true;
+            saveWrist();
+        };
         // ---- The wrist display and the watch's cards: fading in, the controllers' lasers,
         // trigger presses, and dragging / pushing / resizing popped-out cards.
         // The add-on panel card is open while some add-on has its panel open (panel.show).
         // One opening on the wrist puts the performance card away there (they share the spot).
         for (int slot = 0; slot < kPanelSlots; ++slot) {
             const int card = kCardAddon + slot;
+            if (addonClosePending[slot] && !CardClosing(card)) { // its turn-off has played: now close it for real
+                addonClosePending[slot] = false;
+                if (const addons::Host::SlotPanel was = addonHost.PanelAt(slot); was.panel)
+                    addonHost.ClosePanel(*was.addon, was.panel->id);
+            }
             const addons::Host::SlotPanel sp = addonHost.PanelAt(slot);
             const bool opened = sp.panel && (slotWas[slot].addon != sp.addon || slotWas[slot].id != sp.panel->id);
             slotWas[slot].addon = sp.addon;
             slotWas[slot].id = sp.panel ? sp.panel->id : std::string();
             ui.wrist.cards[card].open = sp.panel != nullptr;
-            if (opened && ui.wrist.cards[card].floating) {
-            // A panel opening appears in front of you: straight ahead (by where you face, not
-            // your head's tilt), 70 cm away and 25 cm below your eyes so it's out of your line
-            // of sight, upright and turned to face you. (If you last sent it to the wrist, it
-            // opens there instead: that's remembered.)
-            vr::TrackedDevicePose_t head{};
-            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &head, 1);
-            if (head.bPoseIsValid) {
-                const vr::HmdMatrix34_t& E = head.mDeviceToAbsoluteTracking;
-                float fx = -E.m[0][2], fz = -E.m[2][2]; // where you face, flattened
-                const float len = std::sqrt(fx * fx + fz * fz);
-                if (len > 0.1f) {
-                    fx /= len;
-                    fz /= len;
-                    const float dist = 0.7f, below = 0.25f;
-                    // Panels open side by side: the first ahead, the next to its right, then its left.
-                    const float side = slot == 0 ? 0.0f : slot == 1 ? 0.45f : -0.45f;
-                    const float px = E.m[0][3] + fx * dist - fz * side, py = E.m[1][3] - below, pz = E.m[2][3] + fz * dist + fx * side;
-                    // Its +Z (the side you see) points back at your eyes; +Y stays mostly up.
-                    float zx = E.m[0][3] - px, zy = E.m[1][3] - py, zz = E.m[2][3] - pz;
-                    const float zl = std::sqrt(zx * zx + zy * zy + zz * zz);
-                    zx /= zl, zy /= zl, zz /= zl;
-                    float xx = zz, xz = -zx; // x = up x z, kept level
-                    const float xl = std::sqrt(xx * xx + xz * xz);
-                    xx /= xl, xz /= xl;
-                    const float yx = zy * xz - 0 * zz, yy = zz * xx - zx * xz, yz = zx * 0 - zy * xx; // y = z x x
-                    WristSettings::Card& c = ui.wrist.cards[card];
-                    const float pose[3][4] = { { xx, yx, zx, px }, { 0, yy, zy, py }, { xz, yz, zz, pz } };
-                    std::memcpy(c.pose, pose, sizeof(pose));
-                    c.width = 0.42f;
-                    c.floating = true;
-                    cardRt[card].moved = true;
-                    saveWrist();
-                }
-            }
-        }
+            // Panels open side by side: the first ahead, the next to its right, then its left.
+            if (opened && ui.wrist.cards[card].floating)
+                placeInFront(card, slot == 0 ? 0.0f : slot == 1 ? 0.45f : -0.45f);
             if (opened && !ui.wrist.cards[card].floating && ui.wrist.cards[kCardStats].open && !ui.wrist.cards[kCardStats].floating) {
                 ui.wrist.cards[kCardStats].open = false;
                 saveWrist();
@@ -871,6 +923,8 @@ int RunOverlay()
                         hit[h] = { i, u, v, t };
                 }
             }
+            for (int h = 0; h < 2; ++h)
+                aimsAtFloatingCard[h] = hit[h].target >= 1 && ui.wrist.cards[hit[h].target - 1].floating;
             auto pointedBy = [&](int i) { // the hand pointing at target i (the nearer if both), or -1
                 int best = -1;
                 for (int h = 0; h < 2; ++h)
@@ -893,6 +947,7 @@ int RunOverlay()
             };
             int handButton[2] = { -1, -1 }; // the watch / card header button each hand is on
             int handAddon[2] = { -1, -1 };  // the add-on button each hand is on
+            int handMedia[2] = { -1, -1 };  // the Now playing card's media target each hand is on
             {
                 // The wrist display: only the hand not wearing it points there, so one dot.
                 const int h = pointedBy(0);
@@ -906,7 +961,7 @@ int RunOverlay()
                     ++watchVersion;
                 }
                 int hover = -1;
-                for (int b = 0; on && b < 4; ++b)
+                for (int b = 0; on && b < kWatchButtons; ++b)
                     if (inButton(ui.watchButtons[b], u, v, 5))
                         hover = b;
                 if (hover != ui.watchHover) {
@@ -940,9 +995,18 @@ int RunOverlay()
                         view.handHover[h] = hover;
                         ++cardRt[k].version;
                     }
+                    int mhover = -1; // the Now playing card's media buttons / bar
+                    for (int b = 0; on && hover < 0 && k == kCardMedia && b < kWatchButtons; ++b)
+                        if (inButton(view.media[b], u, v, 5))
+                            mhover = b;
+                    if (mhover != view.mediaHover[h]) {
+                        view.mediaHover[h] = mhover;
+                        ++cardRt[k].version;
+                    }
                     if (on) {
                         handButton[h] = hover;
-                        if (hover < 0 && k >= kCardAddon)
+                        handMedia[h] = mhover;
+                        if (hover < 0 && IsAddonCard(k))
                             handAddon[h] = findAddonButton(k, u, v);
                     }
                     if (hover >= 0)
@@ -951,7 +1015,7 @@ int RunOverlay()
                 view.hover = anyHover;
             }
             auto redrawPanels = [&] { // (add-on buttons live on the panel cards too)
-                for (int k = kCardAddon; k < kCardCount; ++k)
+                for (int k = kCardAddon; k < kCardAddon + kPanelSlots; ++k)
                     ++cardRt[k].version;
             };
             for (int h = 0; h < 2; ++h)
@@ -962,27 +1026,59 @@ int RunOverlay()
                 }
 
             // Opening a card on the wrist puts any other wrist card away (they share the spot).
-            auto closePanelCard = [&](int k) { // an add-on's own: closing it tells the add-on
-                if (const addons::Host::SlotPanel sp = addonHost.PanelAt(k - kCardAddon); sp.panel)
-                    addonHost.ClosePanel(*sp.addon, sp.panel->id);
+            // An add-on's own: closing it tells the add-on, once its turn-off has played (above).
+            auto closePanelCard = [&](int k) {
+                if (addonHost.PanelAt(k - kCardAddon).panel && !addonClosePending[k - kCardAddon]) {
+                    addonClosePending[k - kCardAddon] = true;
+                    g_cardCloseAt[k] = media::SteadyNow();
+                }
             };
             auto openCard = [&](int k, bool open) {
-                if (k >= kCardAddon) {
+                if (IsAddonCard(k)) {
                     if (!open)
                         closePanelCard(k);
                 } else {
+                    if (!open && ui.wrist.cards[k].open && cardRt[k].shown)
+                        g_cardCloseAt[k] = media::SteadyNow(); // switches off like an old TV
+                    if (open)
+                        g_cardCloseAt[k] = 0;
                     ui.wrist.cards[k].open = open;
                 }
                 if (open && !ui.wrist.cards[k].floating)
                     for (int j = 0; j < kCardCount; ++j)
                         if (j != k && !ui.wrist.cards[j].floating && ui.wrist.cards[j].open) {
-                            if (j >= kCardAddon)
+                            if (IsAddonCard(j)) {
                                 closePanelCard(j);
-                            else
+                            } else {
+                                if (cardRt[j].shown)
+                                    g_cardCloseAt[j] = media::SteadyNow();
                                 ui.wrist.cards[j].open = false;
+                            }
                         }
                 saveWrist();
                 ++watchVersion;
+            };
+
+            // A media button / the progress bar pressed, on the watch or the Now playing card:
+            // `bar` is the bar's rectangle and `u` the pointer, in the same pixels.
+            auto pressMedia = [&](int button, const ImVec4& bar, float u) {
+                static const char* const kNames[] = { "previous", "play/pause", "next", "performance", "progress bar", "now playing card" };
+                Log("watch: pressed %s", kNames[button]);
+                if (button == kWatchSeek) { // jump to where the pointer is on the bar
+                    media::NowPlaying& m = ui.watch.media;
+                    const double f = std::clamp((u - bar.x) / std::max(1.0f, bar.z - bar.x), 0.0f, 1.0f);
+                    if (ui.player && m.duration > 0) {
+                        ui.player->Send(media::Command::Seek, f * m.duration);
+                        m.position = f * m.duration; // show it right away; the real one follows
+                        m.positionAt = media::SteadyNow();
+                    }
+                } else if (button < 3 && ui.player) {
+                    ui.player->Send(button == 0 ? media::Command::Previous : button == 1 ? media::Command::PlayPause : media::Command::Next);
+                    if (button == 1) // show the new state right away; the real one follows
+                        ui.watch.media.playing = !ui.watch.media.playing;
+                }
+                ++watchVersion;
+                ++cardRt[kCardMedia].version;
             };
 
             // Trigger presses: each hand acts on what its own laser is on. While it's on one
@@ -993,7 +1089,7 @@ int RunOverlay()
                 const int i = hit[h].target;
                 const int button = handButton[h];
                 const bool onAddonButton = handAddon[h] >= 0;
-                if (i < 0 || (button < 0 && !onAddonButton))
+                if (i < 0 || (button < 0 && !onAddonButton && handMedia[h] < 0))
                     continue;
                 driver(h ? "hold 1 2" : "hold 0 2");
                 if (!pulled)
@@ -1007,15 +1103,27 @@ int RunOverlay()
                     pressedAt = now;
                     ++watchVersion;
                     redrawPanels();
+                } else if (handMedia[h] >= 0) { // on the Now playing card
+                    Ui::CardView& view = ui.cards[kCardMedia];
+                    pressMedia(handMedia[h], view.media[kWatchSeek], hit[h].u);
+                    view.mediaPress = handMedia[h];
+                    cardPressedAt = now;
                 } else if (i == 0) {
-                    static const char* const kNames[] = { "previous", "play/pause", "next", "performance" };
-                    Log("watch: pressed %s", kNames[button]);
                     if (button == 3) {
+                        Log("watch: pressed performance");
                         openCard(kCardStats, !ui.wrist.cards[kCardStats].open);
-                    } else if (ui.player) {
-                        ui.player->Send(button == 0 ? media::Command::Previous : button == 1 ? media::Command::PlayPause : media::Command::Next);
-                        if (button == 1) // show the new state right away; the real one follows
-                            ui.watch.media.playing = !ui.watch.media.playing;
+                    } else if (button == kWatchMediaCard) {
+                        Log("watch: pressed now playing card");
+                        WristSettings::Card& c = ui.wrist.cards[kCardMedia];
+                        if (c.open) {
+                            openCard(kCardMedia, false);
+                        } else {
+                            if (c.floating)
+                                placeInFront(kCardMedia, 0.0f); // in front of you, for reading the lyrics
+                            openCard(kCardMedia, true);
+                        }
+                    } else {
+                        pressMedia(button, ui.watchButtons[kWatchSeek], hit[h].u);
                     }
                     ui.watchPress = button;
                     pressedAt = now;
@@ -1023,7 +1131,7 @@ int RunOverlay()
                 } else {
                     const int k = i - 1;
                     WristSettings::Card& c = ui.wrist.cards[k];
-                    Log("watch: %s card: %s", k == kCardStats ? "performance" : "add-on",
+                    Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : "add-on",
                         button == 1 ? "closed" : c.floating ? "back on the wrist" : "popped out");
                     if (button == 1) {
                         openCard(k, false);
@@ -1034,11 +1142,20 @@ int RunOverlay()
                         const float shiftM = ((r.y + r.w) * 0.5f - kStatsHeight * 0.5f) * targets[i].widthM / kStatsWidth;
                         const vr::HmdMatrix34_t down = { { { 1, 0, 0, 0 }, { 0, 1, 0, -shiftM }, { 0, 0, 1, 0 } } };
                         const vr::HmdMatrix34_t placed = Mul(targets[i].world, down);
-                        std::memcpy(c.pose, placed.m, sizeof(c.pose));
+                        // It lifts off toward you (5 cm along its face), animated (g_cardPopAt).
+                        const vr::HmdMatrix34_t lift = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0.05f } } };
+                        const vr::HmdMatrix34_t lifted = Mul(placed, lift);
+                        std::memcpy(c.pose, lifted.m, sizeof(c.pose));
+                        cardRt[k].popFrom = placed;
+                        g_cardPopAt[k] = media::SteadyNow();
                         c.width = targets[i].widthM;
                         c.floating = true;
                         saveWrist();
-                    } else {
+                    } else { // back on the wrist: it flies there from where it is (g_cardReturnAt)
+                        std::memcpy(cardRt[k].returnFrom.m, c.pose, sizeof(c.pose));
+                        cardRt[k].returnWidth = c.width;
+                        g_cardReturnAt[k] = media::SteadyNow();
+                        g_cardPopAt[k] = 0;
                         c.floating = false;
                         openCard(k, true);
                     }
@@ -1054,8 +1171,8 @@ int RunOverlay()
                 redrawPanels();
             }
             for (int k = 0; k < kCardCount; ++k)
-                if (ui.cards[k].press >= 0 && now - cardPressedAt > std::chrono::milliseconds(250)) {
-                    ui.cards[k].press = -1;
+                if ((ui.cards[k].press >= 0 || ui.cards[k].mediaPress >= 0) && now - cardPressedAt > std::chrono::milliseconds(250)) {
+                    ui.cards[k].press = ui.cards[k].mediaPress = -1;
                     ++cardRt[k].version;
                 }
 
@@ -1063,7 +1180,7 @@ int RunOverlay()
             // (and games don't see that stick meanwhile).
             for (int h = 0; h < 2; ++h) {
                 const int card = hit[h].target - 1, slot = card - kCardAddon;
-                if (slot < 0 || !ui.wrist.cards[card].open || ui.addonScrollMax[slot] <= 0 || cardRt[card].holder == h || grip[h] > 0.4f)
+                if (!IsAddonCard(card) || !ui.wrist.cards[card].open || ui.addonScrollMax[slot] <= 0 || cardRt[card].holder == h || grip[h] > 0.4f)
                     continue;
                 driver(h ? "hold 1 1" : "hold 0 1");
                 const float s = std::fabs(stickY[h]) > 0.15f ? stickY[h] : 0.0f;
@@ -1105,6 +1222,8 @@ int RunOverlay()
                 gripWasDownHand[h] = grip[h] > 0.75f || (gripWasDownHand[h] && grip[h] > 0.4f);
                 const int i = hit[h].target;
                 if (!gripped || i < 1 || !ui.wrist.cards[i - 1].floating)
+                    continue;
+                if (ui.wristGrabbed && h == 1 - wearHand) // that hand is holding the watch
                     continue;
                 const int k = i - 1;
                 CardRuntime& rt = cardRt[k];
@@ -1236,6 +1355,18 @@ int RunOverlay()
         // The cards: shown, placed and measured only while open (and, on the wrist, while
         // the watch is in view).
         bool cardDirty[kCardCount] = {};
+        // The wearing hand's pose, for a card flying back to the watch (false: not tracked).
+        auto returnHand = [&](vr::HmdMatrix34_t& out) {
+            const vr::TrackedDeviceIndex_t hand = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
+                ui.wrist.hand > 0.5f ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+            vr::TrackedDevicePose_t all[vr::k_unMaxTrackedDeviceCount];
+            vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, SecondsToPhotons(), all, vr::k_unMaxTrackedDeviceCount);
+            if (hand >= vr::k_unMaxTrackedDeviceCount || !all[hand].bPoseIsValid)
+                return false;
+            out = all[hand].mDeviceToAbsoluteTracking;
+            return true;
+        };
+        vr::HmdMatrix34_t H{};
         // The inked outlines boil: a new drawing ~8 times a second while the watch is in view.
         const int inkFrame = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() / 125 % kInkFrames);
         if (inkFrame != g_inkFrame) {
@@ -1246,7 +1377,7 @@ int RunOverlay()
                 ++rt.version;
         }
         for (int k = 0; k < kCardCount; ++k)
-            if (g_cardAppearing[k]) // the turn-on effect plays at full frame rate
+            if (g_cardAppearing[k] || CardPopping(k) || CardReturning(k) || CardLanding(k) || CardClosing(k)) // effects play at full frame rate
                 ++cardRt[k].version;
         const bool panelsChanged = addonHost.HudVersion() != addonPanelSeen;
         addonPanelSeen = addonHost.HudVersion();
@@ -1255,13 +1386,17 @@ int RunOverlay()
             const WristSettings::Card& c = ui.wrist.cards[k];
             if (rt.overlay == vr::k_ulOverlayHandleInvalid)
                 continue;
-            const bool wanted = ui.wrist.watch && c.open && (c.floating || (hudShown && hudAlpha > 0.05f));
+            const bool wanted = ui.wrist.watch && (c.open || CardClosing(k)) && (c.floating || (hudShown && hudAlpha > 0.05f));
             if (wanted && k == kCardStats && probe.Update()) {
                 ui.perf = probe.Get();
                 ++rt.version;
             }
-            if (k >= kCardAddon && panelsChanged) // an add-on changed a panel
+            if (IsAddonCard(k) && panelsChanged) // an add-on changed a panel
                 ++rt.version;
+            if (k == kCardMedia && rt.watchSeen != watchVersion) { // Now playing shows what the watch does
+                rt.watchSeen = watchVersion;
+                ++rt.version;
+            }
             if (wanted) {
                 if (c.floating && rt.holder >= 0 && rt.scaler < 0) {
                     // Held in one hand: it rides the controller, so SteamVR moves it in lockstep
@@ -1273,16 +1408,44 @@ int RunOverlay()
                     rt.onHand = true;
                     rt.placedFloating = false;
                 } else if (c.floating) {
-                    if (rt.moved || !rt.placedFloating || rt.onHand) {
+                    const bool popping = CardPopping(k);
+                    if (rt.moved || !rt.placedFloating || rt.onHand || popping) {
                         rt.onHand = false;
                         vr::HmdMatrix34_t pose;
                         std::memcpy(pose.m, c.pose, sizeof(c.pose));
-                        vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width);
+                        float width = c.width;
+                        if (popping) { // lifting off the watch: out past its spot and back (ease out, a little overshoot), with a small swell
+                            const float s = static_cast<float>((media::SteadyNow() - g_cardPopAt[k]) / kPopTime);
+                            const float c1 = 2.2f, c3 = c1 + 1, e = 1 + c3 * (s - 1) * (s - 1) * (s - 1) + c1 * (s - 1) * (s - 1);
+                            for (int r = 0; r < 3; ++r)
+                                pose.m[r][3] = rt.popFrom.m[r][3] + (c.pose[r][3] - rt.popFrom.m[r][3]) * e;
+                            width *= 1.0f + 0.07f * std::sin(3.14159f * std::min(1.0f, s * 1.6f));
+                        }
+                        vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, width);
                         vr::VROverlay()->SetOverlayTransformAbsolute(rt.overlay, vr::TrackingUniverseStanding, &pose);
                         vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
                         rt.placedFloating = true;
-                        rt.moved = false;
+                        rt.moved = popping; // (popping: placed once more, exactly, when it ends)
                     }
+                } else if (CardReturning(k) && ui.hudCards[0].w > 0 && returnHand(H)) {
+                    // Flying back: from where it floated to its spot above the watch, following the
+                    // hand. It's still drawn in the middle of its image (the floating layout), so
+                    // aim that middle where the card's middle will be once it's on the wrist.
+                    const float widthTo = ui.wrist.size / 100.0f * kStatsWidth / kHudWidth;
+                    const float dropM = ui.cards[k].wristDrop * widthTo / kStatsWidth;
+                    const vr::HmdMatrix34_t down = { { { 1, 0, 0, 0 }, { 0, 1, 0, -dropM }, { 0, 0, 1, 0 } } };
+                    const vr::HmdMatrix34_t to = Mul(Mul(H, StatsOverlayTransform(ui.wrist, ui.hudCards[0].y)), down);
+                    const float s = static_cast<float>((media::SteadyNow() - g_cardReturnAt[k]) / kReturnTime);
+                    // A small pull back first, then quickening into the watch (ease in, back);
+                    // it turns to face the way it will sit over the whole flight (smooth).
+                    const float c1 = 1.4f, move = (c1 + 1) * s * s * s - c1 * s * s;
+                    const float turn = s * s * (3 - 2 * s);
+                    const vr::HmdMatrix34_t pose = Blend(rt.returnFrom, to, turn, move);
+                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, rt.returnWidth + (widthTo - rt.returnWidth) * turn);
+                    vr::VROverlay()->SetOverlayTransformAbsolute(rt.overlay, vr::TrackingUniverseStanding, &pose);
+                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f + (hudAlpha - 1.0f) * turn);
+                    rt.onHand = false;
+                    rt.placedFloating = true; // (so it's placed on the wrist when it lands)
                 } else {
                     // Just above the watch card (re-placed when the watch moves or resizes).
                     if (ui.hudCards[0].w > 0 &&

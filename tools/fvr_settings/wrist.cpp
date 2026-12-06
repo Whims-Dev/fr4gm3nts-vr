@@ -8,7 +8,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
 {
     WristSettings w;
     for (int k = kCardAddon; k < kCardCount; ++k)
-        w.cards[k].floating = true; // add-on panels open in front of you unless sent to the wrist
+        w.cards[k].floating = true; // add-on panels and Now playing open in front of you unless sent to the wrist
     std::ifstream f(folder / "wrist.ini");
     for (std::string line; std::getline(f, line);) {
         const size_t eq = line.find('=');
@@ -25,6 +25,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "watch") w.watch = v > 0.5f;
         else if (k == "media") w.media = v > 0.5f;
         else if (k == "batteries") w.batteries = v > 0.5f;
+        else if (k == "lyrics") w.lyrics = v > 0.5f;
         else if (k == "look_to_show") w.lookToShow = v > 0.5f;
         else if (k == "stats") w.cards[0].open = v > 0.5f; // (before cards had their own keys)
         else if (k.rfind("card", 0) == 0 && k.size() > 5 && k[4] >= '0' && k[4] - '0' < kCardCount) {
@@ -46,6 +47,12 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
                            &m[5], &m[6], &m[7], &m[8], &m[9], &m[10], &m[11]) == 12;
         }
     }
+    // Now playing has no place on the wrist (the watch shows the same player): one saved there
+    // starts closed, and opens in front of you.
+    if (!w.cards[kCardMedia].floating) {
+        w.cards[kCardMedia].floating = true;
+        w.cards[kCardMedia].open = false;
+    }
     return w;
 }
 
@@ -54,7 +61,7 @@ void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
     std::ofstream f(folder / "wrist.ini");
     f << "# FragmentsVR wrist display (set on the Add-ons page)\n"
       << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
-      << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries
+      << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries << "\nlyrics=" << w.lyrics
       << "\nlook_to_show=" << w.lookToShow << "\n";
     for (int i = 0; i < kCardCount; ++i) {
         const WristSettings::Card& c = w.cards[i];
@@ -92,6 +99,60 @@ vr::HmdMatrix34_t Inverse(const vr::HmdMatrix34_t& a)
             m.m[r][c] = a.m[c][r];
     for (int r = 0; r < 3; ++r)
         m.m[r][3] = -(m.m[r][0] * a.m[0][3] + m.m[r][1] * a.m[1][3] + m.m[r][2] * a.m[2][3]);
+    return m;
+}
+
+// Between two rigid transforms: the turn `turn` of the way (quaternion blend), the position `move`
+// of the way (may overshoot or undershoot 0..1, for eased motion).
+vr::HmdMatrix34_t Blend(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b, float turn, float move)
+{
+    auto toQuat = [](const vr::HmdMatrix34_t& m, float q[4]) { // w, x, y, z
+        const float tr = m.m[0][0] + m.m[1][1] + m.m[2][2];
+        if (tr > 0) {
+            const float s = std::sqrt(tr + 1.0f) * 2;
+            q[0] = 0.25f * s;
+            q[1] = (m.m[2][1] - m.m[1][2]) / s;
+            q[2] = (m.m[0][2] - m.m[2][0]) / s;
+            q[3] = (m.m[1][0] - m.m[0][1]) / s;
+        } else if (m.m[0][0] > m.m[1][1] && m.m[0][0] > m.m[2][2]) {
+            const float s = std::sqrt(1.0f + m.m[0][0] - m.m[1][1] - m.m[2][2]) * 2;
+            q[0] = (m.m[2][1] - m.m[1][2]) / s;
+            q[1] = 0.25f * s;
+            q[2] = (m.m[0][1] + m.m[1][0]) / s;
+            q[3] = (m.m[0][2] + m.m[2][0]) / s;
+        } else if (m.m[1][1] > m.m[2][2]) {
+            const float s = std::sqrt(1.0f + m.m[1][1] - m.m[0][0] - m.m[2][2]) * 2;
+            q[0] = (m.m[0][2] - m.m[2][0]) / s;
+            q[1] = (m.m[0][1] + m.m[1][0]) / s;
+            q[2] = 0.25f * s;
+            q[3] = (m.m[1][2] + m.m[2][1]) / s;
+        } else {
+            const float s = std::sqrt(1.0f + m.m[2][2] - m.m[0][0] - m.m[1][1]) * 2;
+            q[0] = (m.m[1][0] - m.m[0][1]) / s;
+            q[1] = (m.m[0][2] + m.m[2][0]) / s;
+            q[2] = (m.m[1][2] + m.m[2][1]) / s;
+            q[3] = 0.25f * s;
+        }
+    };
+    float qa[4], qb[4], q[4];
+    toQuat(a, qa);
+    toQuat(b, qb);
+    const float dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    const float sign = dot < 0 ? -1.0f : 1.0f; // the short way round
+    float len = 0;
+    for (int i = 0; i < 4; ++i) {
+        q[i] = qa[i] + (sign * qb[i] - qa[i]) * turn;
+        len += q[i] * q[i];
+    }
+    len = std::sqrt(len);
+    for (float& v : q)
+        v /= len;
+    const float w = q[0], x = q[1], y = q[2], z = q[3];
+    vr::HmdMatrix34_t m = { { { 1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 0 },
+        { 2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x), 0 },
+        { 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y), 0 } } };
+    for (int r = 0; r < 3; ++r)
+        m.m[r][3] = a.m[r][3] + (b.m[r][3] - a.m[r][3]) * move;
     return m;
 }
 

@@ -49,6 +49,8 @@ void Probe::Reset()
     m_intervals.clear();
     m_lastFrame = 0;
     m_lastFast = m_lastSlow = 0;
+    m_lastGameFrame = -100;
+    m_compositorFps = 0;
 }
 
 bool Probe::LoadNvml()
@@ -119,7 +121,9 @@ bool Probe::Update()
     bool changed = false;
     // Frame timing, 10 times a second: every frame since the last read.
     if (now - m_lastFast >= 0.1) {
+        const double since = now - m_lastFast;
         m_lastFast = now;
+        int newFrames = 0;
         if (vr::IVRCompositor* compositor = vr::VRCompositor()) {
             vr::Compositor_FrameTiming t[96];
             for (auto& f : t)
@@ -131,12 +135,15 @@ bool Probe::Update()
                 if (f.m_nFrameIndex <= m_lastFrame)
                     continue;
                 m_lastFrame = f.m_nFrameIndex;
+                ++newFrames;
                 const float gpu = f.m_flTotalRenderGpuMs;
                 const float cpu = std::max(0.0f, f.m_flNewFrameReadyMs - f.m_flNewPosesReadyMs) + f.m_flCompositorRenderCpuMs;
                 m_stats.gpuHistory.push_back(gpu);
                 m_stats.cpuHistory.push_back(cpu);
-                if (f.m_nNumFramePresents <= 1 && f.m_flClientFrameIntervalMs > 0.5f) // a new frame from the game
+                if (f.m_nNumFramePresents <= 1 && f.m_flClientFrameIntervalMs > 0.5f) { // a new frame from the game
                     m_intervals.push_back(f.m_flClientFrameIntervalMs);
+                    m_lastGameFrame = now;
+                }
                 changed = true;
             }
             auto trim = [](std::vector<float>& v, size_t keep) {
@@ -157,7 +164,15 @@ bool Probe::Update()
                 m_stats.gpuMs = average(m_stats.gpuHistory, 45);
                 m_stats.cpuMs = average(m_stats.cpuHistory, 45);
             }
-            if (!m_intervals.empty()) {
+            // SteamVR's own frame rate: its frames since the last read (it keeps drawing with no game).
+            if (since > 0 && since < 1.0) {
+                const float rate = static_cast<float>(newFrames / since);
+                m_compositorFps = m_compositorFps <= 0 ? rate : m_compositorFps * 0.8f + rate * 0.2f;
+            }
+            if (now - m_lastGameFrame > 1.0) { // no game drawing (SteamVR Home off, just menus): show SteamVR's
+                m_intervals.clear();
+                m_stats.fps = m_stats.avgFps = m_compositorFps;
+            } else if (!m_intervals.empty()) {
                 const float recent = average(m_intervals, 45), all = average(m_intervals, m_intervals.size());
                 m_stats.fps = recent > 0 ? 1000.0f / recent : 0;
                 m_stats.avgFps = all > 0 ? 1000.0f / all : 0;

@@ -1365,13 +1365,11 @@ void Host::FillDemo()
     auto a = std::make_unique<Addon>();
     a->fileName = "slashco.lua";
     a->name = "SlashCo";
-    a->description = "Round timer and the round's special items, on your wrist. The final time stays up for a minute after a round ends.";
-    a->version = "1.4";
+    a->description = "Round timer and the round's special items, on your wrist, plus your health.";
+    a->version = "2.0";
     HudLine items{ "", 0.7f, 0xF5BE4F, "chips" };
     items.chips = { "The Rock", "The Baby \xC3\x97" "2", "Deathward", "Airport Jungle Juice" };
-    HudLine health{ "Health 8", 0.8f, 0x6BE38A, "meter" };
-    health.value = 8;
-    health.max = 10;
+    HudLine health{ "Health 8", 0.8f, 0x7DBF7A, "badge" }; // as slashco.lua 2.0 shows it (SlashCo's 'stable' color)
     LogSource demoLog;
     demoLog.id = "vrchat";
     demoLog.label = "VRChat";

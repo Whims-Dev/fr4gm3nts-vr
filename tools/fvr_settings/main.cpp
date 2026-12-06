@@ -167,6 +167,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
             g_shotScroll = _wtoi(a.c_str() + sc + 8);
         g_shotNoWatch = a.find(L"--no-watch") != std::wstring::npos;
         g_shotNoMedia = a.find(L"--no-media") != std::wstring::npos;
+        g_shotLyrics = a.find(L"--lyrics") != std::wstring::npos;
+        g_shotNoArt = a.find(L"--no-art") != std::wstring::npos;
+        g_shotMediaCard = a.find(L"--media-card") != std::wstring::npos;
+        if (const size_t wb = a.find(L"--watch-buttons "); wb != std::wstring::npos)
+            g_shotWatchButtons = _wtoi(a.c_str() + wb + 16);
         g_shotStats = a.find(L"--stats") != std::wstring::npos;
         if (const size_t pr = a.find(L"--press "); pr != std::wstring::npos) {
             std::wistringstream pin(a.substr(pr + 8));

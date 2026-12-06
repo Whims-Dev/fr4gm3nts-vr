@@ -174,6 +174,67 @@ static void DrawBurst(ImDrawList* dl, ImVec2 c, float scale, const ImVec4& color
     dl->AddConcavePolyFilled(pts, n, U32(color));
 }
 
+// A comic-book explosion behind a card landing on the watch: coral spikes, each with a pale-blue
+// core inside it, radiating from the card's middle and sticking out past its edges by
+// `grow` times their length. Deliberately uneven: random spacing, random lengths, a few spikes
+// far longer than the rest. `seed` picks the shape (change it to make it flicker). Tips stay
+// inside `lo`..`hi` (the card's image, minus a little), so none are cut off at its edge.
+static void DrawExplosion(ImDrawList* dl, ImVec2 c, float halfW, float halfH, float grow, float alpha, unsigned seed, ImVec2 lo, ImVec2 hi)
+{
+    auto rnd = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float>(seed >> 8) / 16777216.0f;
+    };
+    // how far the card's edge is from its middle in direction `a`
+    auto edge = [&](float a) {
+        const float ca = std::fabs(std::cos(a)), sa = std::fabs(std::sin(a));
+        return std::min(ca > 1e-4f ? halfW / ca : 1e9f, sa > 1e-4f ? halfH / sa : 1e9f);
+    };
+    // how far a ray from the middle can go in direction `a` before leaving lo..hi
+    auto room = [&](float a) {
+        const float dx = std::cos(a), dy = std::sin(a);
+        float r = 1e9f;
+        if (dx > 1e-4f) r = std::min(r, (hi.x - c.x) / dx);
+        if (dx < -1e-4f) r = std::min(r, (lo.x - c.x) / dx);
+        if (dy > 1e-4f) r = std::min(r, (hi.y - c.y) / dy);
+        if (dy < -1e-4f) r = std::min(r, (lo.y - c.y) / dy);
+        return r;
+    };
+    // One set of spikes: the coral burst, and the pale one nested inside it along the same rays
+    // (each pale spike a shorter, lighter core of its coral one).
+    constexpr int n = 17;
+    float steps[n], sum = 0;
+    for (int i = 0; i < n; ++i)
+        sum += steps[i] = 0.35f + rnd() * rnd() * 2.0f; // mostly close together, now and then a wide gap
+    ImVec2 outer[2 * n], core[n][3];
+    float a = rnd() * 6.2831853f;
+    for (int i = 0; i < n; ++i) {
+        const float span = steps[i] / sum * 6.2831853f;
+        const float valley = a, tipA = a + span * (0.25f + 0.5f * rnd()); // lopsided spikes
+        float len = 22 + 70 * rnd() * rnd();
+        if (rnd() < 0.22f)
+            len = 110 + 80 * rnd(); // a big one
+        // (where there's little room, as at the sides and bottom, it's cut to a random part of it:
+        // pointed and uneven, never a row of tips flat against the edge)
+        const float e = edge(tipA), fit = e + std::max(0.0f, room(tipA) - e) * (0.45f + 0.5f * rnd());
+        const float rv = edge(valley) - 14, rt = std::min(e + len * grow, fit);
+        const float ri = e + (rt - e) * (0.38f + 0.14f * rnd()); // the pale core reaches under half as far out
+        const ImVec2 dv(std::cos(valley), std::sin(valley)), dt(std::cos(tipA), std::sin(tipA));
+        outer[2 * i] = ImVec2(c.x + dv.x * rv, c.y + dv.y * rv);
+        outer[2 * i + 1] = ImVec2(c.x + dt.x * rt, c.y + dt.y * rt);
+        // the core: a narrower spike, its base halfway in from each side of the coral one's
+        const float baseL = valley + (tipA - valley) * 0.5f, baseR = tipA + (valley + span - tipA) * 0.5f;
+        const float rl = edge(baseL) - 14, rr = edge(baseR) - 14;
+        core[i][0] = ImVec2(c.x + std::cos(baseL) * rl, c.y + std::sin(baseL) * rl);
+        core[i][1] = ImVec2(c.x + dt.x * ri, c.y + dt.y * ri);
+        core[i][2] = ImVec2(c.x + std::cos(baseR) * rr, c.y + std::sin(baseR) * rr);
+        a += span;
+    }
+    dl->AddConcavePolyFilled(outer, 2 * n, U32(col::Warn, alpha));
+    for (const auto& tri : core)
+        dl->AddTriangleFilled(tri[0], tri[1], tri[2], U32(ImVec4(0.78f, 0.9f, 0.98f, 1.0f), alpha));
+}
+
 // A round button: lit fill while pressed/hovered/active, pale ring (lime when hovered).
 static void DrawRoundButton(ImDrawList* dl, ImVec2 c, float r, const ImVec4& tint, bool active, bool hover, bool pressed, float fade = 1.0f)
 {
@@ -537,20 +598,274 @@ static void DrawSlimeIcon(ImDrawList* dl, ImVec2 c, float w, ImU32 color)
 
 // The watch card's content: time and date, what's playing with its buttons, batteries.
 // Returns its height; with `dl` null it only measures. Records the buttons' rectangles.
+// Where the media block's pointer targets go (Ui::watchButtons on the watch, the card's own
+// on the Now playing card) and the pointer on that surface.
+struct MediaTargets
+{
+    ImVec4* rects = nullptr; // [kWatchButtons], in the surface's pixels
+    ImVec2 origin{};         // the surface's top-left in ImGui's display
+    int hover = -1, press = -1;
+    bool cursorOn = false;
+    ImVec2 cursor{};         // surface pixels
+    bool frame = true;       // its own dark block with the inked outline (on the watch)
+    bool popButton = true;   // the button that opens the Now playing card (on the watch)
+};
+
+// What's playing: the cover, the song, previous / play-pause / next; under them how far
+// along it is (point + trigger there to jump) and, with the Lyrics switch on, the line
+// being sung and the next one. Returns its height.
+static float DrawMediaBlock(Ui& ui, ImDrawList* dl, ImVec2 p, float width, const MediaTargets& t)
+{
+    const Ui::WatchState& w = ui.watch;
+    auto put = [&](int i, ImVec4 r) {
+        t.rects[i] = r.z > r.x ? ImVec4(r.x - t.origin.x, r.y - t.origin.y, r.z - t.origin.x, r.w - t.origin.y) : ImVec4(0, 0, 0, 0);
+    };
+    const float blockX = t.frame ? 16.0f : 0.0f, blockY = t.frame ? 14.0f : 0.0f; // inside the dark block with its inked outline
+    const float r = 28, gap = 12, buttonsW = 6 * r + 2 * gap;
+    const float appPx = 17, titlePx = 30, artistPx = 23;
+    const float appH0 = w.media.app.empty() ? 0 : g_fonts.semibold->CalcTextSizeA(appPx, FLT_MAX, 0.0f, "A").y;
+    const float titleH0 = g_fonts.semibold->CalcTextSizeA(titlePx, FLT_MAX, 0.0f, "A").y;
+    const float artistH0 = w.media.artist.empty() ? 0 : g_fonts.regular->CalcTextSizeA(artistPx, FLT_MAX, 0.0f, "A").y;
+    const float artS = ui.texArt ? std::max(appH0 + titleH0 + artistH0, 2 * r) : 0, artGap = ui.texArt ? 14.0f : 0.0f;
+    const float textW = width - 2 * blockX - buttonsW - 20 - artS - artGap;
+    std::string app = w.media.app;
+    for (char& c : app)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    const std::string title = Ellipsize(g_fonts.semibold, titlePx, w.media.title.empty() ? "Unknown title" : w.media.title, textW);
+    const std::string artist = Ellipsize(g_fonts.regular, artistPx, w.media.artist, textW);
+    const float appH = app.empty() ? 0 : g_fonts.semibold->CalcTextSizeA(appPx, FLT_MAX, 0.0f, "A").y;
+    const float titleH = g_fonts.semibold->CalcTextSizeA(titlePx, FLT_MAX, 0.0f, "A").y;
+    const float artistH = artist.empty() ? 0 : g_fonts.regular->CalcTextSizeA(artistPx, FLT_MAX, 0.0f, "A").y;
+    const float textH = appH + titleH + artistH, rowH = std::max(textH, 2 * r);
+    const float y = p.y, rowTop = y + blockY;
+
+    // Under the song row: the progress bar (when the app says how long the song is)...
+    const double pos = w.media.PositionNow(media::SteadyNow());
+    const bool timeline = w.media.duration > 0;
+    const bool barRow = timeline || t.popButton; // (the pop-out button sits at its right end)
+    const float clockPx = 19, barGap = 12;
+    const float popR = 15;
+    const float barRowH = barRow ? std::max(g_fonts.regular->CalcTextSizeA(clockPx, FLT_MAX, 0.0f, "0").y + 6, t.popButton ? 2 * popR : 0.0f) : 0;
+    // ...and the lyrics: a fixed height (two lines for the sung one, one each for the next two)
+    // so the watch doesn't jump as lines change length.
+    const lyrics::Result* lyr = ui.wrist.lyrics && w.lyrics && w.lyrics->found ? w.lyrics.get() : nullptr;
+    const float lyricPx = 27, nextPx = 21, lyricGap = 12;
+    const float lyricLineH = g_fonts.semibold->CalcTextSizeA(lyricPx, FLT_MAX, 0.0f, "A").y;
+    const float nextLineH = g_fonts.regular->CalcTextSizeA(nextPx, FLT_MAX, 0.0f, "A").y;
+    const float lyricsH = lyr ? 2 * lyricLineH + 4 + 2 * nextLineH + 2 : 0;
+    const float blockH = rowH + (barRow ? barGap + barRowH : 0) + (lyr ? lyricGap + lyricsH : 0) + 2 * blockY;
+    if (dl && t.frame) {
+        const ImVec2 a(p.x, y), z(p.x + width, y + blockH);
+        dl->AddRectFilled(a, z, U32(col::Ink, 0.92f), 22);
+        InkRect(dl, a, z, 22, U32(col::Pale), 3.0f, 2);
+    }
+    if (dl) {
+        if (ui.texArt) {
+            const ImVec2 aa(p.x + blockX, rowTop + (rowH - artS) * 0.5f), az(aa.x + artS, aa.y + artS);
+            dl->AddImageRounded(ui.texArt, aa, az, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 12);
+            dl->AddRect(aa, az, U32(col::Pale, 0.35f), 12, 0, 1.5f);
+        }
+        float ty = rowTop + (rowH - textH) * 0.5f;
+        const float tx = p.x + blockX + artS + artGap;
+        if (!app.empty()) {
+            AddSpacedText(dl, g_fonts.semibold, appPx, ImVec2(tx, ty), U32(col::Warn), app, appPx * 0.14f);
+            ty += appH;
+        }
+        dl->AddText(g_fonts.semibold, titlePx, ImVec2(tx, ty), U32(col::Text), title.c_str());
+        ty += titleH;
+        if (!artist.empty())
+            dl->AddText(g_fonts.regular, artistPx, ImVec2(tx, ty), U32(col::Dim), artist.c_str());
+    }
+    const bool enabled[3] = { w.media.canPrevious, w.media.canPlayPause, w.media.canNext };
+    for (int i = 0; i < 3; ++i) {
+        const ImVec2 c(p.x + width - blockX - buttonsW + r + i * (2 * r + gap), rowTop + rowH * 0.5f);
+        put(i, enabled[i] ? ImVec4(c.x - r, c.y - r, c.x + r, c.y + r) : ImVec4(0, 0, 0, 0));
+        if (dl)
+            DrawMediaButton(dl, i, c, r, w.media.playing, enabled[i], t.hover == i, t.press == i);
+    }
+    float below = rowTop + rowH; // where the next row starts
+    float barRight = p.x + width - blockX; // the bar row's right end (left of the pop-out button)
+    if (t.popButton) {
+        const ImVec2 c(barRight - popR, below + barGap + barRowH * 0.5f);
+        barRight -= 2 * popR + 12;
+        put(kWatchMediaCard, ImVec4(c.x - popR, c.y - popR, c.x + popR, c.y + popR));
+        if (dl) { // a frame with an arrow leaving it up and right (as on the cards)
+            const bool hover = t.hover == kWatchMediaCard, pressed = t.press == kWatchMediaCard;
+            const bool open = ui.wrist.cards[kCardMedia].open;
+            dl->AddCircleFilled(c, popR, U32(open ? col::Good : col::Text, pressed ? 0.3f : hover ? 0.16f : 0.06f), 28);
+            dl->AddCircle(c, popR, U32(open ? col::Good : col::Text, hover || pressed || open ? 0.85f : 0.35f), 28, hover || pressed ? 2.5f : 1.5f);
+            const ImU32 ic = U32(open ? col::Good : col::Text, 0.9f);
+            dl->AddRect(ImVec2(c.x - 6, c.y - 2), ImVec2(c.x + 3, c.y + 6), ic, 2, 0, 2.0f);
+            dl->AddLine(ImVec2(c.x - 1, c.y + 1), ImVec2(c.x + 6, c.y - 6), ic, 2.0f);
+            dl->AddLine(ImVec2(c.x + 1, c.y - 6), ImVec2(c.x + 6, c.y - 6), ic, 2.0f);
+            dl->AddLine(ImVec2(c.x + 6, c.y - 6), ImVec2(c.x + 6, c.y - 1), ic, 2.0f);
+        }
+    }
+
+    if (barRow)
+        below += barGap;
+    if (timeline) {
+        auto clock = [&](double s) {
+            const int t = static_cast<int>(std::max(0.0, s));
+            char b[16];
+            if (w.media.duration >= 3600)
+                snprintf(b, sizeof(b), "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
+            else
+                snprintf(b, sizeof(b), "%d:%02d", t / 60, t % 60);
+            return std::string(b);
+        };
+        const std::string done = clock(pos), total = clock(w.media.duration);
+        const float left = p.x + blockX, right = barRight, cy = below + barRowH * 0.5f;
+        // Both labels as wide as the longer one could be, so the bar keeps its length.
+        const float labelW = g_fonts.regular->CalcTextSizeA(clockPx, FLT_MAX, 0.0f, w.media.duration >= 3600 ? "0:00:00" : "00:00").x;
+        const float x0 = left + labelW + 12, x1 = right - labelW - 12;
+        const bool hover = t.hover == kWatchSeek;
+        put(kWatchSeek, w.media.canSeek ? ImVec4(x0, cy - 16, x1, cy + 16) : ImVec4(0, 0, 0, 0));
+        if (dl) {
+            const float th = g_fonts.regular->CalcTextSizeA(clockPx, FLT_MAX, 0.0f, "0").y;
+            dl->AddText(g_fonts.regular, clockPx, ImVec2(left, cy - th * 0.5f), U32(col::Dim), done.c_str());
+            const float tw = g_fonts.regular->CalcTextSizeA(clockPx, FLT_MAX, 0.0f, total.c_str()).x;
+            dl->AddText(g_fonts.regular, clockPx, ImVec2(right - tw, cy - th * 0.5f), U32(col::Dim), total.c_str());
+            const float f = static_cast<float>(std::clamp(pos / w.media.duration, 0.0, 1.0));
+            const float bh = hover ? 10.0f : 6.0f, fx = x0 + (x1 - x0) * f;
+            const ImVec4 fill = w.media.playing ? col::Good : col::Dim;
+            dl->AddRectFilled(ImVec2(x0, cy - bh * 0.5f), ImVec2(x1, cy + bh * 0.5f), U32(col::Track), bh * 0.5f);
+            if (fx > x0 + 1)
+                dl->AddRectFilled(ImVec2(x0, cy - bh * 0.5f), ImVec2(fx, cy + bh * 0.5f), U32(fill), bh * 0.5f);
+            if (w.media.canSeek)
+                dl->AddCircleFilled(ImVec2(fx, cy), hover ? 9.0f : 7.0f, U32(fill), 20);
+            if (hover && t.cursorOn) { // where a trigger pull would jump to
+                const float hx = std::clamp(t.cursor.x + t.origin.x, x0, x1);
+                dl->AddCircle(ImVec2(hx, cy), 11.0f, U32(col::Pale), 20, 2.5f);
+            }
+        }
+    }
+    if (barRow)
+        below += barRowH;
+
+    if (lyr) {
+        below += lyricGap;
+        // A quarter second early: reading takes a moment.
+        const double at_s = pos + 0.25;
+        const int at = lyrics::LineAt(*lyr, at_s);
+        const int count = static_cast<int>(lyr->lines.size());
+        const double tnow = media::SteadyNow();
+        // Moving on by one line slides it up (the old one fades out above, the next one
+        // grows into its place); a jump (seek, new song) just switches.
+        if (dl && (at != ui.lyricLine || lyr->key != ui.lyricKey)) {
+            const bool slide = lyr->key == ui.lyricKey && at == ui.lyricLine + 1;
+            ui.lyricPrev = ui.lyricLine;
+            ui.lyricLine = at;
+            ui.lyricKey = lyr->key;
+            ui.lyricChangedAt = slide ? tnow : -100.0;
+        }
+        const float raw = static_cast<float>(std::clamp((tnow - ui.lyricChangedAt) / kLyricSlideSeconds, 0.0, 1.0));
+        const float e = 1 - (1 - raw) * (1 - raw) * (1 - raw); // ease out
+        auto textOf = [&](int i) {
+            return i >= 0 && i < count && !lyr->lines[i].text.empty() ? lyr->lines[i].text : std::string("\xC2\xB7  \xC2\xB7  \xC2\xB7");
+        };
+        if (dl) {
+            const float lx = p.x + blockX, lw = width - 2 * blockX;
+            // A sung line wraps to two lines at most; past that it's cut short.
+            auto fit = [&](std::string s, float px) {
+                const float maxH = 2 * g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, "A").y + 1;
+                if (g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, lw, s.c_str()).y <= maxH)
+                    return s;
+                size_t keep = s.size();
+                while (keep > 0 && g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, lw, (s.substr(0, keep) + "...").c_str()).y > maxH) {
+                    --keep;
+                    while (keep > 0 && (static_cast<unsigned char>(s[keep]) & 0xC0) == 0x80)
+                        --keep; // not inside a UTF-8 character
+                }
+                return s.substr(0, keep) + "...";
+            };
+            auto heightOf = [&](const std::string& s, float px) {
+                return std::min(2 * lyricLineH, g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, lw, s.c_str()).y);
+            };
+            // The sung line: words already sung bright, the rest faint (karaoke style).
+            auto drawSung = [&](int i, const std::string& s, ImVec2 at2, float px, float alpha) {
+                const bool words = i >= 0 && i < count && !lyr->lines[i].text.empty();
+                if (!words) {
+                    dl->AddText(g_fonts.semibold, px, at2, U32(col::Dim, alpha), s.c_str(), nullptr, lw);
+                    return;
+                }
+                dl->AddText(g_fonts.semibold, px, at2, U32(col::Text, 0.4f * alpha), s.c_str(), nullptr, lw);
+                const size_t sung = std::min(lyrics::SungBytes(*lyr, i, at_s), s.size());
+                if (sung > 0)
+                    dl->AddText(g_fonts.semibold, px, at2, U32(col::Text, alpha), s.c_str(), s.c_str() + sung, lw);
+            };
+            dl->PushClipRect(ImVec2(p.x, below - 2), ImVec2(p.x + width, below + lyricsH + 2), true);
+            const std::string cur = fit(textOf(at), lyricPx);
+            const std::string nxt = at + 1 < count ? Ellipsize(g_fonts.regular, nextPx, lyr->lines[at + 1].text, lw) : "";
+            const std::string nxt2 = at + 2 < count ? Ellipsize(g_fonts.regular, nextPx, lyr->lines[at + 2].text, lw) : "";
+            constexpr float kLater = 0.5f; // the line after next: fainter
+            if (raw < 1) {
+                // Sliding: the previous line leaves upward, this one comes up from the "next" spot.
+                const std::string old = fit(textOf(ui.lyricPrev), lyricPx);
+                const float oldH = heightOf(old, lyricPx);
+                if (ui.lyricPrev >= 0)
+                    dl->AddText(g_fonts.semibold, lyricPx, ImVec2(lx, below - e * (oldH + 4)), U32(col::Text, 1 - e), old.c_str(), nullptr, lw);
+                const float px = nextPx + (lyricPx - nextPx) * e;
+                const float cy = below + (1 - e) * (oldH + 4);
+                const std::string grow = fit(textOf(at), px);
+                drawSung(at, grow, ImVec2(lx, cy), px, 0.55f + 0.45f * e);
+                // the next line moves up from the spot after it, the one after that fades in below
+                const float ny = cy + heightOf(grow, px) + 4 + (1 - e) * (nextLineH + 2);
+                if (!nxt.empty())
+                    dl->AddText(g_fonts.regular, nextPx, ImVec2(lx, ny), U32(col::Dim, kLater + (1 - kLater) * e), nxt.c_str());
+                if (!nxt2.empty())
+                    dl->AddText(g_fonts.regular, nextPx, ImVec2(lx, ny + nextLineH + 2 + (1 - e) * 14), U32(col::Dim, kLater * e), nxt2.c_str());
+            } else {
+                drawSung(at, cur, ImVec2(lx, below), lyricPx, 1.0f);
+                const float ny = below + heightOf(cur, lyricPx) + 4;
+                if (!nxt.empty())
+                    dl->AddText(g_fonts.regular, nextPx, ImVec2(lx, ny), U32(col::Dim), nxt.c_str());
+                if (!nxt2.empty())
+                    dl->AddText(g_fonts.regular, nextPx, ImVec2(lx, ny + nextLineH + 2), U32(col::Dim, kLater), nxt2.c_str());
+            }
+            dl->PopClipRect();
+        }
+        below += lyricsH;
+    }
+    return blockH;
+}
+
 static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
 {
     const Ui::WatchState& w = ui.watch;
     float y = p.y;
     // Time, big; the date under it.
-    const float timePx = 84, datePx = 25;
-    const ImVec2 ts = g_fonts.bold->CalcTextSizeA(timePx, FLT_MAX, 0.0f, w.time.c_str());
+    const float timePx = 84, datePx = 25, ampmPx = 30;
+    // "12:11 PM": the digits big, AM/PM small beside them (like a watch), so a 12-hour clock
+    // doesn't crowd the row's right side.
+    std::string digits = w.time, ampm;
+    if (const size_t last = w.time.find_last_of("0123456789"); last != std::string::npos && last + 1 < w.time.size()) {
+        digits = w.time.substr(0, last + 1);
+        ampm = w.time.substr(last + 1);
+        for (bool trimmed = true; trimmed;) { // spaces, also no-break ones (C2 A0, narrow E2 80 AF)
+            trimmed = false;
+            for (const char* sp : { " ", "\xC2\xA0", "\xE2\x80\xAF" })
+                if (ampm.rfind(sp, 0) == 0) {
+                    ampm.erase(0, std::strlen(sp));
+                    trimmed = true;
+                }
+        }
+    }
+    ImVec2 ts = g_fonts.bold->CalcTextSizeA(timePx, FLT_MAX, 0.0f, digits.c_str());
+    const float ampmGap = 8, ampmW = ampm.empty() ? 0 : g_fonts.semibold->CalcTextSizeA(ampmPx, FLT_MAX, 0.0f, ampm.c_str()).x;
     y -= timePx * 0.14f; // the font's line box has room for accents above the digits: skip it
-    if (dl)
-        dl->AddText(g_fonts.bold, timePx, ImVec2(p.x, y), U32(col::Text), w.time.c_str());
+    if (dl) {
+        dl->AddText(g_fonts.bold, timePx, ImVec2(p.x, y), U32(col::Text), digits.c_str());
+        if (!ampm.empty()) // sitting on the digits' baseline
+            dl->AddText(g_fonts.semibold, ampmPx, ImVec2(p.x + ts.x + ampmGap, y + ts.y * 0.92f - ampmPx * 1.05f), U32(col::Dim), ampm.c_str());
+    }
+    if (!ampm.empty())
+        ts.x += ampmGap + ampmW;
     y += ts.y * 0.92f;
     const ImVec2 ds = g_fonts.regular->CalcTextSizeA(datePx, FLT_MAX, 0.0f, w.date.c_str());
     if (dl)
         dl->AddText(g_fonts.regular, datePx, ImVec2(p.x + 3, y), U32(col::Dim), w.date.c_str());
+    const ImVec2 afterDate(p.x + 3 + ds.x, y); // (the time in VR goes here when its tag doesn't fit)
     y += ds.y * 0.85f;
     for (ImVec4& b : ui.watchButtons)
         b = ImVec4(0, 0, 0, 0);
@@ -595,18 +910,24 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                 }
             }
         }
-        const float burstW = 150, burstGap = 14;
-        if (dl && !w.session.empty() && left - burstGap - burstW > p.x + ts.x + 12) { // (hidden when the buttons crowd it)
+        // Shrinks (to 80%) when the buttons crowd it; hidden only if even that doesn't fit.
+        const float burstGap = 14, room = left - burstGap - (p.x + ts.x + 12);
+        const float bs = std::min(1.0f, room / 150.0f), burstW = 150 * bs;
+        if (dl && !w.session.empty() && bs >= 0.8f) {
             // Time in VR this session: a spiky coral tag just left of the buttons,
             //   IN VR
             //   1h 23m
-            const float labelPx = 13, valuePx = 25, cxs = left - burstGap - burstW * 0.5f;
-            DrawBurst(dl, ImVec2(cxs, c.y), 1.0f, col::Warn);
+            const float labelPx = 13 * bs, valuePx = 25 * bs, cxs = left - burstGap - burstW * 0.5f;
+            DrawBurst(dl, ImVec2(cxs, c.y), bs, col::Warn);
             const float lw = SpacedTextWidth(g_fonts.semibold, labelPx, "IN VR", labelPx * 0.16f);
             const ImVec2 vs = g_fonts.bold->CalcTextSizeA(valuePx, FLT_MAX, 0.0f, w.session.c_str());
             const float top = c.y - (labelPx * 1.1f + vs.y * 0.85f) * 0.5f;
             AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(cxs - lw * 0.5f, top), U32(col::Ink), "IN VR", labelPx * 0.16f);
             dl->AddText(g_fonts.bold, valuePx, ImVec2(cxs - vs.x * 0.5f, top + labelPx * 1.1f), U32(col::Ink), w.session.c_str());
+        } else if (dl && !w.session.empty()) { // no room for the tag: after the date instead
+            const std::string s = "  \xC2\xB7  IN VR " + w.session;
+            if (afterDate.x + g_fonts.semibold->CalcTextSizeA(datePx, FLT_MAX, 0.0f, s.c_str()).x < p.x + width) // (the date row is under the buttons)
+                dl->AddText(g_fonts.semibold, datePx, afterDate, U32(col::Warn), s.c_str());
         }
         if (dl) {
             const bool open = ui.wrist.cards[kCardStats].open, hover = ui.watchHover == 3, pressed = ui.watchPress == 3;
@@ -621,46 +942,17 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
         }
     }
 
-    // What's playing, with previous / play-pause / next.
+    // What's playing (see DrawMediaBlock).
     if (ui.wrist.media && w.media.available) {
         y += 16;
-        const float blockX = 16, blockY = 14; // inside the dark block with its inked outline
-        const float r = 28, gap = 12, buttonsW = 6 * r + 2 * gap;
-        const float textW = width - 2 * blockX - buttonsW - 20;
-        const float appPx = 17, titlePx = 30, artistPx = 23;
-        std::string app = w.media.app;
-        for (char& c : app)
-            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        const std::string title = Ellipsize(g_fonts.semibold, titlePx, w.media.title.empty() ? "Unknown title" : w.media.title, textW);
-        const std::string artist = Ellipsize(g_fonts.regular, artistPx, w.media.artist, textW);
-        const float appH = app.empty() ? 0 : g_fonts.semibold->CalcTextSizeA(appPx, FLT_MAX, 0.0f, "A").y;
-        const float titleH = g_fonts.semibold->CalcTextSizeA(titlePx, FLT_MAX, 0.0f, "A").y;
-        const float artistH = artist.empty() ? 0 : g_fonts.regular->CalcTextSizeA(artistPx, FLT_MAX, 0.0f, "A").y;
-        const float textH = appH + titleH + artistH, rowH = std::max(textH, 2 * r);
-        const float rowTop = y + blockY;
-        if (dl) {
-            const ImVec2 a(p.x, y), z(p.x + width, y + rowH + 2 * blockY);
-            dl->AddRectFilled(a, z, U32(col::Ink, 0.92f), 22);
-            InkRect(dl, a, z, 22, U32(col::Pale), 3.0f, 2);
-            float ty = rowTop + (rowH - textH) * 0.5f;
-            const float tx = p.x + blockX;
-            if (!app.empty()) {
-                AddSpacedText(dl, g_fonts.semibold, appPx, ImVec2(tx, ty), U32(col::Warn), app, appPx * 0.14f);
-                ty += appH;
-            }
-            dl->AddText(g_fonts.semibold, titlePx, ImVec2(tx, ty), U32(col::Text), title.c_str());
-            ty += titleH;
-            if (!artist.empty())
-                dl->AddText(g_fonts.regular, artistPx, ImVec2(tx, ty), U32(col::Dim), artist.c_str());
-        }
-        const bool enabled[3] = { w.media.canPrevious, w.media.canPlayPause, w.media.canNext };
-        for (int i = 0; i < 3; ++i) {
-            const ImVec2 c(p.x + width - blockX - buttonsW + r + i * (2 * r + gap), rowTop + rowH * 0.5f);
-            ui.watchButtons[i] = enabled[i] ? ImVec4(c.x - r, c.y - r, c.x + r, c.y + r) : ImVec4(0, 0, 0, 0);
-            if (dl)
-                DrawMediaButton(dl, i, c, r, w.media.playing, enabled[i], ui.watchHover == i, ui.watchPress == i);
-        }
-        y += rowH + 2 * blockY;
+        MediaTargets t;
+        t.rects = ui.watchButtons;
+        t.origin = ImVec2(kHudX, 0);
+        t.hover = ui.watchHover;
+        t.press = ui.watchPress;
+        t.cursorOn = ui.cursorOn;
+        t.cursor = ui.cursor;
+        y += DrawMediaBlock(ui, dl, ImVec2(p.x, y), width, t);
     }
 
     // Battery chips: device, level, a bar under it; a bolt while charging.
@@ -895,7 +1187,9 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
     std::string title = "PERFORMANCE";
     if (kind == kCardStats && ui.perf.targetFps > 0)
         snprintf(info, sizeof(info), "%.0f Hz", ui.perf.targetFps);
-    if (kind >= kCardAddon) {
+    if (kind == kCardMedia)
+        title = "NOW PLAYING";
+    if (IsAddonCard(kind)) {
         const addons::Panel* panel = ui.addons ? ui.addons->PanelAt(kind - kCardAddon).panel : nullptr;
         title = panel ? panel->title : "";
         for (char& c : title)
@@ -906,6 +1200,10 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
     const float cy = p.y + r - 4;
     for (int i = 0; i < 2; ++i) {
         const ImVec2 c(p.x + width - r - (1 - i) * (2 * r + gap), cy); // [0] pop/attach, [1] close (rightmost)
+        if (i == 0 && kind == kCardMedia) { // Now playing only floats (the watch shows the same player)
+            view.buttons[0] = ImVec4(0, 0, 0, 0);
+            continue;
+        }
         view.buttons[i] = ImVec4(c.x - r - origin.x, c.y - r - origin.y, c.x + r - origin.x, c.y + r - origin.y);
         if (!dl)
             continue;
@@ -947,7 +1245,7 @@ void DrawCardWindow(Ui& ui, int kind)
     view.list = nullptr;
     view.rect = ImVec4(0, 0, 0, 0);
     static double openAt[kCardCount]; // when each card appeared (0: not open)
-    if (!ui.wrist.watch || !ui.wrist.cards[kind].open) {
+    if (!ui.wrist.watch || (!ui.wrist.cards[kind].open && !CardClosing(kind))) { // (closing: drawn until its turn-off has played)
         openAt[kind] = 0;
         g_cardAppearing[kind] = false;
         return;
@@ -963,19 +1261,40 @@ void DrawCardWindow(Ui& ui, int kind)
     const ImVec2 origin(kCardX[kind], kCardY[kind]);
     ImGui::SetNextWindowPos(origin);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight)));
-    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
+    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     view.list = dl;
     const float pad = 26, inner = 26, W = static_cast<float>(kStatsWidth), H = static_cast<float>(kStatsHeight);
     const float contentW = W - 2 * (pad + inner);
-    const addons::Host::SlotPanel slotPanel = kind >= kCardAddon && ui.addons ? ui.addons->PanelAt(kind - kCardAddon) : addons::Host::SlotPanel{};
+    const addons::Host::SlotPanel slotPanel = IsAddonCard(kind) && ui.addons ? ui.addons->PanelAt(kind - kCardAddon) : addons::Host::SlotPanel{};
     addons::Addon* addon = slotPanel.addon;
-    const int slot = std::max(0, kind - kCardAddon);
+    const int slot = IsAddonCard(kind) ? kind - kCardAddon : 0;
     auto body = [&](ImDrawList* d, ImVec2 at) {
         if (kind == kCardStats)
             return DrawStats(ui, d, at, contentW);
+        if (kind == kCardMedia) {
+            if (!ui.watch.media.available) {
+                std::fill(std::begin(view.media), std::end(view.media), ImVec4(0, 0, 0, 0));
+                if (d)
+                    d->AddText(g_fonts.regular, 24, at, U32(col::Dim), "Nothing is playing right now");
+                return 40.0f;
+            }
+            MediaTargets t; // its own buttons and bar, pressed like the watch's
+            t.rects = view.media;
+            t.origin = origin;
+            t.press = view.mediaPress;
+            for (int h = 0; h < 2; ++h)
+                if (view.mediaHover[h] >= 0 || (t.hover < 0 && view.cursorOn[h])) {
+                    t.hover = view.mediaHover[h];
+                    t.cursorOn = view.cursorOn[h];
+                    t.cursor = view.cursor[h];
+                }
+            t.frame = false;
+            t.popButton = false;
+            return DrawMediaBlock(ui, d, at, contentW, t);
+        }
         if (!addon)
             return 0.0f;
         g_buttonSink = { &ui, kind, origin, nullptr }; // its buttons press like the wrist's
@@ -987,7 +1306,9 @@ void DrawCardWindow(Ui& ui, int kind)
     // The card can't be taller than its texture: an add-on panel with more lines than fit
     // scrolls (the stick, while you point at it).
     float bodyH = body(nullptr, ImVec2(0, 0)), scroll = 0;
-    if (kind >= kCardAddon) {
+    if (kind == kCardMedia) // (measured at 0,0: not where its buttons are)
+        std::fill(std::begin(view.media), std::end(view.media), ImVec4(0, 0, 0, 0));
+    if (IsAddonCard(kind)) {
         const float room = H - pad - 2 * inner - headH;
         ui.addonScrollMax[slot] = std::max(0.0f, bodyH - room);
         ui.addonScroll[slot] = std::clamp(ui.addonScroll[slot], 0.0f, ui.addonScrollMax[slot]);
@@ -997,8 +1318,10 @@ void DrawCardWindow(Ui& ui, int kind)
     const float h = headH + bodyH;
     // On the wrist it sits at the bottom edge (just above the watch); floating, in the
     // middle, so resizing (which scales around the middle) grows it in place.
-    const bool floating = ui.wrist.cards[kind].floating;
+    // (Flying back to the wrist it keeps the floating layout until it lands; see RunOverlay.)
+    const bool floating = ui.wrist.cards[kind].floating || CardReturning(kind);
     const float bottom = floating ? origin.y + (H + h) * 0.5f + inner : origin.y + H - pad, top = bottom - h - 2 * inner;
+    view.wristDrop = H * 0.5f - pad - (h + 2 * inner) * 0.5f;
     view.rect = ImVec4(pad, top - origin.y, W - pad, bottom - origin.y);
     const float midY = (top + bottom) * 0.5f;
     if (fxT < kSpark) { // a bright spark opening from the middle: glow in layers, white core, a flare, a bit of static
@@ -1031,11 +1354,32 @@ void DrawCardWindow(Ui& ui, int kind)
                 30.0f + grow);
         }
     }
+    // Popping off the watch and landing back on it: a comic explosion bursts out from behind it
+    // (DrawExplosion): it pops out past full size, flickers between shapes, then shrinks away.
+    const double popAge = media::SteadyNow() - g_cardPopAt[kind];
+    const bool popBurst = g_cardPopAt[kind] > 0 && popAge >= 0 && popAge < kLandTime;
+    if (CardLanding(kind) || popBurst) {
+        const float s = static_cast<float>((popBurst ? popAge : media::SteadyNow() - g_cardReturnAt[kind] - kReturnTime) / kLandTime);
+        float grow;
+        if (s < 0.25f) { // pop (ease out with overshoot)
+            const float u = s / 0.25f - 1, c1 = 2.6f;
+            grow = 1 + (c1 + 1) * u * u * u + c1 * u * u;
+        } else {
+            grow = 1 + 0.25f * (s - 0.25f);
+        }
+        const float fade = s < 0.45f ? 1.0f : std::max(0.0f, 1 - (s - 0.45f) / 0.55f);
+        const unsigned shape = static_cast<unsigned>(s * kLandTime / 0.045); // a new shape every ~4 frames
+        DrawExplosion(dl, ImVec2(origin.x + W * 0.5f, midY), (W - 2 * pad) * 0.5f, (bottom - top) * 0.5f, grow * std::sqrt(fade), fade,
+            0x9E3779B9u * (shape + 1) + static_cast<unsigned>(kind) * 7919u, ImVec2(origin.x + 4, origin.y + 4),
+            ImVec2(origin.x + W - 4, origin.y + H - 4));
+        // (the card is see-through: back it so the burst only shows around it)
+        dl->AddRectFilled(ImVec2(origin.x + pad, top), ImVec2(origin.x + W - pad, bottom), IM_COL32(12, 11, 24, static_cast<int>(255 * fade)), 30.0f);
+    }
     DrawHudCard(dl, ImVec2(origin.x + pad, top), ImVec2(origin.x + W - pad, bottom), ui);
     const int splitVertex = dl->VtxBuffer.Size, splitIndex = dl->IdxBuffer.Size; // the RGB split copies what is drawn from here on
     DrawCardHeader(ui, kind, dl, ImVec2(origin.x + pad + inner, top + inner), contentW, origin);
     const ImVec2 bodyAt(origin.x + pad + inner, top + inner + headH);
-    if (kind >= kCardAddon && ui.addonScrollMax[slot] > 0) {
+    if (IsAddonCard(kind) && ui.addonScrollMax[slot] > 0) {
         dl->PushClipRect(bodyAt, ImVec2(bodyAt.x + contentW, bodyAt.y + bodyH), true);
         body(dl, ImVec2(bodyAt.x, bodyAt.y - scroll));
         dl->PopClipRect();
@@ -1153,6 +1497,96 @@ void DrawCardWindow(Ui& ui, int kind)
         dl->AddCircle(c, ring, U32(color, 0.45f + 0.5f * closeness), 32, 3.0f);
         dl->AddCircleFilled(c, onButton ? 7.0f : 5.0f, U32(onButton ? color : col::Text, 0.95f), 20);
         dl->PopClipRect(); // never past the card's edge
+    }
+    // Popped off the watch: a pale outline flashes and shrinks onto the card, a band of light
+    // sweeps across it (and the explosion bursts out from behind it; see below the header).
+    // (The overlay lifts it toward you meanwhile; see RunOverlay.)
+    if (g_cardPopAt[kind] > 0) {
+        const float s = static_cast<float>((media::SteadyNow() - g_cardPopAt[kind]) / kPopTime);
+        if (s >= 0 && s < 1) {
+            const ImVec2 a(origin.x + view.rect.x, origin.y + view.rect.y), b(origin.x + view.rect.z, origin.y + view.rect.w);
+            const float fade = 1 - s;
+            const float grow = 22.0f * fade * fade; // within the texture's 26 px margin
+            dl->AddRect(ImVec2(a.x - grow, a.y - grow), ImVec2(b.x + grow, b.y + grow), U32(col::Pale, 0.9f * fade), 30.0f + grow, 0, 4.0f);
+            dl->AddRect(ImVec2(a.x - grow * 0.5f, a.y - grow * 0.5f), ImVec2(b.x + grow * 0.5f, b.y + grow * 0.5f), U32(col::Accent2, 0.5f * fade),
+                30.0f + grow * 0.5f, 0, 2.0f);
+            // The sweep: a slanted band of light crossing left to right in the first 70%.
+            const float sw = std::min(1.0f, s / 0.7f);
+            if (sw < 1) {
+                const float bandW = 90, slant = (b.y - a.y) * 0.35f;
+                const float x = a.x - bandW - slant + (b.x - a.x + 2 * bandW + 2 * slant) * sw;
+                dl->PushClipRect(a, b, true);
+                const ImU32 clear = U32(col::Text, 0.0f), lit = U32(col::Text, 0.3f * (1 - sw));
+                // two halves, each fading out to its edge
+                dl->AddRectFilledMultiColor(ImVec2(x, a.y), ImVec2(x + bandW * 0.5f, b.y), clear, lit, lit, clear);
+                dl->AddRectFilledMultiColor(ImVec2(x + bandW * 0.5f, a.y), ImVec2(x + bandW, b.y), lit, clear, clear, lit);
+                dl->PopClipRect();
+            }
+        }
+    }
+    // Sent back to the watch: while it flies there a band of light sweeps back across it (right
+    // to left) and its edge brightens as it closes in; when it lands, an explosion bursts out
+    // from behind it (drawn before the card), and a flash along its bottom edge.
+    if (g_cardReturnAt[kind] > 0) {
+        const double t = media::SteadyNow() - g_cardReturnAt[kind];
+        const ImVec2 a(origin.x + view.rect.x, origin.y + view.rect.y), b(origin.x + view.rect.z, origin.y + view.rect.w);
+        if (t >= 0 && t < kReturnTime) {
+            const float s = static_cast<float>(t / kReturnTime);
+            dl->AddRect(a, b, U32(col::Accent2, 0.15f + 0.6f * s * s), 30.0f, 0, 2.0f + 2.0f * s);
+            const float bandW = 90, slant = (b.y - a.y) * 0.35f;
+            const float x = b.x + slant - (b.x - a.x + 2 * bandW + 2 * slant) * s;
+            dl->PushClipRect(a, b, true);
+            const ImU32 clear = U32(col::Text, 0.0f), lit = U32(col::Text, 0.25f * (1 - s * 0.5f));
+            dl->AddRectFilledMultiColor(ImVec2(x, a.y), ImVec2(x + bandW * 0.5f, b.y), clear, lit, lit, clear);
+            dl->AddRectFilledMultiColor(ImVec2(x + bandW * 0.5f, a.y), ImVec2(x + bandW, b.y), lit, clear, clear, lit);
+            dl->PopClipRect();
+        } else if (t >= kReturnTime && t < kReturnTime + kLandTime) {
+            const float s = static_cast<float>((t - kReturnTime) / kLandTime), fade = 1 - s;
+            dl->AddRect(a, b, U32(col::Accent2, 0.75f * fade), 30.0f, 0, 4.0f);
+            // the contact flash: a bright line along the bottom edge, glowing up into the card
+            const float inset = 30.0f;
+            dl->PushClipRect(a, b, true);
+            dl->AddRectFilledMultiColor(ImVec2(a.x, b.y - 40), ImVec2(b.x, b.y), U32(col::Text, 0.0f), U32(col::Text, 0.0f),
+                U32(col::Text, 0.3f * fade), U32(col::Text, 0.3f * fade));
+            dl->PopClipRect();
+            dl->AddLine(ImVec2(a.x + inset, b.y), ImVec2(b.x - inset, b.y), U32(col::Text, 0.9f * fade), 4.0f);
+        }
+    }
+    // Closed: an old TV switching off. The picture folds toward its middle line, going white,
+    // into a bright line; the line shrinks to a dot; the dot fades out.
+    if (CardClosing(kind)) {
+        const float s = static_cast<float>((media::SteadyNow() - g_cardCloseAt[kind]) / kCloseTime);
+        const float cx = origin.x + W * 0.5f, half = (W - 2 * pad) * 0.5f;
+        constexpr float kFold = 0.45f, kShrink = 0.75f;
+        const ImU32 white = U32(col::Text), glow = ImGui::GetColorU32(ImVec4(0.78f, 0.9f, 0.98f, 0.45f));
+        if (s < kFold) {
+            const float u = s / kFold, k = std::max(0.012f, 1 - u * u); // folding faster and faster
+            const float wide = 1 + 0.04f * u, w = 0.85f * u;
+            for (int i = firstVertex; i < dl->VtxBuffer.Size; ++i) {
+                ImDrawVert& v = dl->VtxBuffer[i];
+                v.pos.x = cx + (v.pos.x - cx) * wide;
+                v.pos.y = midY + (v.pos.y - midY) * k;
+                const auto mix = [&](unsigned shift) {
+                    const float c = static_cast<float>((v.col >> shift) & 255);
+                    return static_cast<ImU32>(c + (255 - c) * w) << shift;
+                };
+                v.col = mix(IM_COL32_R_SHIFT) | mix(IM_COL32_G_SHIFT) | mix(IM_COL32_B_SHIFT) | (v.col & IM_COL32_A_MASK);
+            }
+            const float lineH = std::max(3.0f, (bottom - top) * k * 0.15f);
+            dl->AddRectFilled(ImVec2(cx - half * wide, midY - lineH), ImVec2(cx + half * wide, midY + lineH), U32(col::Text, u * u), lineH);
+        } else {
+            for (int i = firstVertex; i < dl->VtxBuffer.Size; ++i)
+                dl->VtxBuffer[i].col &= ~IM_COL32_A_MASK; // the picture is gone: only the line / dot below
+            if (s < kShrink) {
+                const float u = (s - kFold) / (kShrink - kFold), lh = half * 1.04f * std::max(0.012f, (1 - u) * (1 - u));
+                dl->AddRectFilled(ImVec2(cx - lh - 10, midY - 14), ImVec2(cx + lh + 10, midY + 14), glow, 14.0f);
+                dl->AddRectFilled(ImVec2(cx - lh, midY - 3), ImVec2(cx + lh, midY + 3), white, 3.0f);
+            } else {
+                const float u = (s - kShrink) / (1 - kShrink), fade = 1 - u;
+                dl->AddCircleFilled(ImVec2(cx, midY), 6 + 16 * fade, ImGui::GetColorU32(ImVec4(0.78f, 0.9f, 0.98f, 0.45f * fade)), 32);
+                dl->AddCircleFilled(ImVec2(cx, midY), 2 + 5 * fade, U32(col::Text, fade), 24);
+            }
+        }
     }
     ImGui::End();
 }

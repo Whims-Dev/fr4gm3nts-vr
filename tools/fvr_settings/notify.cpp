@@ -22,17 +22,9 @@ using panel::LaunchQuestInstall;
 using panel::Log;
 
 namespace notify {
-namespace {
 
-constexpr UINT kTrayMessage = WM_APP + 1; // from the tray icon / its notification
-constexpr UINT kStateMessage = WM_APP + 2; // wParam = Kind, posted by Update
-constexpr UINT kIconId = 1;
-// The same problem again (the headset was taken off and put back on): no new notification for
-// this long, the tray icon stays meanwhile.
-constexpr auto kQuietAfterShown = std::chrono::minutes(10);
-constexpr auto kKeepIcon = std::chrono::seconds(60); // after the problem stops being seen
-
-HICON IconFromPng(const std::filesystem::path& file)
+// The logo PNG as a window / tray icon (needs COM on this thread).
+HICON IconFromPng(const std::filesystem::path& file, bool smallSize)
 {
     ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))))
@@ -41,7 +33,7 @@ HICON IconFromPng(const std::filesystem::path& file)
     ComPtr<IWICBitmapFrameDecode> frame;
     ComPtr<IWICBitmapScaler> scaler;
     ComPtr<IWICFormatConverter> converter;
-    const UINT size = static_cast<UINT>(GetSystemMetrics(SM_CXICON));
+    const UINT size = static_cast<UINT>(GetSystemMetrics(smallSize ? SM_CXSMICON : SM_CXICON));
     if (FAILED(wic->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder)) ||
         FAILED(decoder->GetFrame(0, &frame)) || FAILED(wic->CreateBitmapScaler(&scaler)) ||
         FAILED(scaler->Initialize(frame.Get(), size, size, WICBitmapInterpolationModeFant)) ||
@@ -67,6 +59,16 @@ HICON IconFromPng(const std::filesystem::path& file)
     DeleteObject(color);
     return icon;
 }
+namespace {
+
+constexpr UINT kTrayMessage = WM_APP + 1; // from the tray icon / its notification
+constexpr UINT kStateMessage = WM_APP + 2; // wParam = Kind, posted by Update
+constexpr UINT kIconId = 1;
+// The same problem again (the headset was taken off and put back on): no new notification for
+// this long, the tray icon stays meanwhile.
+constexpr auto kQuietAfterShown = std::chrono::minutes(10);
+constexpr auto kKeepIcon = std::chrono::seconds(60); // after the problem stops being seen
+
 
 struct State
 {

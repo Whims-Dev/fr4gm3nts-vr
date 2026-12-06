@@ -17,6 +17,7 @@
 #include <imgui_impl_win32.h>
 
 #include "addons.h"
+#include "lyrics.h"
 #include "media.h"
 #include "perf.h"
 #include "playspace.h"
@@ -84,14 +85,21 @@ constexpr char kStatsKey[] = "fragmentsvr.stats";
 // The watch's cards, each with its own overlay and texture (all kStatsWidth x kStatsHeight),
 // drawn at these spots of the ImGui display.
 // kCardAddon shows an add-on's own panel (panel.show), the most recently opened one.
-// Cards 1.. are the add-on panel slots (up to kPanelSlots panels open at once).
+// Cards 1.. are the add-on panel slots (up to kPanelSlots panels open at once); kCardMedia is
+// Now playing (the watch's media block as its own card, with the lyrics).
 constexpr int kPanelSlots = addons::Host::kPanelSlots;
-enum { kCardStats = 0, kCardAddon = 1, kCardCount = 1 + kPanelSlots };
+enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardCount = 2 + kPanelSlots };
+constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
+// The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
+// 5 the Now playing card's button. The Now playing card uses the same numbers for its own.
+enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchButtons = 6 };
+constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make way for the next
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
-constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f };
-constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3" };
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f };
+constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
+    "fragmentsvr.mediacard" };
 constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
@@ -154,6 +162,7 @@ struct WristSettings
     bool watch = true;
     bool media = true;
     bool batteries = true;
+    bool lyrics = false;    // timed lyrics under the song, from lrclib.net (sends it the song: off until asked)
     bool lookToShow = true; // fade in only while you look at it
     // The watch's cards (kCardStats, kCardAddon): open above the watch, or popped out to
     // float in the room (world pose, standing space; width in meters).
@@ -184,6 +193,7 @@ struct Ui
     ImVec2 logoSize{};
     ImTextureID texDots = 0;  // 12 px halftone tile, drawn tiled behind wrist cards (see DrawTiled)
     ImTextureID texNoise = 0; // 128 px static tile for the panel-appear effect
+    ImTextureID texArt = 0;   // the playing song's cover (see SetMediaArt), 0 = none
     int page = 0; // index into kPages
     int breakdown = -1; // open resource breakdown: 0 CPU, 1 RAM, 2 GPU, 3 VRAM
     bool restarting = false; // the Restart SteamVR button was pressed
@@ -260,12 +270,14 @@ struct Ui
         std::string time, date;
         std::string session; // time in VR so far ("1h 23m"), empty when unknown
         media::NowPlaying media;
+        std::shared_ptr<const lyrics::Result> lyrics; // for media's song, when the Lyrics switch is on and they're found
         std::vector<Battery> batteries;
     } watch;
     media::Player* player = nullptr;
     // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
-    // stats); zero-size when not shown. watchHover/watchPress: which one the pointer is on.
-    ImVec4 watchButtons[4] = {}; // ... 3 the performance card
+    // stats, the song's progress bar); zero-size when not shown. watchHover/watchPress: which one
+    // the pointer is on.
+    ImVec4 watchButtons[kWatchButtons] = {}; // ... 3 the performance card, 4 the progress bar (seek)
     perf::Stats perf;                   // the performance card's numbers
     // Each watch card this frame: its draw list (see DrawCardWindow), its rectangle and its
     // header buttons (0 pop out / put back on the wrist, 1 close) in its texture's pixels,
@@ -280,6 +292,13 @@ struct Ui
         float cursorDepth[2] = {};
         int handHover[2] = { -1, -1 };
         int hover = -1, press = -1; // a header button either hand is on (lit) / just pressed
+        // The Now playing card's media targets (kWatch* numbers; card pixels) and which one a
+        // hand is on / was just pressed.
+        ImVec4 media[kWatchButtons]{};
+        int mediaHover[2] = { -1, -1 }, mediaPress = -1;
+        // How far below the texture's middle the card's middle sits when it's on the wrist (px),
+        // so a card flying back can end exactly where it will be drawn.
+        float wristDrop = 0;
     } cards[kCardCount];
     // Add-on buttons (style "button") drawn this frame, on the wrist display (surface 0) or
     // the add-on panel card (surface 1), in that surface's pixels; and which one the
@@ -298,6 +317,11 @@ struct Ui
     int addonPress = -1;
     bool AddonButtonLit(int index) const { return index >= 0 && (addonHover[0] == index || addonHover[1] == index); }
     int watchHover = -1, watchPress = -1;
+    // The media card's lyric line last drawn, the one before it and when it changed (steady
+    // seconds; drives the slide, see kLyricSlideSeconds), and the song they belong to.
+    int lyricLine = -1, lyricPrev = -1;
+    double lyricChangedAt = -100;
+    std::string lyricKey;
     // Where the other controller's tip lines up with the wrist display (pixels) and how far
     // in front of it (meters), while it's close: drawn as a pointer dot.
     ImVec4 hudCards[2] = {}; // the wrist display's cards this frame (watch, add-ons), in pixels
@@ -429,6 +453,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder);
 void SaveWrist(const std::filesystem::path& folder, const WristSettings& w);
 vr::HmdMatrix34_t Mul(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b);
 vr::HmdMatrix34_t Inverse(const vr::HmdMatrix34_t& a);
+vr::HmdMatrix34_t Blend(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b, float turn, float move);
 void MirrorPose(float p[3][4]);
 vr::HmdMatrix34_t WristTransform(const WristSettings& w);
 vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w);
@@ -444,6 +469,8 @@ void DrawAddonsPage(Ui& ui, float width);
 bool CreateDevice(ComPtr<ID3D11Device>* device, ComPtr<ID3D11DeviceContext>* context);
 bool InitVr(vr::EVRApplicationType type, int attempts);
 void LoadLogo(ID3D11Device* device, Ui& ui);
+// The media card's cover: a texture for `art` in ui.texArt (null clears it).
+void SetMediaArt(ID3D11Device* device, Ui& ui, const std::shared_ptr<const media::Art>& art);
 // Tiled images (halftone, static): ImGui's DX11 backend clamps textures, so a draw callback
 // switches to a wrapping sampler for just those quads. TilingReady() is false until RenderTo
 // has run once (then DrawTiled draws nothing rather than a stretched streak).
@@ -463,6 +490,27 @@ inline bool g_cardFx = false;
 // RunOverlay redraws those every frame, since a card otherwise only redraws when it changes).
 inline constexpr float kSpark = 0.03f, kSquash = 0.08f, kAppearTime = 0.2f;
 inline bool g_cardAppearing[kCardCount] = {};
+// Popping a card off the watch (its pop-out button): when (media::SteadyNow(), 0 = never), for the
+// lift-off motion (RunOverlay) and the explosion (its first kLandTime), outline flash, light sweep and sparks (DrawCardWindow).
+inline constexpr double kPopTime = 0.5;
+inline double g_cardPopAt[kCardCount] = {};
+inline bool CardPopping(int k) { return g_cardPopAt[k] > 0 && media::SteadyNow() - g_cardPopAt[k] < kPopTime; }
+// Sending it back (the same button): it flies to its spot above the watch (kReturnTime, still
+// drawn in its floating layout), then lands there with an explosion, a flash and sparks (kLandTime more).
+inline constexpr double kReturnTime = 0.45, kLandTime = 0.28;
+inline double g_cardReturnAt[kCardCount] = {};
+inline bool CardReturning(int k) { return g_cardReturnAt[k] > 0 && media::SteadyNow() - g_cardReturnAt[k] < kReturnTime; }
+// Closing a card: an old TV switching off (it folds to a bright line, the line to a dot, the dot
+// fades), kCloseTime long, from g_cardCloseAt[k]. It stays on screen meanwhile (RunOverlay), and
+// an add-on's panel is only closed for real once it has played.
+inline constexpr double kCloseTime = 0.35;
+inline double g_cardCloseAt[kCardCount] = {};
+inline bool CardClosing(int k) { return g_cardCloseAt[k] > 0 && media::SteadyNow() - g_cardCloseAt[k] < kCloseTime; }
+inline bool CardLanding(int k)
+{
+    const double s = media::SteadyNow() - g_cardReturnAt[k];
+    return g_cardReturnAt[k] > 0 && s >= kReturnTime && s < kReturnTime + kLandTime;
+}
 // Which of the hand-inked outline's drawings is shown (they swap a few times a second, like a
 // hand-drawn line boiling). 0 outside the live overlay so screenshots stay the same.
 inline constexpr int kInkFrames = 3;
@@ -497,7 +545,9 @@ extern bool g_shotFloor; // screenshot.cpp
 extern bool g_demoHealthy; // screenshot.cpp
 extern bool g_demoOldQuest; // screenshot.cpp: --old-quest, a Quest app too old for this PC is searching
 extern bool g_demoNoMic;    // screenshot.cpp: --no-mic, Steam's virtual microphone is missing
-extern bool g_shotNoWatch, g_shotNoMedia, g_shotStats; // screenshot.cpp
+extern bool g_shotNoWatch, g_shotNoMedia, g_shotStats, g_shotLyrics, g_shotNoArt; // screenshot.cpp
+extern int g_shotWatchButtons;
+extern bool g_shotMediaCard;
 extern bool g_shotFloating; // screenshot.cpp
 extern std::string g_shotPress; // screenshot.cpp
 extern int g_shotHover; // screenshot.cpp

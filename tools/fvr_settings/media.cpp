@@ -1,17 +1,59 @@
 #include "media.h"
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Control.h>
+#include <winrt/Windows.Storage.Streams.h>
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 
 namespace media {
 
 using namespace winrt::Windows::Media::Control;
+namespace imaging = winrt::Windows::Graphics::Imaging;
+
+double SteadyNow()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 namespace {
+
+// The cover from Windows (any size and shape) -> kArtSize square, the middle kept. Null when
+// the app gives none (or it won't decode).
+std::shared_ptr<const Art> LoadArt(const winrt::Windows::Storage::Streams::IRandomAccessStreamReference& ref)
+{
+    if (!ref)
+        return nullptr;
+    const auto stream = ref.OpenReadAsync().get();
+    const auto decoder = imaging::BitmapDecoder::CreateAsync(stream).get();
+    const uint32_t w = decoder.PixelWidth(), h = decoder.PixelHeight();
+    if (w == 0 || h == 0)
+        return nullptr;
+    const double scale = static_cast<double>(kArtSize) / std::min(w, h);
+    const uint32_t sw = std::max<uint32_t>(kArtSize, static_cast<uint32_t>(std::lround(w * scale)));
+    const uint32_t sh = std::max<uint32_t>(kArtSize, static_cast<uint32_t>(std::lround(h * scale)));
+    imaging::BitmapTransform t;
+    t.ScaledWidth(sw);
+    t.ScaledHeight(sh);
+    t.InterpolationMode(imaging::BitmapInterpolationMode::Fant);
+    t.Bounds({ (sw - kArtSize) / 2, (sh - kArtSize) / 2, static_cast<uint32_t>(kArtSize), static_cast<uint32_t>(kArtSize) });
+    const auto data = decoder.GetPixelDataAsync(imaging::BitmapPixelFormat::Rgba8, imaging::BitmapAlphaMode::Straight, t,
+                                    imaging::ExifOrientationMode::RespectExifOrientation, imaging::ColorManagementMode::DoNotColorManage)
+                          .get();
+    const winrt::com_array<uint8_t> bytes = data.DetachPixelData();
+    if (bytes.size() < static_cast<size_t>(kArtSize) * kArtSize * 4)
+        return nullptr;
+    auto art = std::make_shared<Art>();
+    art->pixels.resize(static_cast<size_t>(kArtSize) * kArtSize);
+    std::memcpy(art->pixels.data(), bytes.data(), art->pixels.size() * 4);
+    return art;
+}
+
 
 std::string Utf8(const winrt::hstring& s)
 {
@@ -69,10 +111,10 @@ NowPlaying Player::Get() const
     return m_now;
 }
 
-void Player::Send(Command c)
+void Player::Send(Command c, double seconds)
 {
     std::lock_guard l(m_mutex);
-    m_commands.push_back(c);
+    m_commands.emplace_back(c, seconds);
 }
 
 void Player::SetDemo(const NowPlaying& np)
@@ -90,8 +132,15 @@ void Player::Run()
     }
     GlobalSystemMediaTransportControlsSessionManager manager{ nullptr };
     auto lastPoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    // The cover belongs to one song: fetched again when the song changes, and retried for a
+    // few polls while the app hasn't attached one yet (Spotify sends it a moment later).
+    std::string artKey;
+    std::shared_ptr<const Art> art;
+    int artTries = 0;
+    double timelineStart = 0, timelineEnd = 0, timelinePos = 0; // as Windows last reported them (for the log)
+    bool timelineLost = false;
     while (!m_stop) {
-        std::vector<Command> commands;
+        std::vector<std::pair<Command, double>> commands;
         {
             std::lock_guard l(m_mutex);
             commands.swap(m_commands);
@@ -110,14 +159,17 @@ void Player::Run()
             if (!session && !commands.empty() && log)
                 log("media: button pressed, but Windows reports nothing playing");
             if (session) {
-                for (const Command c : commands) {
-                    const char* name = c == Command::Previous ? "previous" : c == Command::Next ? "next" : "play/pause";
+                for (const auto& [c, seconds] : commands) {
+                    const char* name = c == Command::Previous ? "previous" : c == Command::Next ? "next" : c == Command::Seek ? "seek" : "play/pause";
                     bool ok = false;
                     try {
                         if (c == Command::Previous)
                             ok = session.TrySkipPreviousAsync().get();
                         else if (c == Command::Next)
                             ok = session.TrySkipNextAsync().get();
+                        else if (c == Command::Seek) // position in 100 ns units, from the timeline's start
+                            ok = session.TryChangePlaybackPositionAsync(
+                                session.GetTimelineProperties().StartTime().count() + static_cast<int64_t>(seconds * 1e7)).get();
                         else
                             ok = session.TryTogglePlayPauseAsync().get();
                     } catch (const winrt::hresult_error& e) {
@@ -142,6 +194,45 @@ void Player::Run()
                 np.canPrevious = controls.IsPreviousEnabled();
                 np.canNext = controls.IsNextEnabled();
                 np.canPlayPause = controls.IsPlayPauseToggleEnabled() || controls.IsPlayEnabled() || controls.IsPauseEnabled();
+                np.album = Utf8(props.AlbumTitle());
+
+                // Timeline: Windows gives the position as of LastUpdatedTime; while playing, it has
+                // moved on since. Kept as (position, steady time) so the panel can count on its own.
+                const auto timeline = session.GetTimelineProperties();
+                const double start = timeline.StartTime().count() / 1e7;
+                np.duration = std::max(0.0, timeline.EndTime().count() / 1e7 - start);
+                double pos = timeline.Position().count() / 1e7 - start;
+                timelineStart = start;
+                timelineEnd = timeline.EndTime().count() / 1e7;
+                timelinePos = timeline.Position().count() / 1e7;
+                if (np.playing) {
+                    const double since = std::chrono::duration<double>(winrt::clock::now() - timeline.LastUpdatedTime()).count();
+                    if (since > 0 && since < 24 * 3600)
+                        pos += since;
+                }
+                if (np.duration > 0)
+                    pos = std::min(pos, np.duration);
+                np.position = std::max(0.0, pos);
+                np.positionAt = SteadyNow();
+                np.canSeek = np.duration > 0 && controls.IsPlaybackPositionEnabled();
+
+                const std::string key = np.app + "\n" + np.title + "\n" + np.artist + "\n" + np.album;
+                if (key != artKey) {
+                    artKey = key;
+                    art = nullptr;
+                    artTries = 0;
+                }
+                if (!art && artTries < 8) {
+                    ++artTries;
+                    try {
+                        art = LoadArt(props.Thumbnail());
+                    } catch (...) {
+                        art = nullptr;
+                    }
+                    if (art && log)
+                        log("media: got the cover for \"" + np.title + "\"");
+                }
+                np.art = art;
             }
         } catch (const winrt::hresult_error& e) {
             if (log)
@@ -159,6 +250,29 @@ void Player::Run()
                                    (np.canPlayPause ? "yes" : "no") + ", next " + (np.canNext ? "yes" : "no")
                              : std::string("media: nothing playing"));
         std::lock_guard l(m_mutex);
+        const bool sameSong = np.available && m_now.available && np.app == m_now.app && np.title == m_now.title &&
+                              np.artist == m_now.artist && np.album == m_now.album;
+        // Some players (browsers) report no length for a while after a seek, until paused. Same
+        // song: keep counting from what we had (and what the seek set) rather than hide the bar.
+        if (sameSong && np.duration <= 0 && m_now.duration > 0) {
+            if (log && !timelineLost)
+                log("media: \"" + np.title + "\" timeline gone (reported start " + std::to_string(timelineStart) + " end " +
+                    std::to_string(timelineEnd) + " position " + std::to_string(timelinePos) + "): keeping the last one");
+            timelineLost = true;
+            np.duration = m_now.duration;
+            np.position = m_now.position;
+            np.positionAt = m_now.positionAt;
+            np.canSeek = m_now.canSeek;
+        } else if (np.duration > 0) {
+            timelineLost = false;
+        }
+        // A position that only moved on as expected isn't news (the panel counts it itself):
+        // keep the old one so nothing redraws for it.
+        if (np.available && m_now.available && np.playing == m_now.playing && np.duration == m_now.duration &&
+            std::fabs(np.PositionNow(np.positionAt) - m_now.PositionNow(np.positionAt)) < 0.75) {
+            np.position = m_now.position;
+            np.positionAt = m_now.positionAt;
+        }
         if (!(np == m_now)) {
             m_now = np;
             ++m_version;

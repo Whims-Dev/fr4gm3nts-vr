@@ -13,7 +13,7 @@ namespace perf {
 struct Stats
 {
     bool valid = false;
-    float fps = 0, avgFps = 0, targetFps = 0; // the game's frame rate; target = the headset's refresh rate
+    float fps = 0, avgFps = 0, targetFps = 0; // the game's frame rate (SteamVR's own with no game); target = the headset's refresh rate
     float gpuMs = 0, cpuMs = 0;               // recent frame times
     std::vector<float> gpuHistory, cpuHistory; // oldest first, one per frame (last ~2 s)
     float gpuLoad = -1, gpuTempC = -1;        // %, degrees; < 0 = unknown
@@ -40,6 +40,8 @@ private:
     uint32_t m_lastFrame = 0;
     double m_lastFast = 0, m_lastSlow = 0;
     std::vector<float> m_intervals; // recent frame intervals (ms), for the averages
+    double m_lastGameFrame = -100;  // when a game last handed SteamVR a frame
+    float m_compositorFps = 0;      // SteamVR's own frame rate (shown while no game is drawing)
     uint64_t m_lastIdle = 0, m_lastTotal = 0;
     // nvml.dll, loaded on first use
     void* m_nvml = nullptr;
