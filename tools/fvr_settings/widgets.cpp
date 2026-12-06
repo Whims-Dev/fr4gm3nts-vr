@@ -336,12 +336,12 @@ void TagPill(ImDrawList* dl, ImVec2 topRight, const char* text, const ImVec4& co
     ImGui::PopFont();
 }
 
-// Recent values as chunky bars (newest at the right), each the average of a slice of the
-// history so the row reads calm; ten quads, cheaper than a line.
+// Recent values as chunky bars (newest at the right), one stats update each (about half a
+// second), so the newest bar follows the number; ten quads, cheaper than a line.
 static void BarHistory(ImDrawList* dl, const std::vector<float>& v, ImVec2 a, ImVec2 b, const ImVec4& color)
 {
     constexpr int kBars = 10;
-    const size_t per = std::max<size_t>(1, kHistory / kBars);
+    constexpr size_t per = 1;
     float bars[kBars];
     int n = 0; // bars filled, from the right
     for (; n < kBars; ++n) {
