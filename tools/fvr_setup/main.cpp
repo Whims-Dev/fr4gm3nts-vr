@@ -421,28 +421,93 @@ struct SteamAudioDevice
 const SteamAudioDevice kSteamAudio[] = { { L"ROOT\\SteamStreamingSpeakers", L"SteamStreamingSpeakers" },
     { L"ROOT\\SteamStreamingMicrophone", L"SteamStreamingMicrophone" } };
 
-bool DevicePresent(const wchar_t* hardwareId)
+// Goes through the present devices with this hardware ID; `visit` gets each one's instance ID
+// ("ROOT\STEAMSTREAMINGMICROPHONE\0000") and returns false to stop.
+template <typename Visit>
+void ForEachDevice(const wchar_t* hardwareId, Visit visit)
 {
     HDEVINFO set = SetupDiGetClassDevsW(&kMediaClass, nullptr, nullptr, DIGCF_PRESENT);
     if (set == INVALID_HANDLE_VALUE)
-        return false;
-    bool found = false;
+        return;
     SP_DEVINFO_DATA info{ sizeof(info) };
-    for (DWORD i = 0; !found && SetupDiEnumDeviceInfo(set, i, &info); ++i) {
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &info); ++i) {
         wchar_t ids[1024] = {};
         if (!SetupDiGetDeviceRegistryPropertyW(set, &info, SPDRP_HARDWAREID, nullptr, reinterpret_cast<BYTE*>(ids), sizeof(ids) - 4, nullptr))
             continue;
+        bool match = false;
         for (const wchar_t* p = ids; *p; p += wcslen(p) + 1)
-            if (_wcsicmp(p, hardwareId) == 0)
-                found = true;
+            match = match || _wcsicmp(p, hardwareId) == 0;
+        wchar_t instance[512] = {};
+        if (match && SetupDiGetDeviceInstanceIdW(set, &info, instance, 512, nullptr) && !visit(set, info, std::wstring(instance)))
+            break;
     }
     SetupDiDestroyDeviceInfoList(set);
-    return found;
+}
+
+std::vector<std::wstring> DeviceInstances(const wchar_t* hardwareId)
+{
+    std::vector<std::wstring> r;
+    ForEachDevice(hardwareId, [&](HDEVINFO, SP_DEVINFO_DATA&, const std::wstring& id) { r.push_back(id); return true; });
+    return r;
+}
+
+bool DevicePresent(const wchar_t* hardwareId)
+{
+    return !DeviceInstances(hardwareId).empty();
 }
 
 bool SteamAudioPresent()
 {
     return std::all_of(std::begin(kSteamAudio), std::end(kSteamAudio), [](const SteamAudioDevice& d) { return DevicePresent(d.hardwareId); });
+}
+
+// Older FragmentsVR installers (0.1.3, 0.1.4) added the devices as ROOT\MEDIA\000N. Steam doesn't
+// see those as its own and adds its pair (ROOT\STEAMSTREAMING...\0000) the next time it needs them,
+// and with two copies of the same device the headset mic came through broken up and barely
+// audible. Ours are the ROOT\MEDIA ones.
+bool IsOurOldInstance(const std::wstring& id)
+{
+    return _wcsnicmp(id.c_str(), L"ROOT\\MEDIA\\", 11) == 0;
+}
+
+bool SteamAudioDuplicated()
+{
+    for (const auto& d : kSteamAudio)
+        if (DeviceInstances(d.hardwareId).size() > 1)
+            return true;
+    return false;
+}
+
+// Removes our old copies where there are two (keeps Steam's own, or one of ours if all are ours).
+// Needs administrator rights. Returns how many were removed, -1 if one couldn't be.
+int RemoveDuplicateSteamAudio()
+{
+    int removed = 0;
+    for (const auto& d : kSteamAudio) {
+        const std::vector<std::wstring> all = DeviceInstances(d.hardwareId);
+        if (all.size() < 2)
+            continue;
+        const bool steamHasOne = std::any_of(all.begin(), all.end(), [](const std::wstring& id) { return !IsOurOldInstance(id); });
+        bool keptOne = steamHasOne;
+        for (const std::wstring& id : all) {
+            if (!IsOurOldInstance(id))
+                continue;
+            if (!keptOne) { // all are ours: keep the first
+                keptOne = true;
+                continue;
+            }
+            HDEVINFO set = SetupDiCreateDeviceInfoList(&kMediaClass, nullptr);
+            SP_DEVINFO_DATA info{ sizeof(info) };
+            const bool ok = set != INVALID_HANDLE_VALUE && SetupDiOpenDeviceInfoW(set, id.c_str(), nullptr, 0, &info) &&
+                            SetupDiCallClassInstaller(DIF_REMOVE, set, &info);
+            if (set != INVALID_HANDLE_VALUE)
+                SetupDiDestroyDeviceInfoList(set);
+            if (!ok)
+                return -1;
+            ++removed;
+        }
+    }
+    return removed;
 }
 
 // <Steam>\bin\drivers.exe, if Steam is installed.
@@ -479,16 +544,9 @@ bool SignatureValid(const fs::path& file)
     return r == ERROR_SUCCESS;
 }
 
-// Adds whichever of the two devices is missing. Returns what to tell the user ("" = nothing to say).
-std::string InstallSteamAudio()
+// Unpacks the two drivers from Steam's archive into a fresh temp folder; returns it ("" on failure).
+fs::path UnpackSteamDrivers(const fs::path& archive)
 {
-    if (SteamAudioPresent())
-        return {};
-    const fs::path archive = SteamDriversArchive();
-    if (archive.empty())
-        return "Steam's audio devices are missing and Steam's driver files weren't found: no headset mic.";
-    if (!SignatureValid(archive))
-        return "Steam's audio devices are missing and Steam's driver files aren't signed as expected: no headset mic.";
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     const fs::path dir = fs::path(tmp) / L"FragmentsVR-steam-audio";
@@ -499,45 +557,73 @@ std::string InstallSteamAudio()
     GetSystemDirectoryW(sys, MAX_PATH);
     std::wstring cmd = L"\"" + (fs::path(sys) / L"tar.exe").wstring() + L"\" -xf \"" + archive.wstring() + L"\" -C \"" + dir.wstring() + L"\"";
     for (const auto& d : kSteamAudio) {
-        const std::wstring lower = [&] {
-            std::wstring s = d.file;
-            std::transform(s.begin(), s.end(), s.begin(), ::towlower);
-            return s;
-        }();
+        std::wstring lower = d.file;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
         for (const std::wstring& f : { std::wstring(d.file) + L".inf", std::wstring(d.file) + L".sys", lower + L".cat" })
             cmd += L" drivers/Windows10/x64/" + f;
     }
-    std::string out;
-    if (RunProcess(cmd, &out, 30000) != 0) {
+    if (RunProcess(cmd, nullptr, 30000) != 0) {
         fs::remove_all(dir, ec);
-        return "Couldn't unpack Steam's audio drivers: no headset mic.";
+        return {};
     }
-    const fs::path drivers = dir / L"drivers" / L"Windows10" / L"x64";
+    return dir;
+}
+
+fs::path SteamDriverInf(const fs::path& dir, const SteamAudioDevice& d)
+{
+    return dir / L"drivers" / L"Windows10" / L"x64" / (std::wstring(d.file) + L".inf");
+}
+
+// A root device with this hardware ID (instance ROOT\<enumName>\000N), then its driver: what
+// "devcon install" does. Needs administrator rights.
+bool AddSteamAudioDevice(const SteamAudioDevice& d, const wchar_t* enumName, const fs::path& inf)
+{
+    HDEVINFO set = SetupDiCreateDeviceInfoList(&kMediaClass, nullptr);
+    if (set == INVALID_HANDLE_VALUE)
+        return false;
+    SP_DEVINFO_DATA info{ sizeof(info) };
+    std::wstring ids = std::wstring(d.hardwareId) + L'\0' + L'\0';
+    BOOL reboot = FALSE;
+    const bool ok = SetupDiCreateDeviceInfoW(set, enumName, &kMediaClass, nullptr, nullptr, DICD_GENERATE_ID, &info) &&
+                    SetupDiSetDeviceRegistryPropertyW(set, &info, SPDRP_HARDWAREID, reinterpret_cast<const BYTE*>(ids.c_str()),
+                        static_cast<DWORD>(ids.size() * sizeof(wchar_t))) &&
+                    SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &info) &&
+                    UpdateDriverForPlugAndPlayDevicesW(nullptr, d.hardwareId, inf.c_str(), INSTALLFLAG_FORCE, &reboot);
+    if (!ok) { // don't leave a device without a driver behind
+        const DWORD err = GetLastError();
+        SetupDiCallClassInstaller(DIF_REMOVE, set, &info);
+        SetLastError(err);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return ok;
+}
+// Adds whichever of the two devices is missing. Returns what to tell the user ("" = nothing to say).
+std::string InstallSteamAudio()
+{
+    if (SteamAudioDuplicated()) {
+        const int removed = RemoveDuplicateSteamAudio();
+        if (removed < 0)
+            return "Couldn't remove a second copy of Steam's audio devices: the headset mic may sound broken up.";
+        if (SteamAudioPresent())
+            return removed > 0 ? "Removed a second copy of Steam's audio devices (it made the headset mic sound broken up)." : std::string();
+    }
+    if (SteamAudioPresent())
+        return {};
+    const fs::path archive = SteamDriversArchive();
+    if (archive.empty())
+        return "Steam's audio devices are missing and Steam's driver files weren't found: no headset mic.";
+    if (!SignatureValid(archive))
+        return "Steam's audio devices are missing and Steam's driver files aren't signed as expected: no headset mic.";
+    std::error_code ec;
+    const fs::path dir = UnpackSteamDrivers(archive);
+    if (dir.empty())
+        return "Couldn't unpack Steam's audio drivers: no headset mic.";
     std::string result;
     for (const auto& d : kSteamAudio) {
         if (DevicePresent(d.hardwareId))
             continue;
-        const fs::path inf = drivers / (std::wstring(d.file) + L".inf");
-        // A root device with this hardware ID, then its driver (what "devcon install" does).
-        bool ok = false;
-        HDEVINFO set = SetupDiCreateDeviceInfoList(&kMediaClass, nullptr);
-        if (set != INVALID_HANDLE_VALUE) {
-            SP_DEVINFO_DATA info{ sizeof(info) };
-            std::wstring ids = std::wstring(d.hardwareId) + L'\0' + L'\0';
-            BOOL reboot = FALSE;
-            ok = SetupDiCreateDeviceInfoW(set, L"MEDIA", &kMediaClass, nullptr, nullptr, DICD_GENERATE_ID, &info) &&
-                 SetupDiSetDeviceRegistryPropertyW(set, &info, SPDRP_HARDWAREID, reinterpret_cast<const BYTE*>(ids.c_str()),
-                     static_cast<DWORD>(ids.size() * sizeof(wchar_t))) &&
-                 SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &info) &&
-                 UpdateDriverForPlugAndPlayDevicesW(nullptr, d.hardwareId, inf.c_str(), INSTALLFLAG_FORCE, &reboot);
-            if (!ok) { // don't leave a device without a driver behind
-                const DWORD err = GetLastError();
-                SetupDiCallClassInstaller(DIF_REMOVE, set, &info);
-                SetLastError(err);
-            }
-            SetupDiDestroyDeviceInfoList(set);
-        }
-        if (!ok) {
+        // Named like Steam names its own (ROOT\STEAMSTREAMINGMICROPHONE\000N), so Steam doesn't add a second pair.
+        if (!AddSteamAudioDevice(d, d.file, SteamDriverInf(dir, d))) {
             char b[160];
             snprintf(b, sizeof b, "Couldn't add %ls (error %lu).", d.file, GetLastError());
             result += result.empty() ? b : std::string(" ") + b;
@@ -547,6 +633,42 @@ std::string InstallSteamAudio()
     return result.empty() ? "Added Steam's audio devices for headset sound and mic." : result;
 }
 
+// --test-steam-audio-dupes (as administrator; a test, writes the result file): adds an old-style
+// ROOT\MEDIA copy of the microphone, lets InstallSteamAudio clean it up, then adds a Steam-named one
+// to show its instance ID and removes that again.
+std::string TestSteamAudioDuplicates()
+{
+    auto list = [] {
+        std::string r;
+        for (const std::wstring& id : DeviceInstances(kSteamAudio[1].hardwareId))
+            r += "  " + Narrow(id) + "\n";
+        return r;
+    };
+    std::string r = "before:\n" + list();
+    const fs::path archive = SteamDriversArchive();
+    const fs::path dir = archive.empty() ? fs::path() : UnpackSteamDrivers(archive);
+    if (dir.empty())
+        return r + "unpack failed\n";
+    const fs::path inf = SteamDriverInf(dir, kSteamAudio[1]);
+    r += std::string("add old-style copy: ") + (AddSteamAudioDevice(kSteamAudio[1], L"MEDIA", inf) ? "ok" : "FAILED") + "\n" + list();
+    r += std::string("duplicated: ") + (SteamAudioDuplicated() ? "yes" : "no") + "\n";
+    r += "InstallSteamAudio: " + InstallSteamAudio() + "\n" + list();
+    const std::vector<std::wstring> had = DeviceInstances(kSteamAudio[1].hardwareId);
+    r += std::string("add Steam-named copy: ") + (AddSteamAudioDevice(kSteamAudio[1], kSteamAudio[1].file, inf) ? "ok" : "FAILED") + "\n" + list();
+    for (const std::wstring& id : DeviceInstances(kSteamAudio[1].hardwareId)) {
+        if (std::find(had.begin(), had.end(), id) != had.end())
+            continue;
+        HDEVINFO set = SetupDiCreateDeviceInfoList(&kMediaClass, nullptr);
+        SP_DEVINFO_DATA info{ sizeof(info) };
+        const bool ok = SetupDiOpenDeviceInfoW(set, id.c_str(), nullptr, 0, &info) && SetupDiCallClassInstaller(DIF_REMOVE, set, &info);
+        SetupDiDestroyDeviceInfoList(set);
+        r += "remove " + Narrow(id) + ": " + (ok ? "ok" : "FAILED") + "\n";
+    }
+    r += "after:\n" + list();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    return r;
+}
 bool Elevated()
 {
     HANDLE token = nullptr;
@@ -572,7 +694,7 @@ fs::path SelfPath();
 // with /steam-audio as administrator (one UAC prompt) and reads what it says.
 std::string InstallSteamAudioElevated(bool wait = true)
 {
-    if (SteamAudioPresent())
+    if (SteamAudioPresent() && !SteamAudioDuplicated())
         return {};
     if (Elevated())
         return InstallSteamAudio();
@@ -608,7 +730,8 @@ std::string CheckSteamAudio()
 {
     std::string r;
     for (const auto& d : kSteamAudio)
-        r += Narrow(d.hardwareId) + (DevicePresent(d.hardwareId) ? ": present\n" : ": missing\n");
+        for (const std::wstring& id : DeviceInstances(d.hardwareId))
+            r += Narrow(d.hardwareId) + ": " + Narrow(id) + (IsOurOldInstance(id) ? " (old FragmentsVR copy)" : "") + "\n";
     const fs::path archive = SteamDriversArchive();
     r += "archive: " + (archive.empty() ? std::string("not found") : Narrow(archive.wstring())) + "\n";
     if (archive.empty())
@@ -669,6 +792,8 @@ void RunChecks()
             g.checks.push_back({ "Headset sound and mic", "Steam's audio devices will be added", 0 });
         else
             g.checks.push_back({ "Steam's audio devices not found", "No headset mic. Make sure Steam is installed", 1 });
+    } else if (SteamAudioDuplicated()) {
+        g.checks.push_back({ "Headset sound and mic", "A second copy of Steam's audio devices will be removed", 0 });
     }
     // Only worth a row when there is something to say.
     if (!OtherDrivers(g.dir / L"fragments").empty())
@@ -2169,6 +2294,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
             std::ofstream(SteamAudioResultFile(), std::ios::trunc) << r;
             LocalFree(argv);
             return check || SteamAudioPresent() ? 0 : 1;
+        } else if (a == L"--test-steam-audio-dupes") {
+            std::ofstream(SteamAudioResultFile(), std::ios::trunc) << TestSteamAudioDuplicates(); // test helper, as administrator
+            LocalFree(argv);
+            return 0;
         } else if (_wcsnicmp(a.c_str(), L"/closepid=", 10) == 0) {
             closePid = static_cast<DWORD>(_wtoi(a.c_str() + 10));
         } else if (a == L"--shot" && i + 1 < argc) {
