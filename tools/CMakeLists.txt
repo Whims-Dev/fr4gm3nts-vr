@@ -78,6 +78,29 @@ add_custom_command(TARGET fvr_settings POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_SOURCE_DIR}/addons ${FVR_SETTINGS_DIR}/addons)
 
+# Encoder test: same encoder classes as the driver, no SteamVR needed. Sits next to the
+# driver so it ships with it (a friend with an AMD card can run it and send the log).
+set(DRIVER_SRC ${CMAKE_SOURCE_DIR}/driver/src)
+add_executable(fvr_enctest
+    fvr_enctest/main.cpp
+    ${DRIVER_SRC}/video_encoder.cpp
+    ${DRIVER_SRC}/nvenc_encoder.cpp
+    ${DRIVER_SRC}/amf_encoder.cpp
+)
+target_include_directories(fvr_enctest PRIVATE ${DRIVER_SRC})
+target_include_directories(fvr_enctest SYSTEM PRIVATE
+    ${FRAGMENTS_THIRD_PARTY}/nv-codec-headers/include ${FRAGMENTS_THIRD_PARTY}/amf/amf/public/include)
+target_compile_definitions(fvr_enctest PRIVATE FVR_LOG_CONSOLE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+if(MSVC)
+    target_compile_options(fvr_enctest PRIVATE /W4 /permissive- /utf-8)
+endif()
+target_link_libraries(fvr_enctest PRIVATE d3d11 dxgi)
+set_target_properties(fvr_enctest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${FVR_SETTINGS_DIR}
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG ${FVR_SETTINGS_DIR}
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${FVR_SETTINGS_DIR}
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${FVR_SETTINGS_DIR})
+
 # Installer wizard: build\installer\base\fvr_setup.exe; scripts\make_installer.ps1 appends the files to install.
 enable_language(RC)
 add_executable(fvr_setup WIN32

@@ -5,7 +5,7 @@ Steam Link and Virtual Desktop. SteamVR stays the runtime, so its dashboard and 
 Steam overlay (including in-VR store purchases) work as usual.
 
 - **PC:** a SteamVR driver (`driver/`) that renders through SteamVR's direct mode,
-  encodes HEVC on the NVIDIA GPU (NVENC) and streams over Wi-Fi, plus a settings panel
+  encodes HEVC on the GPU (NVENC on NVIDIA, AMF on AMD) and streams over Wi-Fi, plus a settings panel
   (`tools/fvr_settings/`) in the SteamVR dashboard.
 - **Quest:** a native OpenXR app (`quest/`) that finds the PC on its own, decodes in
   hardware, and sends head, controller, eye and face tracking back.
@@ -40,8 +40,11 @@ Steam overlay (including in-VR store purchases) work as usual.
 
 FragmentsVR is an early beta made and tested by one person. What to expect:
 
-- **NVIDIA graphics cards only.** Video is encoded with NVENC. AMD (AMF) and Intel are not
-  supported yet; the installer says so and stops.
+- **NVIDIA or AMD graphics cards.** Video is encoded with NVENC on NVIDIA and AMF on AMD. AMD
+  support is new and has not been tried on a real AMD card yet. Intel is not supported; the
+  installer says so and stops. To check a PC's encoder without SteamVR or a headset, run
+  `fvr_enctest.exe` from the install folder (`fragments\bin\win64`): it encodes a few seconds
+  of test video and writes a log to `%TEMP%\FragmentsVR-enctest`.
 - **Tested headsets:** Quest Pro and Quest 2. Quest 3 and 3S should work but have never been tried.
   Eye and face tracking need a Quest Pro.
 - **Windows only**, with SteamVR as the runtime. Tested on Windows 11 on a single PC so far; the
@@ -54,7 +57,7 @@ FragmentsVR is an early beta made and tested by one person. What to expect:
 
 ## Install
 
-Run `FragmentsVR-Setup-<version>.exe`. It checks your PC (SteamVR, an NVIDIA card with NVENC,
+Run `FragmentsVR-Setup-<version>.exe`. It checks your PC (SteamVR, an NVIDIA or AMD card's video encoder,
 your network), installs the driver and settings panel for your user (no admin needed), registers
 the driver with SteamVR, and installs the Quest app on a headset plugged in over USB (Quest
 developer mode needed; the installer walks through it). Close SteamVR first.
@@ -71,7 +74,7 @@ uninstall to switch back. The PC driver and Quest app must be the same protocol 
 
 ## Requirements (building from source)
 
-- Windows, SteamVR, an NVIDIA GPU (NVENC HEVC). AMD and Intel cards are not supported yet.
+- Windows, SteamVR, an NVIDIA GPU (NVENC HEVC) or AMD GPU (AMF HEVC). Intel cards are not supported yet.
 - Visual Studio Build Tools (C++), CMake, Ninja, Python 3
 - For the Quest app: Android SDK + NDK r29, JDK 17, ADB
 - A Quest Pro or Quest 2 (Quest 3/3S untested; eye/face tracking needs a Quest Pro)
@@ -79,7 +82,7 @@ uninstall to switch back. The PC driver and Quest app must be the same protocol 
 ## Build and run
 
 ```powershell
-.\scripts\fetch_deps.ps1     # OpenVR SDK, NVENC headers, OpenXR loader, Dear ImGui (pinned versions)
+.\scripts\fetch_deps.ps1     # OpenVR SDK, NVENC + AMF headers, OpenXR loader, Dear ImGui (pinned versions)
 .\scripts\build.ps1          # PC driver, settings panel, fvrctl, the installer program
 .\quest\build.ps1            # the Quest app (add -Install to also put it on a plugged-in headset)
 .\scripts\make_installer.ps1 # build\installer\FragmentsVR-Setup-<version>.exe (needs both builds above)
@@ -116,6 +119,6 @@ reset-to-default button.
 
 ## Credits
 
-Built on Dear ImGui, Lua, the OpenVR SDK, NVIDIA's codec headers, the OpenXR loader and Android's adb.
+Built on Dear ImGui, Lua, the OpenVR SDK, NVIDIA's codec headers, AMD's AMF headers, the OpenXR loader and Android's adb.
 FragmentsVR is MIT licensed ([`LICENSE`](LICENSE)). The licenses of the software it builds on are in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), which the installer also installs.

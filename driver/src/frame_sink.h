@@ -1,7 +1,7 @@
 #pragma once
 
 #include "config.h"
-#include "nvenc_encoder.h"
+#include "video_encoder.h"
 
 #include <openvr_driver.h>
 
@@ -28,7 +28,7 @@ class PreviewWindow;
 // popups (such as purchase confirmations), side by side for both eyes.
 //
 //   SteamVR present thread:  shared backbuffer --copy--> slot texture --> queue
-//   encoder thread:          newest queued slot --NVENC--> HEVC access unit --> callback / recording
+//   encoder thread:          newest queued slot --NVENC/AMF--> HEVC access unit --> callback / recording
 //
 // The present thread never waits for the encoder; if encoding falls behind, the
 // oldest unencoded frames are dropped so latency doesn't pile up.
@@ -112,7 +112,9 @@ private:
     int m_nextSlot = 0;
     std::atomic<bool> m_encoderFailed{ false };
 
-    NvencEncoder m_encoder;
+    std::unique_ptr<VideoEncoder> m_encoder; // null until the first frame (or when none works)
+    uint32_t m_gpuVendor = 0;
+    std::atomic<const char*> m_encoderName{ "none" }; // "NVENC" / "AMF" (static strings)
     std::thread m_encodeThread;
     std::atomic<bool> m_running{ false };
     std::mutex m_queueMutex;

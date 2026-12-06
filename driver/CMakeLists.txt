@@ -11,7 +11,9 @@ add_library(driver_fragments SHARED
     src/direct_mode.cpp
     src/virtual_display.cpp
     src/network_server.cpp
+    src/video_encoder.cpp
     src/nvenc_encoder.cpp
+    src/amf_encoder.cpp
     src/preview_window.cpp
     src/vsync_clock.cpp
 )
@@ -19,6 +21,7 @@ add_library(driver_fragments SHARED
 target_include_directories(driver_fragments SYSTEM PRIVATE
     ${FRAGMENTS_THIRD_PARTY}/openvr/headers
     ${FRAGMENTS_THIRD_PARTY}/nv-codec-headers/include
+    ${FRAGMENTS_THIRD_PARTY}/amf/amf/public/include
 )
 target_include_directories(driver_fragments PRIVATE src ${CMAKE_SOURCE_DIR}/protocol)
 

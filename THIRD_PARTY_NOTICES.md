@@ -9,6 +9,7 @@ against the following software. Their licenses are reproduced below, as they req
 | Lua 5.4 (Lua.org, PUC-Rio) | the add-on scripts | MIT |
 | OpenVR SDK (Valve) | the SteamVR driver and panel (`openvr_api.dll`) | BSD 3-Clause |
 | NVIDIA Video Codec SDK headers via FFmpeg's nv-codec-headers | hardware video encoding (NVENC); the encoder itself is part of your NVIDIA driver | MIT |
+| AMD Advanced Media Framework (AMF) SDK headers | hardware video encoding on AMD cards; the encoder itself is part of your AMD driver | MIT |
 | OpenXR loader (Khronos Group) | the Quest app (`libopenxr_loader.so`) | Apache 2.0 |
 | Android platform-tools: adb (Google) | installing the Quest app; shipped unchanged in `tools/adb`, with its own `NOTICE.txt` | Apache 2.0 |
 
@@ -123,6 +124,33 @@ OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
 NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
 HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
 WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+
+---
+
+## AMD AMF SDK headers (MIT)
+
+Copyright (c) 2016 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+AMD's notice with these headers: AMD grants no license to patents or other rights
+in video coding standards such as HEVC/H.265.
 
 ---
 

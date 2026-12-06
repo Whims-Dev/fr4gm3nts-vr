@@ -1,6 +1,6 @@
 #pragma once
 
-#include "nvenc_encoder.h"
+#include "video_encoder.h"
 
 #include <fvr_protocol.h>
 

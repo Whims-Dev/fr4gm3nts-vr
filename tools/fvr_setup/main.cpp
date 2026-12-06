@@ -402,10 +402,13 @@ void RunChecks()
     std::error_code ec;
     wchar_t sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);
+    // The encoder runtimes ship with the display drivers (the driver picks by GPU vendor).
     if (fs::exists(fs::path(sys) / L"nvEncodeAPI64.dll", ec))
         g.checks.push_back({ "NVIDIA graphics card", "Video encoder (NVENC) found", 0 });
+    else if (fs::exists(fs::path(sys) / L"amfrt64.dll", ec))
+        g.checks.push_back({ "AMD graphics card", "Video encoder (AMF) found. AMD support is new", 1 });
     else
-        g.checks.push_back({ "An NVIDIA graphics card is needed", "AMD and Intel cards are not supported yet", 2 });
+        g.checks.push_back({ "An NVIDIA or AMD graphics card is needed", "Intel cards are not supported yet", 2 });
 
     // How this PC reaches the router. Nothing is shown when it cannot be told.
     if (HasWiredConnection()) {

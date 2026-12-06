@@ -20,8 +20,8 @@ namespace fvr {
 
 namespace {
 
-// NVENC reads 8-bit RGBA/BGRA directly. Slot textures use the plain UNORM member
-// of the backbuffer's format family so CopyResource is legal and NVENC accepts it.
+// The encoders read 8-bit RGBA/BGRA directly. Slot textures use the plain UNORM member
+// of the backbuffer's format family so CopyResource is legal and the encoder accepts it.
 DXGI_FORMAT EncodableFormatFor(DXGI_FORMAT src)
 {
     switch (src) {
@@ -121,7 +121,7 @@ bool FrameSink::Init(const Config& config)
         return false;
     }
 
-    // The present thread copies and the encoder thread waits on queries / runs NVENC,
+    // The present thread copies and the encoder thread waits on queries / runs the encoder,
     // both on this device's immediate context.
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(m_context.As(&mt)))
@@ -131,10 +131,11 @@ bool FrameSink::Init(const Config& config)
 
     m_adapterLuid = (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
                     desc.AdapterLuid.LowPart;
+    m_gpuVendor = desc.VendorId;
 
     char name[128]{};
     WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
-    Log("using GPU '%s' (%llu MB VRAM)", name,
+    Log("using GPU '%s' (vendor 0x%04x, %llu MB VRAM)", name, static_cast<unsigned>(desc.VendorId),
         static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024 * 1024)));
 
     m_statsStart = VsyncClock::Now();
@@ -158,7 +159,7 @@ void FrameSink::Shutdown()
         }
     }
 
-    m_encoder.Shutdown();
+    m_encoder.reset();
     m_preview = nullptr;
     for (Slot& s : m_slots) {
         s.texture.Reset();
@@ -194,7 +195,9 @@ bool FrameSink::EnsureSlots(const D3D11_TEXTURE2D_DESC& frameDesc)
         std::lock_guard l(m_queueMutex);
         m_queue.clear();
     }
-    m_encoder.Shutdown();
+    m_encoderFailed = true;
+    m_encoderName = "none";
+    m_encoder.reset();
 
     for (Slot& s : m_slots) {
         s.texture.Reset();
@@ -232,16 +235,23 @@ bool FrameSink::EnsureSlots(const D3D11_TEXTURE2D_DESC& frameDesc)
         es.fps = static_cast<uint32_t>(m_config.refreshRate + 0.5f);
         es.bitrateBps = m_config.bitrateMbps * 1'000'000u;
         es.preset = m_config.encoderPreset;
-        if (m_encoder.Init(m_device.Get(), es)) {
-            bool allRegistered = true;
-            for (Slot& s : m_slots)
-                allRegistered = allRegistered && m_encoder.RegisterTexture(s.texture.Get());
-            m_encoderFailed = !allRegistered;
+        // NVENC on NVIDIA, AMF on AMD (the "encoder" setting can force one).
+        for (EncoderKind kind : EncodersFor(m_gpuVendor, m_config.encoder.c_str())) {
+            m_encoder = CreateEncoder(kind);
+            if (m_encoder->Init(m_device.Get(), es)) {
+                bool allRegistered = true;
+                for (Slot& s : m_slots)
+                    allRegistered = allRegistered && m_encoder->RegisterTexture(s.texture.Get());
+                m_encoderFailed = !allRegistered;
+            }
+            if (!m_encoderFailed) {
+                m_encoderName = m_encoder->Name();
+                break;
+            }
+            m_encoder.reset();
         }
-        if (m_encoderFailed) {
-            Log("encoder unavailable; preview only");
-            m_encoder.Shutdown();
-        }
+        if (m_encoderFailed)
+            Log("no hardware encoder works on this GPU; preview only");
     }
 
     m_keyframeRequested = true;
@@ -339,10 +349,10 @@ void FrameSink::EncodeThreadMain()
                 SwitchToThread(); // usually done already; don't burn a core if not
 
             if (const uint32_t bitrate = m_pendingBitrate.exchange(0))
-                m_encoder.SetBitrate(bitrate);
+                m_encoder->SetBitrate(bitrate);
             const bool keyframe = m_keyframeRequested.exchange(false);
             const double t0 = VsyncClock::Now();
-            const bool ok = m_encoder.Encode(slot.texture.Get(), slot.frameId, keyframe, frame);
+            const bool ok = m_encoder->Encode(slot.texture.Get(), slot.frameId, keyframe, frame);
             const double t1 = VsyncClock::Now();
             const double presentTime = slot.presentTime;
             frame.trackingTimeUs = slot.trackingTimeUs;
@@ -376,7 +386,7 @@ void FrameSink::EncodeThreadMain()
 
 std::string FrameSink::StartRecording(double seconds)
 {
-    if (m_encoderFailed || !m_encoder.IsReady())
+    if (m_encoderFailed) // (m_encoder itself belongs to the present/encoder threads)
         return "error: encoder isn't running (is SteamVR showing anything yet?)";
     seconds = std::clamp(seconds, 0.5, 120.0);
 
@@ -496,9 +506,9 @@ std::string FrameSink::StatsLines()
     std::lock_guard l(m_statsMutex);
     char b[384];
     snprintf(b, sizeof(b),
-        "renderFps=%.1f\nencodeFps=%.1f\nencodeMs=%.2f\nkeyframes=%llu\nencoder=%d\nframeWaitMs=%.1f\nframesSkipped=%llu\ngpuPriority=%s\n",
+        "renderFps=%.1f\nencodeFps=%.1f\nencodeMs=%.2f\nkeyframes=%llu\nencoder=%d\nencoderName=%s\nframeWaitMs=%.1f\nframesSkipped=%llu\ngpuPriority=%s\n",
         m_lastPresentFps, m_lastEncodeFps, m_lastEncodeMs, static_cast<unsigned long long>(m_lastKeyframes), m_encoderFailed ? 0 : 1,
-        m_lastFrameWaitMs, static_cast<unsigned long long>(m_lastSkipped), m_gpuPriority);
+        m_encoderName.load(), m_lastFrameWaitMs, static_cast<unsigned long long>(m_lastSkipped), m_gpuPriority);
     return b;
 }
 

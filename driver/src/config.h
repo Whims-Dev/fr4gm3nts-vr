@@ -38,9 +38,10 @@ struct Config
 
     bool showPreviewWindow = false; // debug mirror; costs ~45 MB of VRAM
 
-    // Video encoding (NVENC HEVC).
+    // Video encoding (HEVC on NVENC or AMD's AMF, picked by GPU vendor).
     uint32_t bitrateMbps = 100;
     uint32_t encoderPreset = 3; // P1 fastest .. P7 best quality
+    std::string encoder = "auto"; // "auto", "nvenc" or "amf" (settings file only, for testing)
 
     // Foveated encoding: the middle `foveationCenterSize` of each eye (around the lens
     // center, per axis) gets `foveationDensity` times the plain pixel density; edges less.
@@ -109,6 +110,12 @@ inline Config LoadConfig()
     s->GetString(kSettingsSection, "recordDir", dir, sizeof(dir), &err);
     if (err == vr::VRSettingsError_None)
         c.recordDir = dir;
+
+    char encoder[16]{};
+    err = vr::VRSettingsError_None;
+    s->GetString(kSettingsSection, "encoder", encoder, sizeof(encoder), &err);
+    if (err == vr::VRSettingsError_None && encoder[0])
+        c.encoder = encoder;
 
     char display[256]{};
     err = vr::VRSettingsError_None;
