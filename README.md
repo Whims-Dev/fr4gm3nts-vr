@@ -20,6 +20,7 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Quest Pro controllers as SteamVR Oculus Touch controllers, with haptics and finger
   curl (skeletal input) from the touch sensors
 - Game audio to the headset and the headset mic back to the PC, through Steam's virtual audio devices
+  (the installer adds them from your Steam install when they're missing: no Steam Link or Remote Play needed)
 - Quest Pro eye and face tracking to VRChat over OSC
 - Display controls: local dimming, gamma, brightness, contrast, saturation, and the headset's own
   picture filter (off, sharpening, or sharpening + super sampling)
