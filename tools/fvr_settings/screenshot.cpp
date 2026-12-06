@@ -126,15 +126,15 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         std::copy(hl, hl + 3, b.handPos[0]);
         std::copy(hr, hr + 3, b.handPos[1]);
         Ui::BodyView::Tracker t;
-        // A SlimeVR set like the user's: chest, hip, both knees (thigh trackers), both feet.
+        // A SlimeVR set like the user's: chest, hip, both thighs, both ankles.
         auto add = [&](int role, float battery, float x, float y, float z) {
             t.role = role, t.battery = battery, t.p[0] = x, t.p[1] = y, t.p[2] = z;
             b.trackers.push_back(t);
         };
         add(Ui::Chest, 0.91f, 0.1f, 1.24f, -0.15f);
         add(Ui::Hip, 0.86f, 0.1f, 0.98f, -0.2f);
-        add(Ui::LeftKnee, 0.74f, -0.03f, 0.54f, -0.28f);
-        add(Ui::RightKnee, 0.69f, 0.24f, 0.54f, -0.3f);
+        add(Ui::LeftKnee, 0.74f, -0.02f, 0.68f, -0.26f);
+        add(Ui::RightKnee, 0.69f, 0.22f, 0.68f, -0.30f);
         add(Ui::LeftFoot, 0.88f, -0.05f, 0.1f, -0.1f);
         add(Ui::RightFoot, 0.18f, 0.27f, 0.12f, -0.3f);
         ui.viewYaw = 24, ui.viewPitch = 12;

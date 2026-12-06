@@ -191,6 +191,18 @@ static std::vector<Ui::Battery> ReadBatteries()
 // A body tracker's role from its SteamVR names: "vive_tracker_left_knee", "human://LEFT_KNEE",
 // "TrackerRole_Waist"... Compared without case, spaces or underscores. Thigh and upper-leg
 // trackers report as knees (SteamVR has no thigh role), upper arms as shoulders.
+// Sleep that is accurate to about a millisecond (plain Sleep rounds up to the 15.6 ms timer tick).
+static void PanelSleep(int ms)
+{
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(ms) * 10000; // relative, in 100 ns units
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+        WaitForSingleObject(timer, INFINITE);
+    else
+        Sleep(static_cast<DWORD>(ms));
+}
+
 static int TrackerRoleFromName(const std::string& names)
 {
     std::string n;
@@ -277,6 +289,9 @@ int RunOverlay()
     ui.wrist = LoadWrist(addonHost.Folder());
     // Play space tools (space drag, gravity, floor, saved spots) and the body-tracking view.
     playspace::Engine playEngine;
+    // While Space drag / rotate moves the room, the loop runs ~250 times a second (not ~64), so
+    // the room moves in small even steps instead of judder against the headset's frames.
+    auto PlayMoving = [&] { return playEngine.Dragging() || playEngine.Spinning(); };
     playEngine.log = [](const char* line) { Log("%s", line); };
     playEngine.driver = [](const std::string& cmd) {
         char reply[256] = {};
@@ -434,7 +449,17 @@ int RunOverlay()
             lastPlay = now;
             vr::IVRSystem* sys = vr::VRSystem();
             vr::TrackedDevicePose_t raw[vr::k_unMaxTrackedDeviceCount];
-            sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, 0, raw, vr::k_unMaxTrackedDeviceCount);
+            // Predicted to when this frame reaches your eyes, so the room turns in step with what you see.
+            float ahead = 0;
+            {
+                float sinceVsync = 0;
+                vr::ETrackedPropertyError pe = vr::TrackedProp_Success;
+                const float hz = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_DisplayFrequency_Float, &pe);
+                const float toPhotons = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_SecondsFromVsyncToPhotons_Float, &pe);
+                if (hz > 1 && sys->GetTimeSinceLastVsync(&sinceVsync, nullptr))
+                    ahead = std::clamp(1.0f / hz - sinceVsync + toPhotons, 0.0f, 0.1f);
+            }
+            sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, ahead, raw, vr::k_unMaxTrackedDeviceCount);
             if (raw[vr::k_unTrackedDeviceIndex_Hmd].bPoseIsValid) {
                 f.hasHead = true;
                 std::memcpy(f.head.m, raw[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking.m, sizeof(f.head.m));
@@ -470,7 +495,7 @@ int RunOverlay()
                               &pq[d][6], &n) == 8;
                     rest += n;
                 }
-                if (all) {
+                if (all && !playEngine.UsesSteamTilt()) {
                     auto toMat = [](const float* v, playspace::Mat* m) {
                         const float w = v[3], x = v[4], y = v[5], z = v[6];
                         float (*r)[4] = m->m;
@@ -1325,7 +1350,10 @@ int RunOverlay()
                 submitCards();
             }
             // Smooth while something can be grabbed, fades, can be pressed or dragged.
-            Sleep((hudShown && (dashboardOpen || ui.wrist.watch)) || anyCardShown ? 11 : 50);
+            if (PlayMoving())
+                PanelSleep(4);
+            else
+                Sleep((hudShown && (dashboardOpen || ui.wrist.watch)) || anyCardShown ? 11 : 50);
             continue;
         }
         const bool refreshed = link.Sync();
@@ -1346,7 +1374,10 @@ int RunOverlay()
             if (texErr != vr::VROverlayError_None)
                 Log("SetOverlayTexture: %s", vr::VROverlay()->GetOverlayErrorNameFromEnum(texErr));
         }
-        Sleep(11);
+        if (PlayMoving())
+            PanelSleep(4);
+        else
+            Sleep(11);
     }
 
     notify::Stop();

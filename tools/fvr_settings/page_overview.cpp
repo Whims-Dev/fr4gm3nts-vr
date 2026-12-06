@@ -2,6 +2,9 @@
 
 #include "panel.h"
 
+#include <array>
+#include <vector>
+
 namespace panel {
 
 // Which of our own pieces a process is, for labels in the breakdowns.
@@ -709,18 +712,24 @@ static void DrawBodyCard(Ui& ui, float width)
         dl->AddCircleFilled(fp.s, 6 * k, U32(col::Accent));
         dl->AddText(g_fonts.bold, g_fonts.base * 0.72f, ImVec2(fp.s.x + 10 * k, fp.s.y - 2 * k), U32(col::Accent), "Front");
     }
-    // The mock's pose in metres (side, up, back), scaled to your height; real positions override it.
-    enum { Head, Neck, SL, SR, EL, ER, HL, HR, Chest, Pelvis, PL, PR, KL, KR, FL, FR, JN };
-    const float def[JN][3] = { { 0, 1.68f, -0.02f }, { 0, 1.50f, 0 }, { -0.19f, 1.46f, 0 }, { 0.19f, 1.46f, 0 }, { -0.26f, 1.18f, -0.06f },
-        { 0.26f, 1.18f, -0.06f }, { -0.27f, 0.92f, -0.18f }, { 0.27f, 0.92f, -0.18f }, { 0, 1.26f, -0.03f }, { 0, 0.96f, 0 },
-        { -0.09f, 0.92f, 0 }, { 0.09f, 0.92f, 0 }, { -0.10f, 0.52f, -0.07f }, { 0.10f, 0.52f, -0.07f }, { -0.11f, 0.06f, 0.04f },
-        { 0.11f, 0.06f, -0.12f } };
-    const float hs = std::max(b.head[1], 1.2f) / 1.68f;
+    // The skeleton: joints at standard body proportions (Drillis & Contini, as fractions of your
+    // height H; the headset sits at eye height, 0.936 H), moved to where your trackers say.
+    // Trackers sit on the body, not on joints: a thigh tracker on the thigh, an ankle tracker
+    // at the ankle, the hip tracker on the pelvis, the chest tracker on the chest.
+    enum { Head, Neck, SL, SR, EL, ER, HL, HR, Chest, Pelvis, PL, PR, KL, KR, AL, AR, TL, TR, JN };
+    const float H = std::max(b.head[1], 1.2f) / 0.936f;
+    // (side, up, back) as fractions of H; left side first.
+    const float def[JN][3] = { { 0, 0.936f, 0 }, { 0, 0.830f, 0.02f }, { -0.129f, 0.818f, 0.02f }, { 0.129f, 0.818f, 0.02f },
+        { -0.150f, 0.630f, 0.03f }, { 0.150f, 0.630f, 0.03f }, { -0.170f, 0.485f, -0.03f }, { 0.170f, 0.485f, -0.03f },
+        { 0, 0.720f, -0.01f }, { 0, 0.560f, 0.01f }, { -0.085f, 0.530f, 0.01f }, { 0.085f, 0.530f, 0.01f },
+        { -0.090f, 0.285f, -0.01f }, { 0.090f, 0.285f, -0.01f }, { -0.090f, 0.039f, 0.02f }, { 0.090f, 0.039f, 0.02f },
+        { -0.110f, 0.008f, -0.095f }, { 0.110f, 0.008f, -0.095f } };
+    const float thighLen = 0.245f * H, shinLen = 0.246f * H, upperArm = 0.186f * H, foreArm = 0.146f * H;
     float J[JN][3];
     bool real[JN] = {};
     for (int i = 0; i < JN; ++i)
         for (int a = 0; a < 3; ++a)
-            J[i][a] = def[i][a] * (a == 2 ? 1.0f : hs);
+            J[i][a] = def[i][a] * H;
     J[Head][1] = std::max(b.head[1], 1.2f);
     real[Head] = true;
     auto find = [&](int role) -> const Ui::BodyView::Tracker* {
@@ -729,63 +738,121 @@ static void DrawBodyCard(Ui& ui, float width)
                 return &t;
         return nullptr;
     };
-    // The joint each tracker role stands for.
-    auto jointOf = [](int role) {
-        switch (role) {
-        case Ui::Hip: return static_cast<int>(Pelvis);
-        case Ui::LeftFoot: return static_cast<int>(FL);
-        case Ui::RightFoot: return static_cast<int>(FR);
-        case Ui::Chest: return static_cast<int>(Chest);
-        case Ui::LeftKnee: return static_cast<int>(KL);
-        case Ui::RightKnee: return static_cast<int>(KR);
-        case Ui::LeftElbow: return static_cast<int>(EL);
-        case Ui::RightElbow: return static_cast<int>(ER);
-        case Ui::LeftShoulder: return static_cast<int>(SL);
-        case Ui::RightShoulder: return static_cast<int>(SR);
-        default: return -1;
-        }
+    auto local = [&](const float* w, float* o) { toLocal(w, o); };
+    auto vsub = [](const float* a, const float* c, float* o) {
+        for (int i = 0; i < 3; ++i)
+            o[i] = a[i] - c[i];
     };
-    auto setReal = [&](int j, const float* w) {
-        toLocal(w, J[j]);
-        real[j] = true;
+    auto len = [](const float* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+    // Two bones from `root` toward `end` (lengths l1, l2), the middle joint pushed toward `hint`.
+    auto twoBone = [&](const float* root, const float* end, float l1, float l2, const float* hint, float* mid) {
+        float d[3];
+        vsub(end, root, d);
+        const float dist = std::clamp(len(d), 1e-3f, (l1 + l2) * 0.999f);
+        const float n = std::max(len(d), 1e-3f);
+        for (float& v : d)
+            v /= n;
+        const float along = (l1 * l1 - l2 * l2 + dist * dist) / (2 * dist), off = std::sqrt(std::max(0.0f, l1 * l1 - along * along));
+        float h[3] = { hint[0], hint[1], hint[2] }; // the hint, minus its part along d
+        const float hd = h[0] * d[0] + h[1] * d[1] + h[2] * d[2];
+        for (int i = 0; i < 3; ++i)
+            h[i] -= hd * d[i];
+        const float hn = std::max(len(h), 1e-4f);
+        for (int i = 0; i < 3; ++i)
+            mid[i] = root[i] + d[i] * along + h[i] / hn * off;
     };
-    if (const auto* hipT = find(Ui::Hip)) {
-        setReal(Pelvis, hipT->p);
-        for (int s2 : { PL, PR })
-            J[s2][1] = J[Pelvis][1];
-        J[PL][0] = J[Pelvis][0] - 0.09f, J[PR][0] = J[Pelvis][0] + 0.09f;
-        for (int a = 0; a < 3; a += 2) // chest between neck and pelvis
-            J[Chest][a] = J[Neck][a] + (J[Pelvis][a] - J[Neck][a]) * 0.44f;
-        J[Chest][1] = J[Neck][1] + (J[Pelvis][1] - J[Neck][1]) * 0.44f;
+    // Torso: hip and chest trackers. Without a chest tracker the chest sits on the spine.
+    if (const auto* t = find(Ui::Hip)) {
+        local(t->p, J[Pelvis]);
+        real[Pelvis] = true;
     }
-    for (int r = 0; r < Ui::RoleCount; ++r)
-        if (const int j = jointOf(r); j >= 0 && j != Pelvis)
-            if (const auto* t = find(r))
-                setReal(j, t->p);
-    for (int h2 = 0; h2 < 2; ++h2)
-        if (b.hand[h2])
-            setReal(h2 ? HR : HL, b.handPos[h2]);
-    // Untracked knees sit halfway between hip and foot, nudged forward; elbows halfway between
-    // shoulder and hand.
+    if (const auto* t = find(Ui::Chest)) {
+        local(t->p, J[Chest]);
+        real[Chest] = true;
+    } else if (real[Pelvis]) {
+        for (int a = 0; a < 3; ++a)
+            J[Chest][a] = J[Neck][a] + (J[Pelvis][a] - J[Neck][a]) * 0.40f;
+    }
+    // Hip joints: either side of the pelvis, a little below the hip tracker.
     for (int s2 = 0; s2 < 2; ++s2) {
-        const int pl = s2 ? PR : PL, kn = s2 ? KR : KL, ft = s2 ? FR : FL;
-        if (!real[kn]) {
-            for (int a = 0; a < 3; ++a)
-                J[kn][a] = (J[pl][a] + J[ft][a]) * 0.5f;
-            J[kn][2] -= 0.07f;
+        const int pj = s2 ? PR : PL;
+        J[pj][0] = J[Pelvis][0] + (s2 ? 0.085f : -0.085f) * H;
+        J[pj][1] = J[Pelvis][1] - 0.030f * H;
+        J[pj][2] = J[Pelvis][2];
+    }
+    // Where each tracker is drawn: on its bone, filled in below.
+    std::vector<std::array<float, 3>> at(b.trackers.size());
+    std::vector<bool> placed(b.trackers.size());
+    auto place = [&](const Ui::BodyView::Tracker* t, const float* p) {
+        if (!t)
+            return;
+        const size_t i = static_cast<size_t>(t - b.trackers.data());
+        at[i] = { p[0], p[1], p[2] };
+        placed[i] = true;
+    };
+    place(find(Ui::Hip), J[Pelvis]);
+    place(find(Ui::Chest), J[Chest]);
+    // Legs: hip joint -> knee -> ankle -> toes. A thigh tracker gives the thigh's direction (the
+    // knee is one thigh length down it); an ankle tracker gives the ankle. The knee bends forward.
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const int pj = s2 ? PR : PL, kn = s2 ? KR : KL, an = s2 ? AR : AL, to = s2 ? TR : TL;
+        const auto* thigh = find(s2 ? Ui::RightKnee : Ui::LeftKnee);
+        const auto* ankle = find(s2 ? Ui::RightFoot : Ui::LeftFoot);
+        if (ankle) {
+            local(ankle->p, J[an]);
+            real[an] = true;
         }
-        const int sh = s2 ? SR : SL, el = s2 ? ER : EL, hd = s2 ? HR : HL;
-        if (!real[el]) {
+        if (thigh) {
+            float tp[3], d[3];
+            local(thigh->p, tp);
+            vsub(tp, J[pj], d);
+            const float n = len(d);
+            if (n > 0.02f) {
+                for (int a = 0; a < 3; ++a)
+                    J[kn][a] = J[pj][a] + d[a] / n * thighLen;
+            }
+            float onBone[3]; // the tracker, kept on the thigh between hip and knee
+            const float f = std::clamp(n / thighLen, 0.25f, 0.85f);
             for (int a = 0; a < 3; ++a)
-                J[el][a] = (J[sh][a] + J[hd][a]) * 0.5f;
-            J[el][1] -= 0.04f;
-            J[el][2] += 0.05f;
-            J[el][0] += (s2 ? 0.05f : -0.05f);
+                onBone[a] = J[pj][a] + (J[kn][a] - J[pj][a]) * f;
+            place(thigh, onBone);
+            if (!ankle) // hangs straight down from the knee
+                J[an][0] = J[kn][0], J[an][1] = std::max(J[kn][1] - shinLen, 0.039f * H), J[an][2] = J[kn][2] + 0.02f * H;
+        } else if (ankle) {
+            const float fwd[3] = { 0, 0, -1 };
+            twoBone(J[pj], J[an], thighLen, shinLen, fwd, J[kn]);
+        } else { // nothing on this leg: it stands under the hip joint
+            J[kn][0] = J[an][0] = J[pj][0];
+            J[kn][2] = J[pj][2] - 0.02f * H, J[an][2] = J[pj][2] + 0.01f * H;
+        }
+        place(ankle, J[an]);
+        // Toes: one foot length forward of the ankle, on the floor, turned out a little.
+        J[to][0] = J[an][0] + (s2 ? 0.02f : -0.02f) * H;
+        J[to][1] = std::max(J[an][1] - 0.031f * H, 0.0f);
+        J[to][2] = J[an][2] - 0.115f * H;
+    }
+    // Arms: shoulder -> elbow -> hand (the controller), the elbow bending back and out.
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const int sh = s2 ? SR : SL, el = s2 ? ER : EL, hd = s2 ? HR : HL;
+        if (b.hand[s2]) {
+            local(b.handPos[s2], J[hd]);
+            real[hd] = true;
+        }
+        if (const auto* t = find(s2 ? Ui::RightShoulder : Ui::LeftShoulder))
+            place(t, J[sh]);
+        const auto* elbowT = find(s2 ? Ui::RightElbow : Ui::LeftElbow);
+        if (elbowT) {
+            local(elbowT->p, J[el]);
+            real[el] = true;
+            place(elbowT, J[el]);
+        } else {
+            const float hint[3] = { s2 ? 0.5f : -0.5f, -0.3f, 1.0f };
+            twoBone(J[sh], J[hd], upperArm, foreArm, hint, J[el]);
         }
     }
     const ImVec4 estC(0.42f, 0.40f, 0.56f, 1);
     static const int bones[][2] = { { Head, Neck }, { Neck, SL }, { Neck, SR }, { SL, EL }, { SR, ER }, { EL, HL }, { ER, HR }, { Neck, Chest },
-        { Chest, Pelvis }, { Pelvis, PL }, { Pelvis, PR }, { PL, KL }, { PR, KR }, { KL, FL }, { KR, FR } };
+        { Chest, Pelvis }, { Pelvis, PL }, { Pelvis, PR }, { PL, KL }, { PR, KR }, { KL, AL }, { KR, AR }, { AL, TL }, { AR, TR } };
     Pt P[JN];
     for (int i = 0; i < JN; ++i)
         P[i] = proj(J[i]);
@@ -794,13 +861,12 @@ static void DrawBodyCard(Ui& ui, float width)
         const float fade = std::clamp(1.0f - (a.depth + e.depth) / 4.4f, 0.4f, 1.0f);
         dl->AddLine(a.s, e.s, U32(estC, fade), 5.0f * k * (a.persp + e.persp) * 0.5f);
     }
-    // Grey dots only where nothing is tracked (a tracker draws its own square there). The two hip-side
-    // corners get none: between the hip and the knees they looked like extra thigh trackers.
-    for (int i : { Neck, SL, SR, EL, ER, Chest, KL, KR }) {
+    // Joints: small grey dots where the bones bend (a tracker draws its own square on top).
+    for (int i : { Neck, SL, SR, EL, ER, KL, KR, AL, AR }) {
         if (real[i])
             continue;
         const float fade = std::clamp(1.0f - P[i].depth / 2.2f, 0.45f, 1.0f);
-        dl->AddCircleFilled(P[i].s, 6 * k * P[i].persp, U32(estC, fade));
+        dl->AddCircleFilled(P[i].s, 4.5f * k * P[i].persp, U32(estC, fade));
     }
     // headset: dark disc, pale rim, a visor bar
     {
@@ -823,21 +889,19 @@ static void DrawBodyCard(Ui& ui, float width)
         dl->AddText(g_fonts.bold, g_fonts.base * 0.62f, ImVec2(h.s.x - ts.x * 0.5f, h.s.y - ts.y * 0.5f), U32(ImVec4(0.07f, 0.024f, 0.043f, 1)), i ? "R" : "L");
     }
     // trackers: dark rounded squares with a coloured outline and a centre dot; selected = pale ring
-    auto drawTracker = [&](int idx, int joint) {
-        const auto& t = b.trackers[idx];
-        const Pt& q = P[joint];
+    for (size_t i = 0; i < b.trackers.size(); ++i) {
+        if (!placed[i])
+            continue;
+        const auto& t = b.trackers[i];
+        const Pt q = proj(at[i].data());
         const bool low = t.battery >= 0 && t.battery < 0.2f;
         const ImVec4 tc = low ? col::Warn : col::Good;
         const float r = 13 * k * q.persp;
-        if (idx == ui.selTracker)
+        if (static_cast<int>(i) == ui.selTracker)
             dl->AddCircle(q.s, r * 1.9f, U32(col::Text), 32, 3 * k);
         dl->AddRectFilled(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(col::Bg), 8 * k);
         dl->AddRect(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(tc), 8 * k, 0, 5 * k * q.persp);
         dl->AddCircleFilled(q.s, 4 * k, U32(tc));
-    };
-    for (size_t i = 0; i < b.trackers.size(); ++i) {
-        if (const int j = jointOf(b.trackers[i].role); j >= 0)
-            drawTracker(static_cast<int>(i), j);
     }
     dl->PopClipRect();
     // legend
@@ -869,7 +933,7 @@ static void DrawBodyCard(Ui& ui, float width)
             "No trackers found. Turn on body trackers (SlimeVR, Vive...) and they show up here, so the body above follows you.");
         ImGui::PopTextWrapPos();
     }
-    static const char* roleName[Ui::RoleCount] = { "Hip", "Left foot", "Right foot", "Tracker", "Chest", "Left knee", "Right knee",
+    static const char* roleName[Ui::RoleCount] = { "Hip", "Left ankle", "Right ankle", "Tracker", "Chest", "Left thigh", "Right thigh",
         "Left elbow", "Right elbow", "Left shoulder", "Right shoulder" };
     for (size_t i = 0; i < b.trackers.size(); ++i) {
         const auto& t = b.trackers[i];
@@ -908,7 +972,7 @@ static void DrawBodyCard(Ui& ui, float width)
     ImGui::EndChild();
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + viewH));
     ImGui::Dummy(ImVec2(0, 6 * k));
-    Text(g_fonts.regular, g_fonts.base * 0.82f, col::Dim, "Drag to turn the view. Grey joints are estimated from your headset and controllers.");
+    Text(g_fonts.regular, g_fonts.base * 0.82f, col::Dim, "Drag to turn the view. Grey joints are estimated from your trackers, headset and controllers.");
     ImGui::PopID();
 }
 

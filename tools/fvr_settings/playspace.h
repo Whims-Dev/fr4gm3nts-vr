@@ -130,6 +130,9 @@ public:
     // A short message for the toast ("Gravity on", "Play space reset"); returns true once per message.
     bool TakeNotice(std::string* text);
     bool Live() const { return m_live; }
+    // The tilt lives in SteamVR's transform, our driver adds none: SteamVR's own raw poses
+    // (smoothed, predicted to the frame) are then the right input, better than the driver's.
+    bool UsesSteamTilt() const { return m_tiltPaths; }
     uint64_t Version() const { return m_version; } // bumped when the offset changes
 
 private:
@@ -149,9 +152,22 @@ private:
     std::filesystem::path m_ini;
     // m_z: standing zero pose -> driver space (what you see). SteamVR's play space can only
     // turn left/right, so tilts live in the driver's world transform m_w (driver -> raw):
-    // SteamVR gets m_w * m_z, which Space rotate never changes (it changes m_w instead).
+    // SteamVR gets m_w * m_z. Space rotate's left/right turn goes to SteamVR (so other drivers'
+    // trackers turn too); only its tilt and roll stay in m_w.
     Mat m_z0, m_z;             // base and current
     Mat m_w;                   // our driver's world transform (identity unless Space rotate tilted you)
+    float m_head[3] = {};      // the head's last position (driver frame): Change's pivot
+    // SteamVR's full play-space transform (IVRPaths_002) works: tilts go there, so every
+    // device tilts (other drivers' trackers too), and m_w stays identity.
+    bool m_tiltPaths = false;
+    bool m_previewing = false; // the play space is shown as a working-copy preview (not yet committed)
+    Mat m_pendRot;            // Space rotate (every direction): turn collected from the hand, not yet given to the room (smoothing)
+    int m_tiltFrames = 0, m_tiltWrites = 0; // while tilted: frames, and frames that needed a write (log every 5 s)
+    double m_tiltLogAt = 0;
+    int m_tiltLevel = 0;      // ... of those, how often SteamVR's copy was level (it put its own back)
+    float m_tiltMaxDiff = 0;  // ... largest difference found
+    bool Tilted() const;
+    void WriteTilt(bool force);
     Mat m_committed;           // the standing zero pose last given to SteamVR
     bool m_haveWorld = false;  // the driver takes a world transform
     bool m_useWorld = false;   // ... and this frame's poses are in driver space

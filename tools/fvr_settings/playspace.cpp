@@ -141,6 +141,31 @@ bool PureTranslation(const Mat& a)
     return Same(r, Mat(), 1e-6f);
 }
 
+// A rotation's unit axis and angle (radians, 0..pi). Angle 0 gives axis (0, 1, 0).
+void AxisAngle(const Mat& r, float* ax, float* ay, float* az, float* angle)
+{
+    const float c = std::clamp((r.m[0][0] + r.m[1][1] + r.m[2][2] - 1.0f) * 0.5f, -1.0f, 1.0f);
+    *angle = std::acos(c);
+    float x = r.m[2][1] - r.m[1][2], y = r.m[0][2] - r.m[2][0], z = r.m[1][0] - r.m[0][1];
+    float n = std::sqrt(x * x + y * y + z * z);
+    if (n < 1e-6f) { // no turn, or a half turn: the axis from the diagonal
+        if (*angle < 1e-3f) {
+            *ax = 0, *ay = 1, *az = 0;
+            *angle = 0;
+            return;
+        }
+        x = std::sqrt(std::max(0.0f, (r.m[0][0] + 1) * 0.5f));
+        y = std::sqrt(std::max(0.0f, (r.m[1][1] + 1) * 0.5f));
+        z = std::sqrt(std::max(0.0f, (r.m[2][2] + 1) * 0.5f));
+        if (r.m[0][1] < 0)
+            y = -y;
+        if (r.m[0][2] < 0)
+            z = -z;
+        n = std::max(std::sqrt(x * x + y * y + z * z), 1e-6f);
+    }
+    *ax = x / n, *ay = y / n, *az = z / n;
+}
+
 float Wrap(float a) // radians to -pi..pi
 {
     while (a > kPi)
@@ -161,6 +186,119 @@ bool BtnDown(int btn, int hand, const Input& in, float level = 0.6f)
     }
     return false;
 }
+
+// The rotation part of a pose kept to its turn about the vertical axis (swing-twist), same
+// position: what SteamVR's play space (chaperone working copy) can store.
+Mat YawOnly(const Mat& a)
+{
+    const float tr = a.m[0][0] + a.m[1][1] + a.m[2][2];
+    const float qw = std::sqrt(std::max(0.0f, 1.0f + tr)) * 0.5f;
+    float qy;
+    if (qw > 1e-4f) {
+        qy = (a.m[0][2] - a.m[2][0]) / (4.0f * qw);
+    } else { // a half turn: take the sign of y from the largest component
+        qy = std::sqrt(std::max(0.0f, 1.0f - a.m[0][0] + a.m[1][1] - a.m[2][2])) * 0.5f;
+    }
+    const float n = std::sqrt(qw * qw + qy * qy);
+    Mat m = n > 1e-4f ? Rot(0, 1, 0, 2.0f * std::atan2(qy / n, qw / n)) : Mat();
+    for (int i = 0; i < 3; ++i)
+        m.m[i][3] = a.m[i][3];
+    return m;
+}
+
+// SteamVR's full "raw -> standing" transform, the one SteamVR itself applies to every device.
+// Its play space API only keeps a heading, but the runtime keeps this transform under the
+// path /chaperone/standing/transform, which IVRPaths_002 (undocumented; the layout below is
+// what OVR Advanced Settings 6 uses for Space Orient) can read and write. Writing it tilts the
+// room for every driver's devices, body trackers included. SteamVR rebuilds it from the play
+// space whenever that changes, so it has to be written again after each change.
+namespace steampaths {
+
+using PathHandle = uint64_t;
+enum WriteType { Write_Set = 0 };
+struct PathRead
+{
+    PathHandle path;
+    void* buffer;
+    uint32_t bufferSize;
+    vr::PropertyTypeTag_t tag;
+    uint32_t requiredSize;
+    vr::ETrackedPropertyError error;
+    const char* pathName;
+};
+struct PathWrite
+{
+    PathHandle path;
+    WriteType type;
+    vr::ETrackedPropertyError setError;
+    void* buffer;
+    uint32_t bufferSize;
+    vr::PropertyTypeTag_t tag;
+    vr::ETrackedPropertyError error;
+    const char* pathName;
+    bool postEvents;
+    bool valueChanged;
+};
+class IPaths
+{
+public:
+    virtual vr::ETrackedPropertyError ReadPathBatch(vr::PropertyContainerHandle_t root, PathRead* batch, uint32_t count) = 0;
+    virtual vr::ETrackedPropertyError WritePathBatch(vr::PropertyContainerHandle_t root, PathWrite* batch, uint32_t count) = 0;
+    virtual vr::ETrackedPropertyError StringToHandle(PathHandle* handle, const char* path) = 0;
+    virtual vr::ETrackedPropertyError HandleToString(PathHandle handle, char* buffer, uint32_t size, uint32_t* used) = 0;
+};
+constexpr vr::PropertyContainerHandle_t kChaperoneRoot = 0x0000000600000003ULL;
+constexpr const char* kStanding = "/chaperone/standing/transform";
+
+IPaths* g_paths = nullptr;
+PathHandle g_standing = 0;
+
+bool Init()
+{
+    if (g_paths)
+        return true;
+    vr::EVRInitError e = vr::VRInitError_None;
+    auto* p = static_cast<IPaths*>(vr::VR_GetGenericInterface("IVRPaths_002", &e));
+    if (!p || e != vr::VRInitError_None)
+        return false;
+    PathHandle h = 0;
+    if (p->StringToHandle(&h, kStanding) != vr::TrackedProp_Success)
+        return false;
+    g_paths = p;
+    g_standing = h;
+    return true;
+}
+
+bool Read(vr::HmdMatrix34_t* m)
+{
+    if (!g_paths)
+        return false;
+    PathRead r = {};
+    r.path = g_standing;
+    r.buffer = m;
+    r.bufferSize = sizeof(*m);
+    r.pathName = kStanding;
+    return g_paths->ReadPathBatch(kChaperoneRoot, &r, 1) == vr::TrackedProp_Success && r.error == vr::TrackedProp_Success &&
+           r.tag == vr::k_unHmdMatrix34PropertyTag && r.requiredSize == sizeof(*m);
+}
+
+bool Write(const vr::HmdMatrix34_t& m)
+{
+    if (!g_paths)
+        return false;
+    vr::HmdMatrix34_t copy = m;
+    PathWrite w = {};
+    w.path = g_standing;
+    w.type = Write_Set;
+    w.buffer = &copy;
+    w.bufferSize = sizeof(copy);
+    w.tag = vr::k_unHmdMatrix34PropertyTag;
+    w.pathName = kStanding;
+    w.postEvents = false;
+    return g_paths->WritePathBatch(kChaperoneRoot, &w, 1) == vr::TrackedProp_Success && w.error == vr::TrackedProp_Success;
+}
+
+} // namespace steampaths
 
 } // namespace
 
@@ -291,6 +429,34 @@ void Engine::Init(const std::filesystem::path& folder, bool live)
             m_z = Mul(Inv(m_w), zs);
         }
     }
+    // SteamVR's full play-space transform: usable only if what we read there is what SteamVR
+    // itself uses (it answers GetRawZeroPoseToStandingAbsoluteTrackingPose from the same place).
+    {
+        vr::HmdMatrix34_t t{};
+        const char* why = "IVRPaths_002 not offered";
+        if (steampaths::Init()) {
+            why = "can't read /chaperone/standing/transform";
+            if (steampaths::Read(&t)) {
+                why = "/chaperone/standing/transform doesn't match SteamVR's play space";
+                if (vr::VRSystem() && Same(FromVr(t), FromVr(vr::VRSystem()->GetRawZeroPoseToStandingAbsoluteTrackingPose()), 1e-3f)) {
+                    m_tiltPaths = true;
+                    // The full play space, tilt included (the working copy only has its heading):
+                    // a panel restart keeps your tilt.
+                    m_z = Mul(Inv(m_w), Inv(FromVr(t)));
+                }
+            }
+        }
+        if (log) {
+            std::string line = m_tiltPaths ? "play space: tilt goes to SteamVR's play space transform (every device)"
+                                           : std::string("play space: tilt stays on our headset and controllers (") + why + ")";
+            log(line.c_str());
+        }
+        if (m_tiltPaths && m_haveWorld && !Same(m_w, Mat(), 1e-5f)) { // a tilt left in our driver moves to SteamVR
+            m_w = Mat();
+            m_worldDirty = true;
+            m_dirty = true;
+        }
+    }
     if (haveBase) {
         m_z0 = base;
         if (!s.keep) { // a fresh SteamVR session starts from the saved base
@@ -314,10 +480,30 @@ Offset Engine::Current() const
 
 void Engine::Change(const Mat& x)
 {
+    const Mat zOld = Mul(m_w, m_z);
     m_z = Mul(x, m_z);
-    // Turning or tilting goes to the driver (SteamVR's play space can't tilt); moving goes to SteamVR.
-    if (m_useWorld && !PureTranslation(x)) {
-        m_w = Mul(m_w, Inv(x));
+    // Turning left/right and moving go to SteamVR's play space, so every device turns with you,
+    // body trackers from other drivers (SlimeVR...) too. Only tilt and roll, which SteamVR's play
+    // space can't take, go to our driver's world transform (headset and controllers only).
+    // With SteamVR's full transform all of it goes to SteamVR (Apply), nothing to our driver.
+    if (m_useWorld && !m_tiltPaths && !PureTranslation(x)) {
+        // The same change seen in the raw frame, split into its turn about the vertical axis
+        // (swing-twist) and the rest; the turn keeps your head where x puts it.
+        const Mat xr = Mul(m_w, Mul(x, Inv(m_w)));
+        const float tr = xr.m[0][0] + xr.m[1][1] + xr.m[2][2];
+        const float qw = std::sqrt(std::max(0.0f, 1.0f + tr)) * 0.5f;
+        const float qy = qw > 1e-4f ? (xr.m[0][2] - xr.m[2][0]) / (4.0f * qw) : 0.0f;
+        const float n = std::sqrt(qw * qw + qy * qy);
+        Mat yaw = n > 1e-4f ? Rot(0, 1, 0, 2.0f * std::atan2(qy / n, qw / n)) : Mat();
+        float h[3]; // the head in the raw frame, before and after x
+        for (int i = 0; i < 3; ++i)
+            h[i] = m_w.m[i][0] * m_head[0] + m_w.m[i][1] * m_head[1] + m_w.m[i][2] * m_head[2] + m_w.m[i][3];
+        for (int i = 0; i < 3; ++i) {
+            const float moved = xr.m[i][0] * h[0] + xr.m[i][1] * h[1] + xr.m[i][2] * h[2] + xr.m[i][3];
+            yaw.m[i][3] = moved - (yaw.m[i][0] * h[0] + yaw.m[i][1] * h[1] + yaw.m[i][2] * h[2]);
+        }
+        // SteamVR gets zOld turned by `yaw`; the driver keeps whatever is left.
+        m_w = Mul(Mul(yaw, zOld), Inv(m_z));
         m_worldDirty = true;
     }
     m_dirty = true;
@@ -365,15 +551,85 @@ void Engine::Apply()
     vr::IVRChaperoneSetup* setup = vr::VRChaperoneSetup();
     if (!setup)
         return;
-    // SteamVR gets m_w * m_z: the same as long as only Space rotate moved you (no write then).
+    // SteamVR gets m_w * m_z. Its play space keeps only the heading; any tilt goes to its full
+    // transform right after (m_tiltPaths), or stays in m_w (our driver) otherwise.
     const Mat zs = Mul(m_w, m_z);
-    if (m_haveCommitted && Same(zs, m_committed, 1e-5f))
+    // While you drag or turn: a preview (live for every app, no disk write). Once you stop:
+    // one commit, so it is saved.
+    const bool moving = m_dragging || m_spinning;
+    // Tilted: only SteamVR's full transform changes. Touching the play space (preview or
+    // commit) makes SteamVR rebuild its level version, which then flickers against ours.
+    if (m_tiltPaths && Tilted()) {
+        m_committed = zs;
+        m_haveCommitted = true;
+        WriteTilt(true);
         return;
+    }
+    const bool same = m_haveCommitted && Same(zs, m_committed, 1e-5f);
+    if (same && (moving || !m_previewing)) {
+        WriteTilt(false);
+        return;
+    }
     m_committed = zs;
     m_haveCommitted = true;
-    const vr::HmdMatrix34_t z = ToVr(zs);
+    const vr::HmdMatrix34_t z = ToVr(m_tiltPaths ? YawOnly(zs) : zs);
     setup->SetWorkingStandingZeroPoseToRawTrackingPose(&z);
-    setup->CommitWorkingCopy(vr::EChaperoneConfigFile_Live);
+    if (moving) {
+        setup->ShowWorkingSetPreview();
+        m_previewing = true;
+    } else {
+        setup->CommitWorkingCopy(vr::EChaperoneConfigFile_Live);
+        if (m_previewing)
+            setup->HideWorkingSetPreview();
+        m_previewing = false;
+    }
+    WriteTilt(true);
+}
+
+bool Engine::Tilted() const
+{
+    const Mat zs = Mul(m_w, m_z);
+    return !Same(YawOnly(zs), zs, 1e-4f);
+}
+
+void Engine::WriteTilt(bool force)
+{
+    if (!m_live || !m_tiltPaths)
+        return;
+    (void)force;
+    // SteamVR rebuilds its transform from the play space after each change (ours or another
+    // app's), so while tilted it is written every frame; level, SteamVR's own is already right.
+    if (!Tilted())
+        return;
+    const vr::HmdMatrix34_t want = ToVr(Inv(Mul(m_w, m_z)));
+    // Only when SteamVR's copy differs (it rebuilt it, or we moved): fewer writes, and the
+    // count says how often SteamVR puts its own back while you're tilted.
+    ++m_tiltFrames;
+    vr::HmdMatrix34_t now{};
+    const bool readOk = steampaths::Read(&now);
+    if (readOk && Same(FromVr(now), FromVr(want), 1e-5f))
+        return;
+    ++m_tiltWrites;
+    if (readOk) { // how far off SteamVR's copy was, and whether it is its own level one
+        float d = 0;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+                d = std::max(d, std::fabs(now.m[r][c] - want.m[r][c]));
+        m_tiltMaxDiff = std::max(m_tiltMaxDiff, d);
+        if (Same(FromVr(now), YawOnly(FromVr(now)), 1e-4f))
+            ++m_tiltLevel;
+    }
+    if (steampaths::Write(want))
+        return;
+    // SteamVR stopped taking it: the tilt goes back to our driver (SteamVR keeps the heading).
+    m_tiltPaths = false;
+    if (log)
+        log("play space: writing SteamVR's play space transform failed; tilt goes back to our headset and controllers");
+    if (m_haveWorld) {
+        m_w = Mul(YawOnly(m_z), Inv(m_z));
+        m_worldDirty = true;
+    }
+    m_dirty = true;
 }
 
 void Engine::Notice(const char* text)
@@ -592,6 +848,7 @@ void Engine::Update(const Frame& f)
         headPos[0] = f.head.m[0][3];
         headPos[1] = f.head.m[1][3];
         headPos[2] = f.head.m[2][3];
+        std::copy(headPos, headPos + 3, m_head);
     }
 
     // ---- space drag and rotate
@@ -636,8 +893,23 @@ void Engine::Update(const Frame& f)
                     }
                 }
             }
-            if (apply)
+            if (apply && fullRotation) {
+                // Smoothed: the hand's turn is collected and handed to the room a little at a
+                // time. Slow (hand tremor) it eases in over ~70 ms; fast turns follow within
+                // ~12 ms, so big moves don't feel late.
+                m_pendRot = Mul(R, m_pendRot);
+                float ax, ay, az, ang;
+                AxisAngle(m_pendRot, &ax, &ay, &az, &ang);
+                const float speed = ang / dt; // rad/s still to go
+                const float tau = 0.07f + (0.012f - 0.07f) * std::clamp(speed / (120.0f * kDeg), 0.0f, 1.0f);
+                const float a = 1.0f - std::exp(-dt / tau);
+                if (ang > 1e-5f) {
+                    Change(About(headPos, Rot(ax, ay, az, ang * a)));
+                    m_pendRot = Rot(ax, ay, az, ang * (1.0f - a));
+                }
+            } else if (apply) {
                 Change(About(headPos, R));
+            }
         }
         m_prevHandRot[h] = cur;
         m_havePrevRot[h] = true;
@@ -715,6 +987,13 @@ void Engine::Update(const Frame& f)
         rotate(spin.hand, s.anyDirection);
     } else {
         m_havePrevRot[0] = m_havePrevRot[1] = false;
+        if (wasSpinning && head) { // what the smoothing still held: the rest of the turn, now
+            float ax, ay, az, ang;
+            AxisAngle(m_pendRot, &ax, &ay, &az, &ang);
+            if (ang > 1e-5f)
+                Change(About(headPos, m_pendRot));
+        }
+        m_pendRot = Mat();
         if (wasSpinning && log) {
             float now[3];
             headInRoom(now);
@@ -724,6 +1003,13 @@ void Engine::Update(const Frame& f)
                 100.0f * std::sqrt((now[0] - m_rotateStartHead[0]) * (now[0] - m_rotateStartHead[0]) + (now[1] - m_rotateStartHead[1]) * (now[1] - m_rotateStartHead[1]) +
                                    (now[2] - m_rotateStartHead[2]) * (now[2] - m_rotateStartHead[2])),
                 o.yaw, o.pitch, o.roll);
+            log(b);
+            // Where the turn went: SteamVR's play space (every device) vs our driver (headset + controllers).
+            const Offset sv = ToOffset(Mul(Inv(m_z0), Mul(m_w, m_z)));
+            const float wTrace = std::clamp((m_w.m[0][0] + m_w.m[1][1] + m_w.m[2][2] - 1) * 0.5f, -1.0f, 1.0f);
+            snprintf(b, sizeof(b), "space rotate: SteamVR play space yaw %.0f (pitch %.0f roll %.0f), driver-only rotation %.0f deg, tilt via %s",
+                sv.yaw, sv.pitch, sv.roll, std::acos(wTrace) / kDeg,
+                m_tiltPaths ? "SteamVR's transform" : m_useWorld ? "our driver" : "nothing (no driver poses)");
             log(b);
         }
     }
@@ -761,12 +1047,29 @@ void Engine::Update(const Frame& f)
         }
     }
 
-    // ---- the tilt goes to our driver right away (no SteamVR write, so no limit)
-    if (m_worldDirty)
+    // ---- push to SteamVR: every frame while you drag or turn (a preview, no disk write), else
+    // at most ~22 times a second, plus one commit when you stop. A tilt kept in our driver is
+    // sent in the same frame: the two together make one rotation, so neither may run ahead.
+    const bool moving = m_dragging || m_spinning;
+    if (!moving && m_previewing && !(m_tiltPaths && Tilted()))
+        m_dirty = true; // just stopped (level): commit what the preview showed
+    const bool commitNow = m_dirty && (moving || m_now - m_lastCommit >= 0.045);
+    if (m_worldDirty && (commitNow || !m_dirty))
         SendWorld();
-
-    // ---- push to SteamVR, at most ~22 times a second
-    if (m_dirty && m_now - m_lastCommit >= 0.045) {
+    if (!commitNow)
+        WriteTilt(false);
+    if (m_tiltFrames > 0 && m_now - m_tiltLogAt >= 5.0) {
+        if (log) {
+            char b[200];
+            snprintf(b, sizeof(b), "tilt: last %.1f s: %d panel frames tilted, %d needed SteamVR's transform written (%d found level, max diff %.5f) (%s)",
+                m_now - m_tiltLogAt, m_tiltFrames, m_tiltWrites, m_tiltLevel, m_tiltMaxDiff, moving ? "moving" : "still");
+            log(b);
+        }
+        m_tiltFrames = m_tiltWrites = m_tiltLevel = 0;
+        m_tiltMaxDiff = 0;
+        m_tiltLogAt = m_now;
+    }
+    if (commitNow) {
         m_lastCommit = m_now;
         m_dirty = false;
         Apply();
