@@ -41,6 +41,16 @@
 namespace fvr {
 namespace {
 
+// Self-update (see TrySelfUpdate below).
+enum class UpdateWhen
+{
+    Start,   // the app is starting
+    Leaving, // the app was left (XR session stopping, or quitting)
+    Now,     // the PC can't stream to this version: install right away
+};
+void TrySelfUpdate(android_app* app, UpdateWhen when);
+uint32_t OwnVersionCode(android_app* app);
+
 constexpr int64_t kGlSrgb8Alpha8 = 0x8C43;
 constexpr int64_t kGlRgba8 = 0x8058;
 
@@ -136,6 +146,7 @@ private:
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
     bool m_sessionRunning = false;
     bool m_exit = false;
+    std::atomic<bool> m_updateNow{ false }; // a required app update arrived (network thread -> Run)
     void* m_wifiLock = nullptr; // low-latency Wi-Fi lock (a JNI global ref)
 
     bool m_hasLocalFloor = false;
@@ -551,6 +562,7 @@ proto::Hello App::BuildHello()
     else if (!std::strcmp(device, "eureka")) model = "Quest 3";
     else if (!std::strcmp(device, "stinson")) model = "Quest 3S";
     std::snprintf(h.deviceName, sizeof(h.deviceName), "%s (FragmentsVR)", model);
+    h.appVersionCode = OwnVersionCode(m_app); // the PC sends a newer app if it has one
     return h;
 }
 
@@ -579,6 +591,7 @@ void App::PollXrEvents()
             } else if (m_state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(m_session);
                 m_sessionRunning = false;
+                TrySelfUpdate(m_app, UpdateWhen::Leaving); // the app was left: a waiting silent update goes in now
             } else if (m_state == XR_SESSION_STATE_EXITING || m_state == XR_SESSION_STATE_LOSS_PENDING) {
                 m_exit = true;
             }
@@ -665,6 +678,11 @@ void App::RenderFrame()
         m_net.SetAudioHandler([this](const proto::AudioPacketHeader& h, const int16_t* samples) {
             m_audioOut.Push(h, samples);
         });
+        if (m_app->activity->externalDataPath)
+            m_net.SetAppUpdate(m_app->activity->externalDataPath, [this](bool required) {
+                if (required)
+                    m_updateNow = true; // installed from the main thread (Run)
+            });
         m_net.Start(
             BuildHello(), [this](ReceivedFrame&& f) { m_decoder.Submit(std::move(f)); },
             [this](const proto::HapticPayload& h) {
@@ -814,10 +832,13 @@ void App::RenderFrame()
     std::array<XrCompositionLayerProjectionView, 2> projViews{};
 
     if (fs.shouldRender) {
-        // Searching: deep blue. Connected, waiting for picture: deep teal.
+        // Searching: deep blue. Connected, waiting for picture: deep teal. A new app arriving
+        // from the PC: deep purple.
         const float searching[3] = { 0.005f, 0.005f, 0.03f };
         const float waiting[3] = { 0.0f, 0.02f, 0.015f };
+        const float updating[3] = { 0.02f, 0.0f, 0.03f };
         const bool connected = m_net.GetState() == NetClient::State::Connected;
+        const float* idle = m_net.ReceivingUpdate() || m_updateNow ? updating : (connected ? waiting : searching);
 
         const proto::HeadsetSettings look = m_net.Settings(); // sharpening + color from the PC
         // Undo this picture's packing exactly as the PC did it: rebuilt from the centers it
@@ -838,7 +859,7 @@ void App::RenderFrame()
             wi.timeout = XR_INFINITE_DURATION;
             xrWaitSwapchainImage(sc.handle, &wi);
             m_renderer.DrawEye(sc.images[index].image, sc.width, sc.height, eye, m_haveVideo,
-                connected ? waiting : searching, m_swapchainFormat == kGlSrgb8Alpha8,
+                idle, m_swapchainFormat == kGlSrgb8Alpha8,
                 frameFov[eye], static_cast<int>(m_decoder.Width()),
                 static_cast<int>(m_decoder.Height()), look);
             if (m_capturing) {
@@ -939,6 +960,8 @@ void App::Run()
         if (m_exit)
             break;
         PollXrEvents();
+        if (m_updateNow.exchange(false))
+            TrySelfUpdate(m_app, UpdateWhen::Now);
         if (m_sessionRunning)
             RenderFrame();
     }
@@ -966,12 +989,120 @@ void App::Shutdown()
     m_renderer.Shutdown();
 }
 
+// Self-update: a newer copy of this app at <app files>/update.apk (sent by the PC, NetClient) is
+// installed by the app itself (java/.../SelfUpdate.java).
+//  - The first time Android needs taps ("install unknown apps", then Install), so that happens
+//    while the app is open: at its start. Installing closes it; open it again once.
+//  - After that Android installs without asking, so it waits until the app is left (its XR
+//    session stops: back to Home, another app, headset asleep, or quit). Nobody sees it close,
+//    and the next launch is already the new version.
+//  - Now: the PC can't stream to this version at all, so it goes in at once (silently, or with
+//    Android's prompts the first time).
+
+namespace {
+// SelfUpdate (the app's own Java class; FindClass can't see it from a native thread), or null.
+jclass SelfUpdateClass(android_app* app, JNIEnv** envOut)
+{
+    JNIEnv* env = nullptr;
+    if (app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) // no-op if already attached
+        return nullptr;
+    *envOut = env;
+    jobject act = app->activity->clazz;
+    jclass actCls = env->GetObjectClass(act);
+    jobject loader = env->CallObjectMethod(act, env->GetMethodID(actCls, "getClassLoader", "()Ljava/lang/ClassLoader;"));
+    jclass loaderCls = env->FindClass("java/lang/ClassLoader");
+    jstring name = env->NewStringUTF("com.fragmentsvr.client.SelfUpdate");
+    jclass su = static_cast<jclass>(env->CallObjectMethod(loader, env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"), name));
+    if (env->ExceptionCheck() || !su) {
+        env->ExceptionClear();
+        LOGE("self-update: SelfUpdate class not found");
+        return nullptr;
+    }
+    return su;
+}
+
+unsigned ReadVersionFile(const std::string& path)
+{
+    unsigned v = 0;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        if (fscanf(f, "%u", &v) != 1)
+            v = 0;
+        fclose(f);
+    }
+    return v;
+}
+} // namespace
+
+uint32_t OwnVersionCode(android_app* app)
+{
+    static uint32_t cached = 0;
+    if (cached)
+        return cached;
+    JNIEnv* env = nullptr;
+    jclass su = SelfUpdateClass(app, &env);
+    if (!su)
+        return 0;
+    jmethodID m = env->GetStaticMethodID(su, "versionCode", "(Landroid/app/Activity;)I");
+    const jint v = m ? env->CallStaticIntMethod(su, m, app->activity->clazz) : 0;
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    cached = v > 0 ? static_cast<uint32_t>(v) : 0;
+    return cached;
+}
+
+void TrySelfUpdate(android_app* app, UpdateWhen when)
+{
+    const char* dir = app->activity->externalDataPath;
+    if (!dir)
+        return;
+    const std::string apk = std::string(dir) + "/update.apk";
+    const std::string sent = apk + ".sent";
+    if (when == UpdateWhen::Start)
+        unlink(sent.c_str()); // an update handed over earlier (installed, or declined)
+    struct stat st{};
+    if (stat(apk.c_str(), &st) != 0)
+        return;
+    const unsigned code = ReadVersionFile(apk + ".version");
+    const uint32_t own = OwnVersionCode(app);
+    if (code != 0 && own != 0 && code <= own) {
+        LOGI("self-update: dropping update %u (this app is already %u)", code, own);
+        unlink(apk.c_str());
+        unlink((apk + ".version").c_str());
+        return;
+    }
+    JNIEnv* env = nullptr;
+    jclass su = SelfUpdateClass(app, &env);
+    if (!su)
+        return;
+    jobject act = app->activity->clazz;
+    jmethodID silentId = env->GetStaticMethodID(su, "canInstallSilently", "(Landroid/app/Activity;)Z");
+    const bool silent = silentId && env->CallStaticBooleanMethod(su, silentId, act);
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    const bool go = when == UpdateWhen::Now || (silent ? when == UpdateWhen::Leaving : when == UpdateWhen::Start);
+    if (!go) {
+        LOGI("self-update: %u waits (%s)", code, silent ? "silent: installs when the app is left" : "needs taps: installs at the next start");
+        return;
+    }
+    jmethodID install = env->GetStaticMethodID(su, "install", "(Landroid/app/Activity;Ljava/lang/String;)I");
+    jstring path = env->NewStringUTF(apk.c_str());
+    int r = env->CallStaticIntMethod(su, install, act, path);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        r = 2;
+    }
+    LOGI("self-update: %u -> %u (%lld bytes, %s) -> %d (0 handed to Android, 2 failed)", own, code,
+        static_cast<long long>(st.st_size), silent ? "silent" : "with Android's prompts", r);
+    if (r == 0)
+        rename(apk.c_str(), sent.c_str());
+}
 } // namespace
 } // namespace fvr
 
 void android_main(android_app* app)
 {
     LOGI("FragmentsVR starting");
+    fvr::TrySelfUpdate(app, fvr::UpdateWhen::Start);
     fvr::App fvrApp(app);
     if (fvrApp.Init()) {
         fvrApp.Run();
@@ -979,6 +1110,7 @@ void android_main(android_app* app)
         LOGE("startup failed; see errors above");
     }
     fvrApp.Shutdown();
+    fvr::TrySelfUpdate(app, fvr::UpdateWhen::Leaving);
     ANativeActivity_finish(app->activity);
     LOGI("FragmentsVR exited");
 }

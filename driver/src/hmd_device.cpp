@@ -4,6 +4,7 @@
 #include "frame_sink.h"
 #include "log.h"
 #include "preview_window.h"
+#include "world_transform.h"
 
 #include <algorithm>
 #include <cctype>
@@ -251,7 +252,7 @@ void HmdDevice::OnHeadsetTracking(const proto::TrackingPacket& packet)
     qx /= len; qy /= len; qz /= len; qw /= len;
 
     vr::DriverPose_t pose{};
-    pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
+    world::Apply(pose); // the panel's Space rotate (identity unless it is rotating the room)
     pose.qDriverFromHeadRotation = { 1, 0, 0, 0 };
     pose.qRotation = { qw, qx, qy, qz };
     // Velocities are deliberately left at zero. The headset already predicted this pose
@@ -265,8 +266,17 @@ void HmdDevice::OnHeadsetTracking(const proto::TrackingPacket& packet)
     pose.result = vr::TrackingResult_Running_OK;
 
     {
+        float wp[3];
+        vr::HmdQuaternion_t wq;
+        world::ToWorld(world::Get(), p.position, pose.qRotation, wp, &wq);
         std::lock_guard l(m_historyMutex);
-        m_history[m_historyNext] = { packet.sampleTimeUs, { qw, qx, qy, qz }, { p.position[0], p.position[1], p.position[2] } };
+        m_history[m_historyNext] = { packet.sampleTimeUs, { static_cast<float>(wq.w), static_cast<float>(wq.x), static_cast<float>(wq.y), static_cast<float>(wq.z) },
+            { wp[0], wp[1], wp[2] } };
+        m_lastHeadQ[0] = qw;
+        m_lastHeadQ[1] = qx;
+        m_lastHeadQ[2] = qy;
+        m_lastHeadQ[3] = qz;
+        std::copy(p.position, p.position + 3, m_lastHeadPos);
         m_historyNext = (m_historyNext + 1) % kPoseHistory;
     }
 
@@ -434,12 +444,29 @@ vr::DriverPose_t HmdDevice::GetPose()
     return BuildPose();
 }
 
+void HmdDevice::DriverHeadPose(float pos[3], float q[4])
+{
+    if (NetworkTrackingActive()) {
+        std::lock_guard l(m_historyMutex);
+        std::copy(m_lastHeadPos, m_lastHeadPos + 3, pos);
+        std::copy(m_lastHeadQ, m_lastHeadQ + 4, q);
+        return;
+    }
+    const vr::DriverPose_t p = BuildPose(); // the simulated head
+    for (int i = 0; i < 3; ++i)
+        pos[i] = static_cast<float>(p.vecPosition[i]);
+    q[0] = static_cast<float>(p.qRotation.w);
+    q[1] = static_cast<float>(p.qRotation.x);
+    q[2] = static_cast<float>(p.qRotation.y);
+    q[3] = static_cast<float>(p.qRotation.z);
+}
+
 // ---- simulated head tracking ----
 
 vr::DriverPose_t HmdDevice::BuildPose()
 {
     vr::DriverPose_t pose{};
-    pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
+    world::Apply(pose);
     pose.qDriverFromHeadRotation = { 1, 0, 0, 0 };
 
     {

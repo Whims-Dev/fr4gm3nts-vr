@@ -6,6 +6,7 @@
 #include "direct_mode.h"
 #include "frame_sink.h"
 #include "hmd_device.h"
+#include "world_transform.h"
 #include "live_settings.h"
 #include "log.h"
 #include "network_server.h"
@@ -21,6 +22,37 @@
 #include <filesystem>
 
 namespace fvr {
+
+namespace {
+void ModuleAnchor() {} // any address inside this DLL, to find the DLL's own folder
+
+std::filesystem::path DriverBinDir()
+{
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&ModuleAnchor), &self);
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(self, buf, MAX_PATH);
+    return std::filesystem::path(buf).parent_path();
+}
+
+// The Quest app the installer put next to the driver: <install>\quest\FragmentsVR.apk, with its
+// Android versionCode in FragmentsVR.apk.version (written by quest\build.ps1). No version file,
+// no updates: an APK of unknown version is never offered.
+void FindQuestApp(std::wstring* apk, uint32_t* versionCode)
+{
+    *versionCode = 0;
+    const std::filesystem::path dir = DriverBinDir().parent_path().parent_path().parent_path() / L"quest";
+    *apk = (dir / L"FragmentsVR.apk").wstring();
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (dir / L"FragmentsVR.apk.version").c_str(), L"rb") != 0 || !f)
+        return;
+    unsigned v = 0;
+    if (fscanf_s(f, "%u", &v) == 1 && std::filesystem::exists(*apk))
+        *versionCode = v;
+    fclose(f);
+}
+} // namespace
 
 DeviceProvider::DeviceProvider() = default;
 DeviceProvider::~DeviceProvider() = default;
@@ -125,6 +157,13 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
     };
 
     m_network = std::make_unique<NetworkServer>();
+    {
+        std::wstring apk;
+        uint32_t apkVersion = 0;
+        FindQuestApp(&apk, &apkVersion);
+        Log("Quest app for updates: %s", apkVersion ? std::to_string(apkVersion).c_str() : "none (no FragmentsVR.apk.version)");
+        m_network->SetAppUpdate(apk, apkVersion);
+    }
     if (m_network->Start(stream, std::move(cb))) {
         NetworkServer* net = m_network.get();
         m_sink->SetFrameCallback([net](const EncodedFrame& f) { net->SendFrame(f); });
@@ -231,20 +270,11 @@ void DeviceProvider::ApplySetting(Setting s, float v)
     }
 }
 
-namespace {
-void ModuleAnchor() {} // any address inside this DLL, to find the DLL's own folder
-}
-
 // The settings panel (fvr_settings.exe, next to this DLL) runs alongside SteamVR and
 // adds the FragmentsVR tab to the dashboard. It closes itself when SteamVR exits.
 void DeviceProvider::LaunchSettingsApp()
 {
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&ModuleAnchor), &self);
-    wchar_t buf[MAX_PATH]{};
-    GetModuleFileNameW(self, buf, MAX_PATH);
-    const std::filesystem::path exe = std::filesystem::path(buf).parent_path() / L"fvr_settings.exe";
+    const std::filesystem::path exe = DriverBinDir() / L"fvr_settings.exe";
     if (!std::filesystem::exists(exe)) {
         Log("settings panel not found (%s)", exe.string().c_str());
         return;
@@ -327,7 +357,9 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
         // ever get added at the end, so older panels keep working):
         //   gripL gripR trigL trigR stickLx stickLy stickRx stickRy buttonsL buttonsR
         // buttons = proto::Button* bits (A/X, B/Y, stick click/touch, menu, thumbrest...).
-        char b[160];
+        //   then the head and each controller in driver space (before the world transform below),
+        //   for Space rotate: valid x y z qw qx qy qz, three times (head, left, right).
+        char b[512];
         auto v = [&](int hand, float (ControllerDevice::*get)() const) {
             return m_controllers[hand] ? (m_controllers[hand].get()->*get)() : 0.0f;
         };
@@ -336,7 +368,36 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
             v(0, &ControllerDevice::StickXValue), v(0, &ControllerDevice::StickYValue), v(1, &ControllerDevice::StickXValue),
             v(1, &ControllerDevice::StickYValue), m_controllers[0] ? m_controllers[0]->ButtonBits() : 0u,
             m_controllers[1] ? m_controllers[1]->ButtonBits() : 0u);
-        return b;
+        std::string r = b;
+        auto pose = [&](bool valid, const float* pos, const float* q) {
+            snprintf(b, sizeof(b), " %d %.4f %.4f %.4f %.5f %.5f %.5f %.5f", valid ? 1 : 0, pos[0], pos[1], pos[2], q[0], q[1], q[2], q[3]);
+            r += b;
+        };
+        float pos[3] = {}, q[4] = { 1, 0, 0, 0 };
+        if (m_hmd)
+            m_hmd->DriverHeadPose(pos, q);
+        pose(m_hmd != nullptr, pos, q);
+        for (int h = 0; h < 2; ++h) {
+            float cp[3] = {}, cq[4] = { 1, 0, 0, 0 };
+            const bool ok = m_controllers[h] && m_controllers[h]->DevicePose(cp, cq);
+            pose(ok, cp, cq);
+        }
+        return r;
+    }
+    if (cmd.rfind("world", 0) == 0) {
+        // "world m00 m01 m02 m03 m10 ... m23": the panel's Space rotate, a rigid transform put on
+        // every device (driver space -> world). "world" alone: reply with the current one as
+        // "qw qx qy qz tx ty tz".
+        float m[3][4];
+        if (sscanf_s(cmd.c_str() + 5, "%f %f %f %f %f %f %f %f %f %f %f %f", &m[0][0], &m[0][1], &m[0][2], &m[0][3], &m[1][0], &m[1][1],
+                &m[1][2], &m[1][3], &m[2][0], &m[2][1], &m[2][2], &m[2][3]) == 12) {
+            world::SetFromMatrix(m);
+            return "ok";
+        }
+        const world::Transform x = world::Get();
+        char w[160];
+        snprintf(w, sizeof(w), "%.6f %.6f %.6f %.6f %.5f %.5f %.5f", x.q.w, x.q.x, x.q.y, x.q.z, x.t[0], x.t[1], x.t[2]);
+        return w;
     }
     if (cmd.rfind("hold ", 0) == 0) {
         // "hold <hand> <mask> [ms]": hide parts of a controller from games for a moment while
@@ -344,7 +405,7 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
         // renewed while in use; see ControllerDevice::Hold).
         int hand = 0, ms = 300;
         unsigned mask = 0;
-        if (std::sscanf(cmd.c_str() + 5, "%d %u %d", &hand, &mask, &ms) >= 2 && hand >= 0 && hand <= 1 && m_controllers[hand])
+        if (sscanf_s(cmd.c_str() + 5, "%d %u %d", &hand, &mask, &ms) >= 2 && hand >= 0 && hand <= 1 && m_controllers[hand])
             m_controllers[hand]->Hold(mask, ms);
         return "ok";
     }
@@ -353,7 +414,7 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
         // panel's wrist watch and floating panels. Default: a short tick.
         int hand = 0;
         float seconds = 0.03f, frequency = 160.0f, amplitude = 0.6f;
-        std::sscanf(cmd.c_str() + 5, "%d %f %f %f", &hand, &seconds, &frequency, &amplitude);
+        sscanf_s(cmd.c_str() + 5, "%d %f %f %f", &hand, &seconds, &frequency, &amplitude);
         if (m_network && (hand == 0 || hand == 1))
             m_network->SendHaptic(hand, std::clamp(seconds, 0.0f, 2.0f), std::max(frequency, 0.0f), std::clamp(amplitude, 0.0f, 1.0f));
         return "ok";

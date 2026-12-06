@@ -50,6 +50,10 @@ public:
     // immediately if a headset is connected (any thread).
     void SetHeadsetSettings(const proto::HeadsetSettings& settings);
 
+    // The Quest app this PC carries (path + its Android versionCode; 0 = none). A headset with an
+    // older app gets it over the control connection and installs it itself. Before Start.
+    void SetAppUpdate(const std::wstring& apkPath, uint32_t versionCode);
+
     // Vibrate a controller on the headset (any thread).
     void SendHaptic(int hand, float durationSeconds, float frequency, float amplitude);
 
@@ -67,6 +71,8 @@ private:
     bool ReadFromClient();
     void HandleControlMessage(proto::ControlType type, const uint8_t* payload, uint32_t size);
     bool SendControl(proto::ControlType type, const void* payload, uint32_t size);
+    // Sends the app update if the headset's app (and the update it holds) is older. Control thread.
+    void MaybeSendAppUpdate(uint32_t appVersionCode, uint32_t pendingUpdateCode, bool required);
 
     std::mutex m_configMutex;
     proto::StreamConfig m_config{};
@@ -94,6 +100,13 @@ private:
     sockaddr_in m_videoPeer{};
     bool m_haveVideoPeer = false;
     std::string m_clientName;
+    // Discovery probes from Quest apps of another protocol version (VsyncClock seconds, 0 = never):
+    // one from before app updates (protocol < 11) needs a USB install; a newer one needs a newer PC.
+    std::atomic<double> m_lastPreUpdateProbe{ 0.0 };
+    std::atomic<double> m_lastNewerProbe{ 0.0 };
+    std::wstring m_appApkPath;
+    uint32_t m_appVersionCode = 0;
+    std::string m_appUpdateState; // for StatsLines: "", "sending", "sent <code>", "failed" (under m_peerMutex)
     proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f }; // under m_peerMutex
 
     std::atomic<uint32_t> m_frameIndex{ 0 };

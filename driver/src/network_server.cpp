@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 
 namespace fvr {
 
@@ -155,6 +157,49 @@ void NetworkServer::SendHaptic(int hand, float durationSeconds, float frequency,
     SendControl(proto::ControlType::Haptic, &h, sizeof(h));
 }
 
+void NetworkServer::SetAppUpdate(const std::wstring& apkPath, uint32_t versionCode)
+{
+    m_appApkPath = apkPath;
+    m_appVersionCode = versionCode;
+}
+
+void NetworkServer::MaybeSendAppUpdate(uint32_t appVersionCode, uint32_t pendingUpdateCode, bool required)
+{
+    if (m_appVersionCode == 0 || appVersionCode == 0)
+        return; // nothing to offer, or an app too old to update itself
+    if (appVersionCode >= m_appVersionCode || pendingUpdateCode >= m_appVersionCode)
+        return; // up to date, or it already holds this update
+    std::ifstream f(m_appApkPath, std::ios::binary);
+    std::vector<uint8_t> apk((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (apk.empty() || apk.size() > proto::kAppUpdateMaxSize) {
+        Log("network: Quest app update %u: can't read the APK", m_appVersionCode);
+        std::lock_guard l(m_peerMutex);
+        m_appUpdateState = "failed";
+        return;
+    }
+    Log("network: Quest app is %u, sending %u (%zu bytes%s)", appVersionCode, m_appVersionCode, apk.size(),
+        required ? ", needed to stream" : "");
+    {
+        std::lock_guard l(m_peerMutex);
+        m_appUpdateState = "sending";
+    }
+    const double start = VsyncClock::Now();
+    std::vector<uint8_t> msg;
+    bool ok = true;
+    for (size_t off = 0; off < apk.size() && ok; off += proto::kAppUpdateChunk) {
+        const size_t n = std::min<size_t>(proto::kAppUpdateChunk, apk.size() - off);
+        proto::AppUpdateChunk c{ m_appVersionCode, static_cast<uint32_t>(apk.size()), static_cast<uint32_t>(off),
+            required ? static_cast<uint32_t>(proto::AppUpdateRequired) : 0u };
+        msg.resize(sizeof(c) + n);
+        std::memcpy(msg.data(), &c, sizeof(c));
+        std::memcpy(msg.data() + sizeof(c), apk.data() + off, n);
+        ok = SendControl(proto::ControlType::AppUpdate, msg.data(), static_cast<uint32_t>(msg.size()));
+    }
+    Log("network: Quest app update %u %s in %.1f s", m_appVersionCode, ok ? "sent" : "FAILED", VsyncClock::Now() - start);
+    std::lock_guard l(m_peerMutex);
+    m_appUpdateState = ok ? "sent " + std::to_string(m_appVersionCode) : "failed";
+}
+
 void NetworkServer::SetHeadsetSettings(const proto::HeadsetSettings& settings)
 {
     {
@@ -187,6 +232,12 @@ void NetworkServer::DiscoveryThread()
             reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (n != static_cast<int>(sizeof(probe)) || std::memcmp(probe.magic, proto::kProbeMagic, 4) != 0)
             continue;
+        // Apps before 11 ignore a PC of another version (no app updates yet): the panel says to
+        // reinstall over USB. A newer app means this PC is the one to update.
+        if (probe.version < 11)
+            m_lastPreUpdateProbe = VsyncClock::Now();
+        else if (probe.version > proto::kVersion)
+            m_lastNewerProbe = VsyncClock::Now();
 
         proto::DiscoveryAnnounce reply{};
         std::memcpy(reply.magic, proto::kAnnounceMagic, 4);
@@ -246,6 +297,7 @@ void NetworkServer::AcceptClient()
         m_clientIp = from.sin_addr.s_addr;
         m_haveVideoPeer = false;
         m_clientName.clear();
+        m_appUpdateState.clear();
         m_status = { -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f };
     }
     Log("network: headset connected from %s", IpToString(from.sin_addr.s_addr).c_str());
@@ -297,15 +349,20 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
 {
     switch (type) {
     case proto::ControlType::Hello: {
-        if (size < sizeof(proto::Hello)) {
+        // Version 10 and older Hellos are 116 bytes (no app version: can't update themselves).
+        constexpr uint32_t kOldHelloSize = offsetof(proto::Hello, appVersionCode);
+        if (size < kOldHelloSize) {
             DropClient("short Hello");
             return;
         }
-        proto::Hello hello;
-        std::memcpy(&hello, payload, sizeof(hello));
+        proto::Hello hello{};
+        std::memcpy(&hello, payload, std::min<size_t>(size, sizeof(hello)));
         hello.deviceName[sizeof(hello.deviceName) - 1] = '\0';
         if (hello.version != proto::kVersion) {
-            Log("network: headset speaks protocol %u, PC speaks %u", hello.version, proto::kVersion);
+            Log("network: headset speaks protocol %u, PC speaks %u (its app: %u)", hello.version, proto::kVersion,
+                hello.appVersionCode);
+            // The one thing a headset of another version gets: a newer app, if it can take one.
+            MaybeSendAppUpdate(hello.appVersionCode, hello.pendingUpdateCode, true);
             DropClient("protocol version mismatch");
             return;
         }
@@ -327,6 +384,8 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
         SendControl(proto::ControlType::StreamConfig, &config, sizeof(config));
         SendControl(proto::ControlType::HeadsetSettings, &headset, sizeof(headset));
         m_hasClient = true;
+        // A newer app goes along now; the headset installs it once the app is left.
+        MaybeSendAppUpdate(hello.appVersionCode, hello.pendingUpdateCode, false);
         break;
     }
     case proto::ControlType::HeadsetStatus: {
@@ -511,8 +570,10 @@ std::string NetworkServer::StatsLines()
     uint32_t ip;
     bool streaming;
     proto::HeadsetStatus status;
+    std::string appUpdate;
     {
         std::lock_guard l(m_peerMutex);
+        appUpdate = m_appUpdateState;
         name = m_clientName;
         ip = m_clientIp;
         streaming = m_haveVideoPeer;
@@ -526,7 +587,12 @@ std::string NetworkServer::StatsLines()
         bytes * 8.0 / elapsed / 1e6, tracking / elapsed, static_cast<unsigned long long>(errors),
         ip != 0 && status.headsetBattery >= 0 ? status.headsetBattery * 100.0f : -1.0f, status.headsetCharging ? 1 : 0,
         ip != 0 ? status.wifiLinkMbps : 0.0f, ip != 0 ? status.wifiFrequencyMhz : 0.0f, ip != 0 ? status.wifiRssiDbm : 0.0f);
-    return b;
+    // The Quest app update this PC carries, and how sending it went (sending / sent <code> / failed).
+    // Probes from a mismatched app in the last 5 s (and nothing connected): what the panel should say.
+    const bool needsUsb = ip == 0 && m_lastPreUpdateProbe.load() > 0 && now - m_lastPreUpdateProbe.load() < 5.0;
+    const bool pcOlder = ip == 0 && m_lastNewerProbe.load() > 0 && now - m_lastNewerProbe.load() < 5.0;
+    return std::string(b) + "questAppVersion=" + std::to_string(m_appVersionCode) + "\nquestAppUpdate=" + appUpdate +
+           "\nquestAppNeedsUsb=" + (needsUsb ? "1" : "0") + "\nquestAppNewer=" + (pcOlder ? "1" : "0") + "\n";
 }
 
 std::string NetworkServer::StatusLine()

@@ -7,11 +7,19 @@
 
 namespace fvr::proto {
 
-inline constexpr uint16_t kVersion = 10; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
+inline constexpr uint16_t kVersion = 11; // 2: foveation, 3: controllers + haptics, 4: audio + mic, 5: headset settings, 6: eye + face,
                                           // 7: color + local dimming settings, headset status (battery),
                                           // 8: per-frame foveation centers (follows the eyes),
                                           // 9: stream feedback (auto bitrate),
                                           // 10: StreamConfig::videoFov (the FOV the PC rendered with)
+                                          // 11: Hello::appVersionCode/pendingUpdateCode + AppUpdate (the Quest
+                                          //     app updates itself from the PC)
+//
+// Updating the Quest app has to work between ANY two versions (that is the point), so these never
+// change from 11 on: the discovery structs, ControlHeader, ControlType::Hello and ::AppUpdate,
+// Hello::version (offset 0), Hello::appVersionCode (offset 116), Hello::pendingUpdateCode (120) and
+// AppUpdateChunk. A headset whose protocol differs still connects, sends Hello and takes only
+// AppUpdate; the PC then closes the connection.
 
 inline constexpr uint16_t kDiscoveryPort = 9943; // UDP: headset broadcasts a probe, PC answers
 inline constexpr uint16_t kControlPort = 9944;   // TCP: session setup and control messages
@@ -55,6 +63,25 @@ enum class ControlType : uint16_t
     HeadsetSettings = 7, // PC -> headset, HeadsetSettings: after StreamConfig and whenever changed
     HeadsetStatus = 8,   // headset -> PC, HeadsetStatus: on connect and every ~30 s
     StreamFeedback = 9,  // headset -> PC, StreamFeedback: every ~0.5 s while streaming
+    AppUpdate = 10,      // PC -> headset, AppUpdateChunk + bytes: a newer Quest app, in order
+};
+
+// The Quest app (an APK) the PC carries, sent in pieces when it is newer than both
+// Hello::appVersionCode and Hello::pendingUpdateCode. The headset installs it itself.
+inline constexpr uint32_t kAppUpdateChunk = 32 * 1024; // bytes after each AppUpdateChunk (the last is shorter)
+inline constexpr uint32_t kAppUpdateMaxSize = 256u * 1024 * 1024;
+
+enum AppUpdateFlags : uint32_t
+{
+    AppUpdateRequired = 1 << 0, // this PC can't stream to the headset's version: install it right away
+};
+
+struct AppUpdateChunk
+{
+    uint32_t versionCode; // Android versionCode of the APK
+    uint32_t totalSize;   // bytes of the whole APK
+    uint32_t offset;      // where this piece starts (pieces come in order, from 0)
+    uint32_t flags;       // AppUpdateFlags
 };
 
 enum class LocalDimming : uint32_t
@@ -145,6 +172,8 @@ struct Hello
     EyeFov fov[2];      // [0] left, [1] right
     float ipdMeters;
     char deviceName[64];
+    uint32_t appVersionCode;    // the app's Android versionCode (0 = older app that can't update itself)
+    uint32_t pendingUpdateCode; // versionCode of an update it already holds, not installed yet (0 = none)
 };
 
 enum class Codec : uint32_t
@@ -410,7 +439,8 @@ struct FacePacket
 static_assert(sizeof(DiscoveryProbe) == 6);
 static_assert(sizeof(DiscoveryAnnounce) == 74);
 static_assert(sizeof(ControlHeader) == 8);
-static_assert(sizeof(Hello) == 116);
+static_assert(sizeof(Hello) == 124);
+static_assert(sizeof(AppUpdateChunk) == 16);
 static_assert(sizeof(EyeFoveation) == 32);
 static_assert(sizeof(StreamConfig) == 132);
 static_assert(sizeof(VideoPacketHeader) == 32);

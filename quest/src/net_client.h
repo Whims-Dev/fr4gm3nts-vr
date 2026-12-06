@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -42,6 +43,17 @@ public:
     // A ready-made microphone packet to the PC (any thread).
     void SendMic(const uint8_t* packet, size_t size);
 
+    // App updates from the PC (proto::AppUpdate) land in <dir>/update.apk (+ update.apk.version)
+    // and onReady(required) runs on the network thread; required = this PC can't stream to us
+    // until it is installed. Set before Start.
+    using UpdateHandler = std::function<void(bool required)>;
+    void SetAppUpdate(const std::string& dir, UpdateHandler onReady)
+    {
+        m_updateDir = dir;
+        m_onUpdate = std::move(onReady);
+    }
+    bool ReceivingUpdate() const { return m_receivingUpdate.load(); }
+
     void Start(const proto::Hello& hello, FrameHandler onFrame, HapticHandler onHaptic);
     void Stop();
 
@@ -57,8 +69,11 @@ public:
 
 private:
     void ThreadMain();
-    bool Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* streamPort);
-    void RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamPort);
+    bool Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* streamPort, bool* sameVersion);
+    // updateOnly: the PC speaks another protocol version; only take an app update from it.
+    void RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamPort, bool updateOnly);
+    void HandleAppUpdate(const uint8_t* data, uint32_t size);
+    uint32_t PendingUpdateCode() const; // versionCode of <dir>/update.apk, 0 = none
     bool SendControl(proto::ControlType type, const void* payload, uint32_t size);
     void HandleVideoPacket(const uint8_t* data, int size);
     void HandleAudioPacket(const uint8_t* data, int size);
@@ -68,6 +83,11 @@ private:
     FrameHandler m_onFrame;
     HapticHandler m_onHaptic;
     AudioHandler m_onAudio;
+    std::string m_updateDir;
+    UpdateHandler m_onUpdate;
+    std::atomic<bool> m_receivingUpdate{ false };
+    FILE* m_updateFile = nullptr; // update.apk.part while one arrives (session thread)
+    uint32_t m_updateNext = 0;    // the offset the next piece must start at
     std::thread m_thread;
     std::atomic<bool> m_running{ false };
     std::atomic<State> m_state{ State::Searching };

@@ -1,9 +1,10 @@
-# FragmentsVR protocol (version 10)
+# FragmentsVR protocol (version 11)
 
 The byte layout lives in [`protocol/fvr_protocol.h`](../protocol/fvr_protocol.h), which both the
 PC driver and the Quest app compile. This page explains the flow. All values are
-little-endian and packed. The PC and headset must speak the same version; on a mismatch
-the PC drops the connection (and logs both versions).
+little-endian and packed. The PC and headset must speak the same version to stream; on a
+mismatch the PC can only send the headset a newer app (see "App updates"), then drops the
+connection (and logs both versions).
 
 ## Ports
 
@@ -53,6 +54,28 @@ are ignored, so either side can add messages.
 | `HeadsetSettings` | PC to headset | after StreamConfig and on every change |
 | `HeadsetStatus` | headset to PC | battery level and charging, Wi-Fi link speed / band / signal |
 | `StreamFeedback` | headset to PC | frames received / lost every ~0.5 s, for auto bitrate |
+| `AppUpdate` | PC to headset | a newer Quest app, in 32 KB pieces (version 11) |
+
+## App updates (version 11)
+
+The Quest app updates itself from the PC, so this part has to work between any two versions and
+never changes: the discovery structs, `ControlHeader`, the `Hello` and `AppUpdate` types,
+`Hello::version` (offset 0), `Hello::appVersionCode` (offset 116), `Hello::pendingUpdateCode`
+(offset 120) and `AppUpdateChunk`.
+
+- `Hello` ends with the app's Android versionCode and the versionCode of an update it already
+  holds (0 = none). Version 10 and older Hellos are 116 bytes and have neither: those apps can't
+  update themselves and need one install over USB.
+- The PC carries an APK (`<install>\quest\FragmentsVR.apk`, its versionCode in
+  `FragmentsVR.apk.version`). If that is newer than both Hello codes, it sends it as `AppUpdate`
+  messages: `AppUpdateChunk` (versionCode, total size, offset, flags) + up to 32 KB each, in order.
+- A headset of another protocol version still connects (it only takes `AppUpdate` from that PC,
+  then waits 10 s before searching again). The PC sends the update with `AppUpdateRequired` and
+  closes the connection; the headset installs it right away.
+- Otherwise the update is sent after `HeadsetSettings` while streaming, and the app installs it
+  when it is left (Home, another app, sleep, quit), so the next launch is the new version.
+- The PC also notes discovery probes from apps of another version, so the settings panel can say
+  what to do (reinstall over USB, or update the PC).
 
 **HeadsetSettings** are the settings the headset applies itself; the PC (settings panel)
 owns them and the headset just follows: sharpening, the color controls (gamma,

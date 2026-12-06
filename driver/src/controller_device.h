@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <string>
 
 namespace fvr {
@@ -43,7 +44,14 @@ public:
         if (size)
             response[0] = '\0';
     }
-    vr::DriverPose_t GetPose() override { return m_lastPose; }
+    vr::DriverPose_t GetPose() override
+    {
+        std::lock_guard l(m_poseMutex);
+        return m_lastPose;
+    }
+    // The controller's latest pose in driver space (before the panel's world transform), as
+    // SteamVR shows the device: position and rotation (w x y z). False when not tracked.
+    bool DevicePose(float pos[3], float q[4]) const;
 
 private:
     enum Bool { TriggerTouch, GripTouch, StickClick, StickTouch, AClick, ATouch, BClick, BTouch, SystemClick, SystemTouch, ThumbrestTouch, BoolCount };
@@ -62,6 +70,7 @@ private:
 
     void UpdateSkeleton(const proto::ControllerState& s);
     vr::DriverPose_t m_lastPose{};
+    mutable std::mutex m_poseMutex; // m_lastPose: written by the network thread, read by the panel's requests
     std::atomic<bool> m_connected{ false };
     std::atomic<float> m_grip{ 0.0f };    // latest squeeze, for the settings panel (grab to move)
     std::atomic<float> m_trigger{ 0.0f }; // latest trigger, for the panel's wrist watch buttons

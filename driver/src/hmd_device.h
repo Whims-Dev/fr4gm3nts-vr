@@ -81,6 +81,9 @@ public:
     void* GetComponent(const char* componentNameAndVersion) override;
     void DebugRequest(const char* request, char* response, uint32_t responseSize) override;
     vr::DriverPose_t GetPose() override;
+    // The head's latest pose in driver space (before the panel's world transform): position
+    // and rotation (w x y z), for the panel's Space rotate.
+    void DriverHeadPose(float pos[3], float q[4]);
 
     // IVRDisplayComponent
     void GetWindowBounds(int32_t* x, int32_t* y, uint32_t* width, uint32_t* height) override;
@@ -115,7 +118,8 @@ private:
     vr::IVRVirtualDisplay* m_virtualDisplay = nullptr; // set: virtual display instead of direct mode
     uint32_t m_compositeWidth = 0, m_compositeHeight = 0; // per eye, virtual display only
 
-    // Recent tracking samples given to SteamVR, for MatchRenderPose.
+    // Recent tracking samples given to SteamVR, for MatchRenderPose: in world space (after the
+    // panel's world transform), which is what the render poses are in.
     struct PoseSample
     {
         uint64_t sampleTimeUs;
@@ -126,6 +130,7 @@ private:
     std::mutex m_historyMutex;
     PoseSample m_history[kPoseHistory] = {};
     int m_historyNext = 0;
+    float m_lastHeadQ[4] = { 1, 0, 0, 0 }, m_lastHeadPos[3] = {}; // driver space, under m_historyMutex
 
     // Simulated head (driven by the preview window until the Quest sends real poses).
     std::mutex m_poseMutex;

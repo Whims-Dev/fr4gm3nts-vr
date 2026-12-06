@@ -85,18 +85,21 @@ void NetClient::ThreadMain()
         m_state = State::Searching;
         uint32_t ip = 0;
         uint16_t controlPort = 0, streamPort = 0;
-        if (!Discover(&ip, &controlPort, &streamPort))
+        bool sameVersion = true;
+        if (!Discover(&ip, &controlPort, &streamPort, &sameVersion))
             continue;
-        RunSession(ip, controlPort, streamPort);
+        RunSession(ip, controlPort, streamPort, !sameVersion);
         CloseSockets();
         m_state = State::Searching;
-        if (m_running)
-            usleep(500 * 1000); // brief pause before searching again
+        // A PC of another version has nothing more for us (it sent an update if it had one):
+        // ask again now and then, not twice a second.
+        for (int i = 0; m_running && i < (sameVersion ? 1 : 20); ++i)
+            usleep(500 * 1000);
     }
 }
 
 // Broadcasts a probe once a second until a PC answers (or we're stopped).
-bool NetClient::Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* streamPort)
+bool NetClient::Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* streamPort, bool* sameVersion)
 {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0)
@@ -129,10 +132,11 @@ bool NetClient::Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* stream
         if (n != static_cast<ssize_t>(sizeof(reply)) || std::memcmp(reply.magic, proto::kAnnounceMagic, 4) != 0)
             continue;
         reply.hostName[sizeof(reply.hostName) - 1] = '\0';
-        if (reply.version != proto::kVersion) {
-            LOGW("PC '%s' speaks protocol %u, we speak %u; ignoring", reply.hostName, reply.version, proto::kVersion);
-            continue;
-        }
+        // Another protocol version: still connect, only to take a newer app if the PC has one.
+        *sameVersion = reply.version == proto::kVersion;
+        if (!*sameVersion)
+            LOGW("PC '%s' speaks protocol %u, we speak %u: only an app update can come from it", reply.hostName,
+                reply.version, proto::kVersion);
         *pcIp = from.sin_addr.s_addr;
         *controlPort = reply.controlPort;
         *streamPort = reply.streamPort;
@@ -228,7 +232,72 @@ void NetClient::RequestKeyframe()
     SendControl(proto::ControlType::RequestKeyframe, nullptr, 0);
 }
 
-void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamPort)
+uint32_t NetClient::PendingUpdateCode() const
+{
+    if (m_updateDir.empty() || access((m_updateDir + "/update.apk").c_str(), F_OK) != 0)
+        return 0;
+    unsigned code = 0;
+    if (FILE* f = fopen((m_updateDir + "/update.apk.version").c_str(), "rb")) {
+        if (fscanf(f, "%u", &code) != 1)
+            code = 0;
+        fclose(f);
+    }
+    return code;
+}
+
+// One piece of a newer app from the PC. Pieces come in order; anything else drops the update.
+void NetClient::HandleAppUpdate(const uint8_t* data, uint32_t size)
+{
+    if (m_updateDir.empty() || size < sizeof(proto::AppUpdateChunk))
+        return;
+    proto::AppUpdateChunk c;
+    std::memcpy(&c, data, sizeof(c));
+    const uint32_t n = size - static_cast<uint32_t>(sizeof(c));
+    const std::string part = m_updateDir + "/update.apk.part";
+    auto abandon = [&](const char* why) {
+        LOGW("app update %u: %s", c.versionCode, why);
+        if (m_updateFile)
+            fclose(m_updateFile);
+        m_updateFile = nullptr;
+        unlink(part.c_str());
+        m_receivingUpdate = false;
+    };
+    if (c.totalSize == 0 || c.totalSize > proto::kAppUpdateMaxSize || c.offset + n > c.totalSize)
+        return abandon("bad piece");
+    if (c.offset == 0) {
+        if (m_updateFile)
+            fclose(m_updateFile);
+        m_updateFile = fopen(part.c_str(), "wb");
+        m_updateNext = 0;
+        if (!m_updateFile)
+            return abandon("can't write the file");
+        m_receivingUpdate = true;
+        LOGI("app update %u: receiving %u bytes", c.versionCode, c.totalSize);
+    }
+    if (!m_updateFile || c.offset != m_updateNext)
+        return abandon("piece out of order");
+    if (fwrite(data + sizeof(c), 1, n, m_updateFile) != n)
+        return abandon("write failed");
+    m_updateNext += n;
+    if (m_updateNext < c.totalSize)
+        return;
+    fclose(m_updateFile);
+    m_updateFile = nullptr;
+    const std::string apk = m_updateDir + "/update.apk";
+    if (rename(part.c_str(), apk.c_str()) != 0)
+        return abandon("rename failed");
+    if (FILE* f = fopen((apk + ".version").c_str(), "wb")) {
+        fprintf(f, "%u\n", c.versionCode);
+        fclose(f);
+    }
+    m_receivingUpdate = false;
+    const bool required = (c.flags & proto::AppUpdateRequired) != 0;
+    LOGI("app update %u: received%s", c.versionCode, required ? " (needed to stream: installing now)" : "");
+    if (m_onUpdate)
+        m_onUpdate(required);
+}
+
+void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamPort, bool updateOnly)
 {
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
@@ -268,11 +337,13 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
     m_framesOk = m_framesLost = 0;
     m_bytes = 0;
 
+    m_hello.pendingUpdateCode = PendingUpdateCode();
     SendControl(proto::ControlType::Hello, &m_hello, sizeof(m_hello));
     LOGI("connected to %s, sent hello", IpString(pcIp).c_str());
 
     std::vector<uint8_t> rx;
     std::vector<uint8_t> dgram(2048);
+    std::vector<uint8_t> tcpBuf(64 * 1024); // app updates come in 32 KB pieces
     while (m_running) {
         pollfd fds[2] = { { tcp, POLLIN, 0 }, { udp, POLLIN, 0 } };
         const int ready = poll(fds, 2, 100);
@@ -284,10 +355,14 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
             break;
         }
         if (fds[0].revents & POLLIN) {
-            uint8_t buf[4096];
-            const ssize_t n = recv(tcp, buf, sizeof(buf), 0);
+            uint8_t* buf = tcpBuf.data();
+            const ssize_t n = recv(tcp, buf, tcpBuf.size(), 0);
             if (n <= 0) {
                 LOGW("PC closed the session");
+                break;
+            }
+            if (rx.size() + n > 4u * 1024 * 1024) {
+                LOGW("control stream garbled");
                 break;
             }
             rx.insert(rx.end(), buf, buf + n);
@@ -299,7 +374,11 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
                     break;
                 const uint8_t* p = rx.data() + off + sizeof(h);
                 const auto type = static_cast<proto::ControlType>(h.type);
-                if (type == proto::ControlType::StreamConfig && h.size >= sizeof(proto::StreamConfig)) {
+                if (type == proto::ControlType::AppUpdate) {
+                    HandleAppUpdate(p, h.size);
+                } else if (updateOnly) {
+                    // another protocol version: nothing else it sends can be trusted to fit
+                } else if (type == proto::ControlType::StreamConfig && h.size >= sizeof(proto::StreamConfig)) {
                     std::lock_guard l(m_mutex);
                     std::memcpy(&m_config, p, sizeof(m_config));
                     m_haveConfig = true;
@@ -373,6 +452,12 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
             m_framesOk = m_framesLost = 0;
             m_bytes = 0;
         }
+    }
+    if (m_updateFile) { // the connection ended halfway through an app update
+        fclose(m_updateFile);
+        m_updateFile = nullptr;
+        unlink((m_updateDir + "/update.apk.part").c_str());
+        m_receivingUpdate = false;
     }
 }
 

@@ -3,6 +3,7 @@
 #include "hand_skeleton.h"
 #include "log.h"
 #include "pose_math.h"
+#include "world_transform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -113,9 +114,13 @@ void ControllerDevice::MarkDisconnected()
 {
     if (!m_connected.exchange(false))
         return;
-    m_lastPose = DisconnectedPose();
+    vr::DriverPose_t pose = DisconnectedPose();
+    {
+        std::lock_guard l(m_poseMutex);
+        m_lastPose = pose;
+    }
     if (m_objectId != vr::k_unTrackedDeviceIndexInvalid)
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, m_lastPose, sizeof(m_lastPose));
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, pose, sizeof(pose));
 }
 
 void ControllerDevice::Update(const proto::ControllerState& s)
@@ -136,7 +141,7 @@ void ControllerDevice::Update(const proto::ControllerState& s)
         Log("%s controller connected", m_hand == 0 ? "left" : "right");
 
     vr::DriverPose_t pose{};
-    pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
+    world::Apply(pose); // the panel's Space rotate (identity unless it is rotating the room)
     // The headset sends OpenXR's grip pose; SteamVR's Touch profile and Quest Pro model
     // expect the controller's own origin. SteamVR's model file gives the grip relative to
     // that origin ("openxr_grip": 0.102 m down the handle, tilted 20.6 degrees), so the
@@ -173,7 +178,10 @@ void ControllerDevice::Update(const proto::ControllerState& s)
         pose.result = vr::TrackingResult_Running_OutOfRange;
     }
     pose.deviceIsConnected = true;
-    m_lastPose = pose;
+    {
+        std::lock_guard l(m_poseMutex);
+        m_lastPose = pose;
+    }
     vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, pose, sizeof(pose));
 
     vr::IVRDriverInput* input = vr::VRDriverInput();
@@ -231,4 +239,26 @@ void ControllerDevice::UpdateSkeleton(const proto::ControllerState& s)
     input->UpdateSkeletonComponent(m_skeleton, vr::VRSkeletalMotionRange_WithoutController, bones, HandSkeleton::kBones);
 }
 
+bool ControllerDevice::DevicePose(float pos[3], float q[4]) const
+{
+    vr::DriverPose_t p;
+    {
+        std::lock_guard l(m_poseMutex);
+        p = m_lastPose;
+    }
+    if (!p.poseIsValid || !p.deviceIsConnected)
+        return false;
+    // The device as SteamVR shows it: driver pose * driverFromHead.
+    const float off[3] = { static_cast<float>(p.vecDriverFromHeadTranslation[0]), static_cast<float>(p.vecDriverFromHeadTranslation[1]),
+        static_cast<float>(p.vecDriverFromHeadTranslation[2]) };
+    const vr::HmdVector3_t o = Rotate(p.qRotation, off);
+    for (int i = 0; i < 3; ++i)
+        pos[i] = static_cast<float>(p.vecPosition[i] + o.v[i]);
+    const vr::HmdQuaternion_t r = Normalize(Multiply(p.qRotation, p.qDriverFromHeadRotation));
+    q[0] = static_cast<float>(r.w);
+    q[1] = static_cast<float>(r.x);
+    q[2] = static_cast<float>(r.y);
+    q[3] = static_cast<float>(r.z);
+    return true;
+}
 } // namespace fvr
