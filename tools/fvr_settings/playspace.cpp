@@ -1058,7 +1058,7 @@ void Engine::Update(const Frame& f)
         SendWorld();
     if (!commitNow)
         WriteTilt(false);
-    if (m_tiltFrames > 0 && m_now - m_tiltLogAt >= 5.0) {
+    if (m_tiltFrames > 0 && m_now - m_tiltLogAt >= 60.0) {
         if (log) {
             char b[200];
             snprintf(b, sizeof(b), "tilt: last %.1f s: %d panel frames tilted, %d needed SteamVR's transform written (%d found level, max diff %.5f) (%s)",
