@@ -20,15 +20,33 @@ file(GLOB LUA_SOURCES ${FRAGMENTS_THIRD_PARTY}/lua/src/*.c)
 add_library(lua54 STATIC ${LUA_SOURCES})
 target_include_directories(lua54 PUBLIC ${FRAGMENTS_THIRD_PARTY}/lua/src)
 target_compile_definitions(lua54 PRIVATE _CRT_SECURE_NO_WARNINGS)
-add_executable(fvr_settings WIN32
+set(FVR_SETTINGS_SOURCES # see fvr_settings/panel.h for what each file holds
     fvr_settings/main.cpp
+    fvr_settings/common.cpp
+    fvr_settings/widgets.cpp
+    fvr_settings/panel.cpp
+    fvr_settings/page_overview.cpp
+    fvr_settings/page_settings.cpp
+    fvr_settings/page_playspace.cpp
+    fvr_settings/page_watch.cpp
+    fvr_settings/page_addons.cpp
+    fvr_settings/hud.cpp
+    fvr_settings/wrist.cpp
+    fvr_settings/render.cpp
+    fvr_settings/overlay.cpp
+    fvr_settings/screenshot.cpp
+    fvr_settings/desktop.cpp
+    fvr_settings/vrview.cpp
+    fvr_settings/restart.cpp
     fvr_settings/addons.cpp
     fvr_settings/media.cpp
     fvr_settings/perf.cpp
     fvr_settings/updater.cpp
     fvr_settings/netutil.cpp
     fvr_settings/store.cpp
-    fvr_settings/playspace.cpp
+    fvr_settings/playspace.cpp)
+add_executable(fvr_settings WIN32
+    ${FVR_SETTINGS_SOURCES}
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
@@ -38,7 +56,10 @@ add_executable(fvr_settings WIN32
 )
 target_include_directories(fvr_settings SYSTEM PRIVATE
     ${FRAGMENTS_THIRD_PARTY}/openvr/headers ${IMGUI_DIR} ${IMGUI_DIR}/backends)
-target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+if(MSVC) # our own files only: ImGui keeps its default warning level
+    set_source_files_properties(${FVR_SETTINGS_SOURCES} PROPERTIES COMPILE_OPTIONS "/W4")
+endif()
 target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh shell32 windowsapp winhttp bcrypt
     ${FRAGMENTS_THIRD_PARTY}/openvr/lib/win64/openvr_api.lib)
 set(FVR_SETTINGS_DIR ${FRAGMENTS_DRIVER_PACKAGE}/bin/win64)

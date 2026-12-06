@@ -1,0 +1,471 @@
+// Shared by the settings panel's source files (fvr_settings). What each file holds:
+//   main.cpp           entry point: picks the mode from the command line, test modes
+//   common.cpp         logging, fonts and style, PNG load/save
+//   widgets.cpp        drawing helpers and widgets shared by the pages
+//   panel.cpp          the panel's frame: tab bar, page switching, bottom bars
+//   page_*.cpp         one file per page (overview, settings, playspace, watch, addons)
+//   hud.cpp            the wrist display and the watch's cards
+//   wrist.cpp          where the wrist display sits (wrist.ini, pose math)
+//   render.cpp         D3D11 / SteamVR setup shared by every mode, one ImGui frame
+//   overlay.cpp        SteamVR mode: dashboard tab and wrist overlays (RunOverlay)
+//   screenshot.cpp, desktop.cpp, vrview.cpp, restart.cpp: the other modes
+//   driver_link.h, system_probe.h: the driver connection and the PC usage probe
+#pragma once
+
+#include <imgui.h>
+#include <imgui_impl_dx11.h>
+#include <imgui_impl_win32.h>
+
+#include "addons.h"
+#include "media.h"
+#include "perf.h"
+#include "playspace.h"
+#include "updater.h"
+#include "store.h"
+
+#include <openvr.h>
+
+#include "driver_link.h"
+#include "system_probe.h"
+
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <wincodec.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+namespace panel {
+
+constexpr int kPanelWidth = 1400;
+constexpr int kPanelHeight = 900;
+constexpr char kOverlayKey[] = "fragmentsvr.settings";
+// The wrist display (add-ons): its own small overlay on the left controller. Its ImGui
+// window is drawn in the same frame as the panel (left out of the panel's own image)
+// and rendered into its own texture.
+constexpr int kHudWidth = 640;
+constexpr int kHudHeight = 880;    // the watch on top, add-on content below it (see DrawHudWindow)
+constexpr float kHudAnchorY = 230; // the first card's center: the point placed on your wrist
+// The watch's performance card: its own small overlay above the watch, drawn in the same
+// ImGui frame off to the side (inside the panel's display, where ImGui draws it).
+constexpr float kStatsX = 700.0f;
+constexpr int kStatsWidth = 640;
+constexpr int kStatsHeight = 400;
+constexpr char kStatsKey[] = "fragmentsvr.stats";
+// The watch's cards, each with its own overlay and texture (all kStatsWidth x kStatsHeight),
+// drawn at these spots of the ImGui display.
+// kCardAddon shows an add-on's own panel (panel.show), the most recently opened one.
+// Cards 1.. are the add-on panel slots (up to kPanelSlots panels open at once).
+constexpr int kPanelSlots = addons::Host::kPanelSlots;
+enum { kCardStats = 0, kCardAddon = 1, kCardCount = 1 + kPanelSlots };
+// Where each card's window sits in ImGui's display (they only need distinct spots: each is
+// drawn into its own texture).
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f };
+constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3" };
+constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
+constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
+constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
+constexpr char kHudKey[] = "fragmentsvr.hud";
+
+// ---------------------------------------------------------------- look
+
+namespace col {
+// Glitch-pop look (2026-12-05 redesign): hot pink + acid green on near-black, pale lavender fills,
+// periwinkle for the offset "sticker" shadows. Warnings are coral.
+inline const ImVec4 Bg(0.047f, 0.039f, 0.071f, 1.0f);       // #0c0a12
+inline const ImVec4 Sidebar(0.031f, 0.027f, 0.047f, 1.0f);
+inline const ImVec4 Card(0.0f, 0.0f, 0.0f, 0.0f);            // rows are flat now: no card fill
+inline const ImVec4 CardHover(0.078f, 0.063f, 0.114f, 1.0f); // #14101d
+inline const ImVec4 Line(0.149f, 0.133f, 0.216f, 1.0f);      // #262237
+inline const ImVec4 Text(0.965f, 0.953f, 1.0f, 1.0f);        // #f6f3ff
+inline const ImVec4 Dim(0.667f, 0.651f, 0.769f, 1.0f);       // #aaa6c4
+inline const ImVec4 Accent(1.0f, 0.239f, 0.498f, 1.0f);      // hot pink #ff3d7f
+inline const ImVec4 Accent2(0.561f, 0.608f, 1.0f, 1.0f);     // periwinkle #8f9bff
+inline const ImVec4 Pale(0.847f, 0.859f, 0.941f, 1.0f);      // #d8dbf0, selected segments / outlines
+inline const ImVec4 Ink(0.071f, 0.024f, 0.043f, 1.0f);       // #12060b, text on pink / pale
+inline const ImVec4 Track(0.173f, 0.153f, 0.251f, 1.0f);     // #2c2740, empty slider tracks, inactive fills
+inline const ImVec4 Good(0.651f, 0.902f, 0.0f, 1.0f);        // acid #a6e600
+inline const ImVec4 Warn(1.0f, 0.416f, 0.302f, 1.0f);        // coral #ff6a4d
+inline const ImVec4 Bad(1.0f, 0.298f, 0.357f, 1.0f);
+} // namespace col
+
+inline ImU32 U32(const ImVec4& c, float alpha = 1.0f)
+{
+    return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alpha));
+}
+
+struct Fonts
+{
+    ImFont* regular = nullptr;
+    ImFont* semibold = nullptr;
+    ImFont* bold = nullptr; // the wrist display's big numbers
+    float base = 18.0f; // regular text size; everything else scales from it
+};
+extern Fonts g_fonts; // common.cpp
+
+inline float S() { return g_fonts.base / 18.0f; } // layout scale (1 on desktop, larger in VR)
+
+constexpr size_t kHistory = 60; // sparkline length: 60 samples ~ 30 s
+
+// Where the wrist display sits (saved as wrist.ini in the add-ons folder). Distances in
+// cm, relative to the controller: along = back toward the elbow, up = above the arm,
+// side = toward the thumb (mirrored for the right hand). Tilt = how far it faces up.
+struct WristSettings
+{
+    float hand = 0;     // 0 left, 1 right
+    float size = 11;    // width, cm
+    float along = 13;
+    float up = 2.5f;
+    float side = 0;
+    float tilt = 60;    // degrees
+    bool preview = false; // show a sample even when no add-on shows anything
+    // The watch (Watch page): time and date, plus what's playing and battery levels.
+    bool watch = true;
+    bool media = true;
+    bool batteries = true;
+    bool lookToShow = true; // fade in only while you look at it
+    // The watch's cards (kCardStats, kCardAddon): open above the watch, or popped out to
+    // float in the room (world pose, standing space; width in meters).
+    struct Card
+    {
+        bool open = false;
+        bool floating = false;
+        float pose[3][4] = {};
+        float width = 0.30f;
+    } cards[kCardCount];
+    // Placed by grabbing it (see RunOverlay): the full pose relative to the controller,
+    // used instead of along/up/side/tilt.
+    bool custom = false;
+    float pose[3][4] = {};
+};
+
+// One problem the troubleshooting card found: what's wrong, why, and what to do.
+struct Issue
+{
+    std::string title, detail;
+    ImVec4 color;
+    int action = 0; // 0 none, 1 run the connection test, 2 turn on auto bitrate, 3 show VRAM, 4 show GPU
+};
+
+struct Ui
+{
+    ImTextureID logo = 0;
+    ImVec2 logoSize{};
+    int page = 0; // index into kPages
+    int breakdown = -1; // open resource breakdown: 0 CPU, 1 RAM, 2 GPU, 3 VRAM
+    bool restarting = false; // the Restart SteamVR button was pressed
+    double confirmUntil = -1;  // "this also closes <game>": waiting for a second press until then
+    std::string confirmGame;
+
+    // "Changed X · Undo" for a few seconds after any change.
+    struct Toast
+    {
+        std::string text;
+        std::vector<std::pair<std::string, float>> undo; // setting key -> value before
+        double shownAt = -100.0;
+    } toast;
+    void Changed(std::string text, std::vector<std::pair<std::string, float>> undo)
+    {
+        toast = { std::move(text), std::move(undo), ImGui::GetTime() };
+    }
+    // Play space page: the engine (null where there is no SteamVR), the bindings editor and the
+    // body-tracking view on the Overview.
+    playspace::Engine* play = nullptr;
+    struct BindEditor
+    {
+        int key = -1; // playspace::BindId being edited, -1 = closed
+        playspace::Binding draft;
+        std::string found; // "Detected: A on the right controller"
+    } bindEdit;
+    bool playAdvanced = false;
+    std::string playNotice; // "Gravity on" etc., shown in the Play space page's title row
+    double playNoticeAt = -100;
+    // The standing-universe positions of everything SteamVR tracks, refreshed by RunOverlay (metres).
+    struct BodyView
+    {
+        bool valid = false;
+        float head[3] = {}, headFwd[2] = { 0, -1 }; // facing direction in the floor plane (x, z)
+        bool hand[2] = {};                          // left / right present
+        float handPos[2][3] = {};
+        struct Tracker
+        {
+            float p[3] = {};
+            int role = 3;        // 0 hip, 1 left foot, 2 right foot, 3 unknown
+            float battery = -1;  // 0..1, -1 unknown
+            std::string name;
+        };
+        std::vector<Tracker> trackers;
+    } body;
+    float viewYaw = 0, viewPitch = 0; // the body view's camera, degrees
+    bool viewAuto = false;
+    int selTracker = -1;
+    std::map<std::string, float> dragStart; // a slider's value when the drag began
+    int tuneApplied = -1;                   // last connection-test run whose result was applied
+    // Troubleshooting: each issue stays listed a while after it clears, so it doesn't flicker.
+    std::map<std::string, std::pair<Issue, double>> issues; // key -> (issue, last seen)
+    const SystemSnapshot* sys = nullptr; // set each frame from the driver link
+    addons::Host* addons = nullptr;      // add-on scripts (null where they don't run)
+    ImDrawList* hudList = nullptr;       // this frame's wrist display (see DrawHudWindow)
+    WristSettings wrist;
+    uint64_t wristVersion = 1;           // bumped on every change: re-place and redraw
+    bool wristAdjusting = false;         // SteamVR menu open on the Add-ons page: the sample shows the grab hint
+    bool wristHot = false;               // a hand is close enough to grab it (brighter border)
+    bool wristGrabbed = false;
+    // The watch's content, refreshed by RunOverlay (or filled in for screenshots).
+    struct Battery
+    {
+        int kind = 0; // 0 headset, 1 left controller, 2 right controller, 3 tracker
+        float level = 0; // 0..1
+        bool charging = false;
+        bool operator==(const Battery&) const = default;
+    };
+    struct WatchState
+    {
+        std::string time, date;
+        std::string session; // time in VR so far ("1h 23m"), empty when unknown
+        media::NowPlaying media;
+        std::vector<Battery> batteries;
+    } watch;
+    media::Player* player = nullptr;
+    // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
+    // stats); zero-size when not shown. watchHover/watchPress: which one the pointer is on.
+    ImVec4 watchButtons[4] = {}; // ... 3 the performance card
+    perf::Stats perf;                   // the performance card's numbers
+    // Each watch card this frame: its draw list (see DrawCardWindow), its rectangle and its
+    // header buttons (0 pop out / put back on the wrist, 1 close) in its texture's pixels,
+    // and the pointer on it.
+    struct CardView
+    {
+        ImDrawList* list = nullptr;
+        ImVec4 rect{}, buttons[2]{};
+        // A pointer dot per hand ([0] left, [1] right), and the header button it's on.
+        bool cursorOn[2] = {};
+        ImVec2 cursor[2]{};
+        float cursorDepth[2] = {};
+        int handHover[2] = { -1, -1 };
+        int hover = -1, press = -1; // a header button either hand is on (lit) / just pressed
+    } cards[kCardCount];
+    // Add-on buttons (style "button") drawn this frame, on the wrist display (surface 0) or
+    // the add-on panel card (surface 1), in that surface's pixels; and which one the
+    // pointer is on / was just pressed (indexes into this list).
+    struct AddonButton
+    {
+        int surface = 0;
+        ImVec4 rect{};
+        addons::Addon* addon = nullptr;
+        std::string id;
+    };
+    std::vector<AddonButton> addonButtons;
+    int addonHover[2] = { -1, -1 }; // per hand
+    float addonScroll[kPanelSlots] = {};    // each add-on panel's scroll offset, in px (when its lines don't all fit)
+    float addonScrollMax[kPanelSlots] = {}; // how far it can scroll (0 = everything fits)
+    int addonPress = -1;
+    bool AddonButtonLit(int index) const { return index >= 0 && (addonHover[0] == index || addonHover[1] == index); }
+    int watchHover = -1, watchPress = -1;
+    // Where the other controller's tip lines up with the wrist display (pixels) and how far
+    // in front of it (meters), while it's close: drawn as a pointer dot.
+    ImVec4 hudCards[2] = {}; // the wrist display's cards this frame (watch, add-ons), in pixels
+    bool cursorOn = false;
+    ImVec2 cursor{};
+    float cursorDepth = 0;
+    const SystemSnapshot& system() const
+    {
+        static const SystemSnapshot none;
+        return sys ? *sys : none;
+    }
+    uint64_t recorded = 0;
+    std::map<std::string, std::vector<float>> history; // recent stats for the sparklines
+    // Audio meters, as displayed: fast rise, slow fall. [0] mic, [1] game.
+    float meterRms[2] = { -100, -100 }, meterPeak[2] = { -100, -100 };
+    float peakHold[2] = { -100, -100 }, holdAge[2] = {};
+    float talkPeak = -100; // the mic's recent loudest, decaying slowly: drives the hint
+
+    void Record(DriverLink& link)
+    {
+        if (link.statsVersion == recorded)
+            return;
+        recorded = link.statsVersion;
+        for (const char* key : { "sendFps", "mbps", "encodeMs", "trackingHz" }) {
+            std::vector<float>& h = history[key];
+            h.push_back(link.StatF(key));
+            if (h.size() > kHistory)
+                h.erase(h.begin());
+        }
+    }
+};
+
+inline constexpr const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Add-ons" };
+
+// ---------------------------------------------------------------- shared types
+
+// Each add-on's lines, with the add-on they're from (so its buttons reach it).
+using HudGroups = std::vector<std::pair<addons::Addon*, const std::vector<addons::HudLine>*>>;
+
+struct Offscreen
+{
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    bool Create(ID3D11Device* device, int width = kPanelWidth, int height = kPanelHeight)
+    {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = width;
+        td.Height = height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &texture)) &&
+               SUCCEEDED(device->CreateRenderTargetView(texture.Get(), nullptr, &rtv));
+    }
+};
+
+// ---------------------------------------------------------------- functions, by the file that defines them
+
+// common.cpp
+void Log(const char* fmt, ...);
+std::filesystem::path ExeDir();
+void OpenLog(const wchar_t* name);
+void SetupStyle(float baseSize);
+ComPtr<ID3D11ShaderResourceView> LoadTexture(ID3D11Device* device, const std::filesystem::path& file, ImVec2* size);
+bool SavePng(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source, const std::filesystem::path& file);
+
+// widgets.cpp
+bool HasFaceEyes(const DriverLink& link);
+ImVec4 Mix(const ImVec4& a, const ImVec4& b, float t);
+void GradientBar(ImDrawList* dl, ImVec2 a, ImVec2 b, const ImVec4& c0, const ImVec4& c1);
+void Text(ImFont* font, float size, const ImVec4& color, const char* text);
+void GlitchText(ImFont* font, float size, const char* text);
+bool Switch(const char* id, bool* on);
+float LineHeightOf(ImFont* font, float size);
+float CenteredY(float rowTop, float rowH, float h);
+bool LabeledSwitch(const char* id, bool* on, const char* label, float rowH);
+bool Segmented(const std::vector<std::string>& options, float* value, float right);
+void Pill(const char* text, const ImVec4& color);
+void Tag(const char* text, const ImVec4& color);
+bool GhostButton(const char* label, ImVec2 padding = ImVec2(18, 10));
+bool PrimaryButton(const char* label, ImVec2 padding = ImVec2(22, 12));
+void BeginCard(const char* id, float width, float height = 0);
+void EndCard();
+void CardLabel(const char* text, const ImVec4& color = col::Accent);
+void StatCard(const char* id, const char* label, const char* value, const char* unit, const ImVec4& accent, float width,
+    const std::vector<float>* history);
+void DualCard(const char* id, const char* label, const char* a, bool aOn, const char* b, bool bOn, const char* onWord,
+    const char* offWord, float width);
+void Hint(const char* text);
+bool ResetButton(const char* id);
+void LevelsCard(DriverLink& link, Ui& ui, float width);
+bool ResourceChip(const char* label, const char* value, float fill, ImVec2 size);
+
+// page_overview.cpp
+void DrawBreakdown(DriverLink& link, Ui& ui);
+void DrawOverview(DriverLink& link, Ui& ui, float width);
+
+// page_settings.cpp
+bool StepButton(const char* id, bool plus);
+SettingRow* FindSetting(DriverLink& link, const char* key);
+void ApplyValues(DriverLink& link, Ui& ui, const std::vector<std::pair<const char*, float>>& values, std::string what);
+void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width);
+
+// page_playspace.cpp
+void DrawPlaySpacePage(Ui& ui, float width);
+
+// panel.cpp
+void DrawPanel(DriverLink& link, Ui& ui);
+
+// hud.cpp
+float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float width, float scale);
+void DrawHudWindow(Ui& ui);
+void DrawCardWindow(Ui& ui, int kind);
+
+// wrist.cpp
+WristSettings LoadWrist(const std::filesystem::path& folder);
+void SaveWrist(const std::filesystem::path& folder, const WristSettings& w);
+vr::HmdMatrix34_t Mul(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b);
+vr::HmdMatrix34_t Inverse(const vr::HmdMatrix34_t& a);
+void MirrorPose(float p[3][4]);
+vr::HmdMatrix34_t WristTransform(const WristSettings& w);
+vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w);
+vr::HmdMatrix34_t StatsOverlayTransform(const WristSettings& w, float watchTop);
+
+// page_watch.cpp
+void DrawWatchPage(Ui& ui, float width);
+
+// page_addons.cpp
+void DrawAddonsPage(Ui& ui, float width);
+
+// render.cpp
+bool CreateDevice(ComPtr<ID3D11Device>* device, ComPtr<ID3D11DeviceContext>* context);
+bool InitVr(vr::EVRApplicationType type, int attempts);
+void LoadLogo(ID3D11Device* device, Ui& ui);
+void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui,
+    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* const* cardRtvs = nullptr);
+
+// overlay.cpp
+std::string Utf8String(const wchar_t* w);
+int RunOverlay();
+
+// screenshot.cpp
+int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bool demo, int breakdown);
+
+// desktop.cpp
+int RunDesktop(HINSTANCE inst);
+
+// vrview.cpp
+int RunVrView(HINSTANCE inst);
+
+// restart.cpp
+int RunRestartSteamVr(const std::wstring& steamVrDir, DWORD gamePid);
+bool StartRestartHelper(DWORD gamePid);
+
+// ---------------------------------------------------------------- globals
+// Set from the command line (main.cpp) for --screenshot and the test modes; the updater and store.
+
+extern Updater g_updater; // page_overview.cpp
+extern Store g_store; // page_overview.cpp
+extern bool g_updaterStarted; // page_overview.cpp
+extern int g_shotScroll; // panel.cpp
+extern bool g_shotNoToast; // panel.cpp
+extern bool g_shotStore; // screenshot.cpp
+extern int g_shotUpdate; // screenshot.cpp
+extern int g_shotBindEdit; // screenshot.cpp
+extern bool g_shotFloor; // screenshot.cpp
+extern bool g_demoHealthy; // screenshot.cpp
+extern bool g_shotNoWatch, g_shotNoMedia, g_shotStats; // screenshot.cpp
+extern bool g_shotFloating; // screenshot.cpp
+extern std::string g_shotPress; // screenshot.cpp
+extern int g_shotHover; // screenshot.cpp
+extern std::wstring g_wristReplayLog; // screenshot.cpp
+extern double g_wristReplayAt; // screenshot.cpp
+
+} // namespace panel

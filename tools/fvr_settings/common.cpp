@@ -1,0 +1,192 @@
+// Logging, fonts and style, PNG load/save (WIC).
+
+#include "panel.h"
+
+namespace panel {
+
+Fonts g_fonts;
+static FILE* g_log = nullptr;
+
+void Log(const char* fmt, ...)
+{
+    if (!g_log)
+        return;
+    static std::mutex mutex; // the media thread logs too: keep lines whole
+    std::lock_guard lock(mutex);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    fprintf(g_log, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(g_log, fmt, args);
+    va_end(args);
+    fputc('\n', g_log);
+    fflush(g_log);
+}
+
+std::filesystem::path ExeDir()
+{
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    return std::filesystem::path(exe).parent_path();
+}
+
+void OpenLog(const wchar_t* name)
+{
+    g_log = _wfsopen((ExeDir() / name).c_str(), L"w", _SH_DENYNO); // readable while we run
+}
+void SetupStyle(float baseSize)
+{
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr; // nothing to remember about window layout
+    g_fonts.base = baseSize;
+    // Segoe UI, with Windows' Japanese, Chinese, Korean and symbol fonts behind it for
+    // characters it lacks (VRChat names are full of them). Glyphs load only when used.
+    auto addFont = [&](const char* path) -> ImFont* {
+        if (!std::filesystem::exists(path))
+            return nullptr;
+        ImFont* font = io.Fonts->AddFontFromFileTTF(path, baseSize);
+        if (!font)
+            return nullptr;
+        for (const char* fallback : { "C:\\Windows\\Fonts\\seguisym.ttf", "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\msyh.ttc",
+                 "C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\seguiemj.ttf" }) {
+            if (!std::filesystem::exists(fallback))
+                continue;
+            ImFontConfig merge;
+            merge.MergeMode = true;
+            merge.DstFont = font;
+            io.Fonts->AddFontFromFileTTF(fallback, baseSize, &merge);
+        }
+        return font;
+    };
+    g_fonts.regular = addFont("C:\\Windows\\Fonts\\segoeui.ttf");
+    g_fonts.semibold = addFont("C:\\Windows\\Fonts\\seguisb.ttf");
+    if (!g_fonts.regular)
+        g_fonts.regular = io.Fonts->AddFontDefault();
+    if (!g_fonts.semibold)
+        g_fonts.semibold = g_fonts.regular;
+    g_fonts.bold = addFont("C:\\Windows\\Fonts\\segoeuib.ttf");
+    if (!g_fonts.bold)
+        g_fonts.bold = g_fonts.semibold;
+
+    ImGuiStyle& s = ImGui::GetStyle();
+    ImGui::StyleColorsDark(&s);
+    s.FontSizeBase = baseSize;
+    const float k = S();
+    s.WindowPadding = ImVec2(0, 0);
+    s.WindowBorderSize = 0;
+    s.ChildBorderSize = 0;
+    s.FramePadding = ImVec2(12 * k, 8 * k);
+    s.ItemSpacing = ImVec2(12 * k, 10 * k);
+    s.FrameRounding = 8 * k;
+    s.ChildRounding = 14 * k;
+    s.GrabRounding = 8 * k;
+    s.GrabMinSize = 18 * k;
+    s.ScrollbarSize = 10 * k;
+    s.ScrollbarRounding = 8 * k;
+    s.Colors[ImGuiCol_WindowBg] = col::Bg;
+    s.Colors[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
+    s.Colors[ImGuiCol_Text] = col::Text;
+    s.Colors[ImGuiCol_TextDisabled] = col::Dim;
+    s.Colors[ImGuiCol_FrameBg] = ImVec4(0.12f, 0.13f, 0.17f, 1.0f);
+    s.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.15f, 0.16f, 0.21f, 1.0f);
+    s.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.17f, 0.19f, 0.25f, 1.0f);
+    s.Colors[ImGuiCol_SliderGrab] = col::Accent;
+    s.Colors[ImGuiCol_SliderGrabActive] = ImVec4(0.65f, 0.97f, 1.0f, 1.0f);
+    s.Colors[ImGuiCol_Button] = ImVec4(0.12f, 0.13f, 0.17f, 1.0f);
+    s.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.16f, 0.18f, 0.23f, 1.0f);
+    s.Colors[ImGuiCol_ButtonActive] = ImVec4(0.20f, 0.22f, 0.28f, 1.0f);
+    s.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    s.Colors[ImGuiCol_ScrollbarGrab] = col::Line;
+}
+
+// ---------------------------------------------------------------- images (WIC)
+
+static ComPtr<IWICImagingFactory> Wic()
+{
+    static ComPtr<IWICImagingFactory> factory;
+    if (!factory) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    }
+    return factory;
+}
+
+ComPtr<ID3D11ShaderResourceView> LoadTexture(ID3D11Device* device, const std::filesystem::path& file, ImVec2* size)
+{
+    auto wic = Wic();
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> conv;
+    if (!wic || FAILED(wic->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)) || FAILED(wic->CreateFormatConverter(&conv)) ||
+        FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+        return nullptr;
+    UINT w = 0, h = 0;
+    conv->GetSize(&w, &h);
+    std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+    conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size()), pixels.data());
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{ pixels.data(), w * 4, 0 };
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(device->CreateTexture2D(&td, &init, &tex)) || FAILED(device->CreateShaderResourceView(tex.Get(), nullptr, &srv)))
+        return nullptr;
+    *size = ImVec2(static_cast<float>(w), static_cast<float>(h));
+    return srv;
+}
+
+bool SavePng(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source, const std::filesystem::path& file)
+{
+    D3D11_TEXTURE2D_DESC td;
+    source->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &staging)))
+        return false;
+    context->CopyResource(staging.Get(), source);
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
+        return false;
+
+    bool ok = false;
+    auto wic = Wic();
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    if (wic && SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(file.c_str(), GENERIC_WRITE)) &&
+        SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+        SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) && SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+        SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(td.Width, td.Height))) {
+        // The PNG encoder wants BGRA; swizzle our RGBA rows.
+        std::vector<uint8_t> bgra(static_cast<size_t>(td.Width) * td.Height * 4);
+        for (UINT y = 0; y < td.Height; ++y) {
+            const uint8_t* src = static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch;
+            uint8_t* dst = bgra.data() + static_cast<size_t>(y) * td.Width * 4;
+            for (UINT x = 0; x < td.Width; ++x) {
+                dst[x * 4 + 0] = src[x * 4 + 2];
+                dst[x * 4 + 1] = src[x * 4 + 1];
+                dst[x * 4 + 2] = src[x * 4 + 0];
+                dst[x * 4 + 3] = 255;
+            }
+        }
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        frame->SetPixelFormat(&fmt);
+        ok = SUCCEEDED(frame->WritePixels(td.Height, td.Width * 4, static_cast<UINT>(bgra.size()), bgra.data())) &&
+             SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+    }
+    context->Unmap(staging.Get(), 0);
+    return ok;
+}
+
+} // namespace panel

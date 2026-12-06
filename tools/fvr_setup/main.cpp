@@ -835,7 +835,7 @@ float g_k = 1.0f; // DPI scale
 
 ImU32 C(int r, int g_, int b, float a = 1.0f) { return IM_COL32(r, g_, b, (int)(a * 255.0f + 0.5f)); }
 
-const ImU32 kCyan = IM_COL32(79, 216, 224, 255), kViolet = IM_COL32(179, 107, 224, 255), kPink = IM_COL32(224, 96, 192, 255);
+const ImU32 kCyan = IM_COL32(79, 216, 224, 255), kViolet = IM_COL32(179, 107, 224, 255);
 const ImU32 kText = IM_COL32(232, 235, 243, 255), kMuted = IM_COL32(138, 147, 168, 255), kBody = IM_COL32(154, 163, 184, 255);
 const ImU32 kGreen = IM_COL32(79, 216, 143, 255), kAmber = IM_COL32(240, 192, 96, 255), kRed = IM_COL32(240, 108, 108, 255);
 

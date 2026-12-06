@@ -1,0 +1,262 @@
+// --screenshot: renders a page (optionally with demo data) to PNG, for checking the design.
+
+#include "panel.h"
+
+namespace panel {
+
+// Fake stats for checking layouts without SteamVR (--demo).
+bool g_shotStore = false; // --demo-store
+int g_shotUpdate = 0; // --demo-update N: 1 available, 2 downloading, 3 ready, 4 failed
+int g_shotBindEdit = -1;   // --bind-edit N: the Play space controls editor open on binding N
+bool g_shotFloor = false;  // --floor: the Set floor steps showing
+bool g_demoHealthy = false; // --screenshot ... --demo --healthy: no problems to show
+
+static void FillDemo(DriverLink& link, int step)
+{
+    const float wobble = std::sin(step * 0.7f);
+    link.connected = true;
+    link.stats = { { "connected", "1" }, { "streaming", "1" }, { "headset", "Quest Pro (FragmentsVR)" },
+        { "headsetIp", "192.168.68.116" }, { "sendFps", std::to_string(89.5f + wobble * 0.6f) },
+        { "mbps", std::to_string(144.0f + wobble * 9.0f) }, { "encodeMs", std::to_string(7.6f + wobble * 0.5f) },
+        { "trackingHz", std::to_string(90.0f + wobble) }, { "gameAudio", "1" }, { "mic", "1" }, { "eyes", "1" }, { "face", "1" },
+        { "headsetBattery", "73" }, { "headsetCharging", "0" }, { "wifiLinkMbps", "1201" }, { "wifiMhz", "5220" },
+        { "wifiRssi", "-49" }, { "tuneState", "2" }, { "tuneRun", "1" }, { "tuneMaxOkMbps", "180" }, { "tuneFailedAtMbps", "200" },
+        { "tuneRecommendedMbps", "155" }, { "tuneEncodeMs", "7.9" }, { "tuneRttMs", "4" }, { "renderFps", "61" },
+        { "frameWaitMs", "9.4" }, { "gpuPriority", "high" }, { "videoLostRecent", "6" }, { "autoBitrate", "1" } };
+    if (g_demoHealthy) {
+        link.stats["renderFps"] = "90";
+        link.stats["frameWaitMs"] = "0.4";
+        link.stats["videoLostRecent"] = "0";
+    }
+    link.system.valid = true;
+    link.system.gpuName = "NVIDIA GeForce RTX 2060 SUPER";
+    // A few fake settings so pages, the restart bar and Undo can be checked without touching real ones.
+    if (link.settings.empty()) {
+        auto row = [](const char* key, const char* group, const char* label, const char* unit, const char* kind, float mn, float mx,
+                       float v, bool live, float def, const char* desc, bool pending) {
+            SettingRow r;
+            r.key = key; r.group = group; r.label = label; r.unit = unit; r.kind = kind;
+            r.min = mn; r.max = mx; r.value = v; r.live = live; r.defaultValue = def; r.description = desc; r.pending = pending;
+            return r;
+        };
+        link.settings = {
+            row("bitrateMbps", "Picture", "Bitrate", "Mbps", "int", 30, 200, 155, true, 150, "More bits = sharper image in motion.", false),
+            row("autoBitrate", "Picture", "Auto bitrate", "", "bool", 0, 1, 1, true, 1, "Drops the bitrate for a moment when Wi-Fi starts losing video.", false),
+            row("foveationDensity", "Picture", "Foveation: center detail", "x", "float", 1, 2, 1.4f, false, 1.3f,
+                "How much extra detail the center of each lens gets compared to the edges.", true),
+        };
+    }
+    link.system.cpu = 23;
+    link.system.ramUsedMb = 14600;
+    link.system.ramTotalMb = 32700;
+    link.system.gpu = 88;
+    link.system.vramUsedMb = 6240;
+    link.system.vramTotalMb = 8192;
+    link.system.procs = { { "VRChat.exe", 1, 9.5f, 4200, 61, 3100 }, { "Discord.exe", 2, 1.2f, 380, 2, 2700 },
+        { "Discord.exe", 3, 0.4f, 210, 0, 2700 }, { "vrserver.exe", 4, 3.1f, 290, 8, 318 }, { "vrcompositor.exe", 5, 2.2f, 180, 14, 260 },
+        { "fvr_settings.exe", 6, 0.3f, 45, 0.5f, 9 }, { "dwm.exe", 7, 0.8f, 120, 4, 640 }, { "chrome.exe", 8, 0.6f, 900, 1, 180 } };
+    link.levels = { { "micRms", std::to_string(-22.0f + wobble * 4) }, { "micPeak", std::to_string(-9.0f + wobble * 3) },
+        { "gameRms", std::to_string(-16.0f - wobble * 2) }, { "gamePeak", std::to_string(-4.0f - wobble) } };
+    ++link.syncs;
+    ++link.statsVersion;
+}
+
+bool g_shotNoWatch = false, g_shotNoMedia = false, g_shotStats = false; // --no-watch, --no-media, --stats
+bool g_shotFloating = false; // --floating: cards as popped out
+std::string g_shotPress;     // --press <id>: press add-ons' button <id> (after --wrist-replay)
+int g_shotHover = -1;                               // --hover N: a watch button as if touched
+std::wstring g_wristReplayLog; // --wrist-replay
+double g_wristReplayAt = 0;    // --at
+
+int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bool demo, int breakdown)
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (!CreateDevice(&device, &context))
+        return 1;
+    Offscreen panel;
+    if (!panel.Create(device.Get()))
+        return 1;
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    SetupStyle(baseSize);
+    ImGui_ImplDX11_Init(device.Get(), context.Get());
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(static_cast<float>(kPanelWidth), static_cast<float>(kPanelHeight));
+    Ui ui;
+    ui.page = page;
+    ui.breakdown = breakdown;
+    // Play space and body tracking with sample content (no SteamVR here).
+    playspace::Engine playEngine;
+    {
+        playEngine.Init(std::filesystem::temp_directory_path() / "fvr_shot_play", false);
+        playEngine.s.gravity = true;
+        playEngine.s.gravityPreset = 3;
+        playEngine.s.snap = 1;
+        playspace::Offset o;
+        o.x = 0.3f, o.z = -0.6f, o.yaw = 15.0f;
+        playEngine.SetOffset(o);
+        playEngine.spots = { { "Spot 1", o }, { "Spot 2", {} } };
+        ui.play = &playEngine;
+        if (g_shotBindEdit >= 0) {
+            ui.bindEdit.key = g_shotBindEdit;
+            ui.bindEdit.draft = playEngine.s.bind[g_shotBindEdit];
+            ui.bindEdit.found = "Detected: stick click on the right controller";
+        }
+        if (g_shotFloor)
+            playEngine.FloorBegin();
+        Ui::BodyView& b = ui.body;
+        b.valid = true;
+        b.head[0] = 0.1f, b.head[1] = 1.68f, b.head[2] = -0.2f;
+        b.headFwd[0] = 0.0f, b.headFwd[1] = -1.0f;
+        b.hand[0] = b.hand[1] = true;
+        const float hl[3] = { -0.28f, 1.05f, -0.45f }, hr[3] = { 0.42f, 1.15f, -0.5f };
+        std::copy(hl, hl + 3, b.handPos[0]);
+        std::copy(hr, hr + 3, b.handPos[1]);
+        Ui::BodyView::Tracker t;
+        t.role = 0, t.battery = 0.86f, t.p[0] = 0.1f, t.p[1] = 0.98f, t.p[2] = -0.2f;
+        b.trackers.push_back(t);
+        t.role = 1, t.battery = 0.88f, t.p[0] = -0.05f, t.p[1] = 0.1f, t.p[2] = -0.1f;
+        b.trackers.push_back(t);
+        t.role = 2, t.battery = 0.18f, t.p[0] = 0.27f, t.p[1] = 0.12f, t.p[2] = -0.3f;
+        b.trackers.push_back(t);
+        ui.viewYaw = 24, ui.viewPitch = 12;
+    }
+    g_updaterStarted = true; // no real check in a screenshot
+    if (g_shotStore) { // --demo-store: a fixed list (one installed, one with an update, one new) and a result message
+        g_store.DebugSet(Store::State::Ready,
+            { { "slashco.lua", "SlashCo", "Round timer and the round's special items, on your wrist, plus your health.", "1.8", std::string(64, 'a') },
+              { "vrchat.lua", "VRChat", "Time in the current instance, with the world's name and how many people are in it.", "1.4", std::string(64, 'b') },
+              { "bingo.lua", "Bingo", "A bingo card on your wrist that ticks itself off as things happen in the world.", "1.0", std::string(64, 'c') } },
+            "Updated SlashCo. Your old copy is kept as slashco.lua.bak");
+    }
+    if (g_shotUpdate) {
+        const char* notes = "Quest app: pairing steps in the installer. SlashCo timer fixes. Several small bug fixes.";
+        const Updater::State st[] = { Updater::State::Available, Updater::State::Available, Updater::State::Downloading,
+            Updater::State::Ready, Updater::State::Failed };
+        g_updater.DebugSet(st[std::clamp(g_shotUpdate, 1, 4)], "0.2.0-beta", notes, 0.42f, "The download did not match its checksum, so it was thrown away");
+    }
+    LoadLogo(device.Get(), ui);
+    addons::Host addonHost;
+    if (!g_wristReplayLog.empty() && g_wristReplayAt > 0)
+        addonHost.TestRun(ExeDir() / "addons", g_wristReplayLog, g_wristReplayAt);
+    else if (demo)
+        addonHost.FillDemo();
+    else
+        addonHost.Start(ExeDir() / "addons");
+    ui.addons = &addonHost;
+    Offscreen hudTexture;
+    hudTexture.Create(device.Get(), kHudWidth, kHudHeight);
+    // The watch, with fixed sample content (--no-watch: without it; --no-media: nothing playing).
+    ui.wrist.watch = !g_shotNoWatch;
+    ui.watch.time = "21:55";
+    ui.watch.date = "29/11/2026 Sunday";
+    ui.watch.session = "2h 14m";
+    if (!g_shotNoMedia)
+        ui.watch.media = { true, "Let Me In", "Snowmine", "Spotify", true, true, true, true };
+    // Headset and five trackers: what shows today (controllers need the DUMP grant).
+    ui.watch.batteries = { { 0, 0.73f, false }, { 3, 0.86f, false }, { 3, 0.88f, false }, { 3, 0.89f, false }, { 3, 0.18f, false },
+        { 3, 0.52f, true } };
+    ui.watchHover = g_shotHover;
+    // --stats: the performance card open, with sample numbers (out_stats.png). --press <id>:
+    // add-ons' button <id> pressed, so an add-on can open its panel (out_panel.png).
+    // --floating: cards as popped out.
+    Offscreen cardTextures[kCardCount];
+    for (Offscreen& t : cardTextures)
+        t.Create(device.Get(), kStatsWidth, kStatsHeight);
+    for (size_t from = 0; !g_shotPress.empty() && from <= g_shotPress.size();) { // --press a,b: several buttons, in order
+        const size_t comma = g_shotPress.find(',', from);
+        const std::string id = g_shotPress.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+        for (auto& a : addonHost.List())
+            addonHost.PressButton(*a, id);
+        if (comma == std::string::npos)
+            break;
+        from = comma + 1;
+    }
+    ui.wrist.cards[kCardStats].open = g_shotStats;
+    for (int s = 0; s < kPanelSlots; ++s)
+        ui.wrist.cards[kCardAddon + s].open = addonHost.PanelAt(s).panel != nullptr;
+    for (WristSettings::Card& c : ui.wrist.cards)
+        c.floating = g_shotFloating;
+    if (g_shotStats) {
+        perf::Stats& s = ui.perf;
+        s.valid = true;
+        s.fps = 87;
+        s.avgFps = 84.6f;
+        s.targetFps = 90;
+        s.gpuMs = 8.9f;
+        s.cpuMs = 12.4f;
+        for (int i = 0; i < 180; ++i) {
+            s.gpuHistory.push_back(8.0f + 2.5f * std::sin(i * 0.21f) + (i % 37 == 0 ? 6 : 0));
+            s.cpuHistory.push_back(9.5f + 3.5f * std::sin(i * 0.13f + 1) + (i % 23 == 0 ? 9 : 0));
+        }
+        s.gpuLoad = 53;
+        s.gpuTempC = 67;
+        s.vramUsedGb = 5.7f;
+        s.vramTotalGb = 8.0f;
+        s.cpuLoad = 43;
+        s.ramUsedGb = 22.6f;
+        s.ramTotalGb = 31.9f;
+        s.dropped = 3980;
+        s.reprojectedPct = 0;
+    }
+
+    const bool vr = !demo && InitVr(vr::VRApplication_Background, 1);
+    DriverLink link;
+    if (demo) {
+        ui.tuneApplied = 1;                                      // show the finder's result
+        if (!g_shotNoToast)
+            ui.Changed("Applied the best settings", { { "bitrateMbps", 150.0f } }); // and an Undo toast
+        for (int i = 0; i < 40; ++i) {
+            FillDemo(link, i);
+            io.DeltaTime = 1.0f / 60.0f;
+            RenderTo(context.Get(), panel.rtv.Get(), link, ui);
+        }
+    } else {
+        link.SetWanted(true);
+        link.Start();
+        // Collect ~5 s of stats so the sparklines have something to show.
+        for (int i = 0; i < 250; ++i) {
+            if (link.Sync()) {
+                io.DeltaTime = 1.0f / 60.0f;
+                RenderTo(context.Get(), panel.rtv.Get(), link, ui);
+            }
+            Sleep(20);
+        }
+    }
+    for (int i = 0; i < 8; ++i) { // a few frames so layout settles (auto-sized cards take a couple)
+        io.DeltaTime = 1.0f / 60.0f;
+        if (g_shotHover >= 0 && g_shotHover < 3 && ui.watchButtons[g_shotHover].z > 0) { // --hover: the pointer dot on it too
+            const ImVec4& b = ui.watchButtons[g_shotHover];
+            ui.cursorOn = true;
+            ui.cursor = ImVec2((b.x + b.z) * 0.5f + 6, (b.y + b.w) * 0.5f + 4);
+            ui.cursorDepth = 0.03f;
+        }
+        addonHost.Update();
+        ID3D11RenderTargetView* rtvs[kCardCount] = {};
+        for (int k = 0; k < kCardCount; ++k)
+            rtvs[k] = cardTextures[k].rtv.Get();
+        RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, rtvs);
+    }
+    bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);
+    if (addonHost.HasHud() || ui.wrist.watch) { // the wrist display too, next to it
+        std::filesystem::path hudOut = out;
+        hudOut.replace_filename(out.stem().string() + "_wrist.png");
+        ok = SavePng(device.Get(), context.Get(), hudTexture.texture.Get(), hudOut) && ok;
+    }
+    for (int k = 0; k < kCardCount; ++k) {
+        if (!ui.wrist.cards[k].open)
+            continue;
+        std::filesystem::path cardOut = out;
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
+    }
+    link.Stop();
+    ImGui_ImplDX11_Shutdown();
+    ImGui::DestroyContext();
+    if (vr)
+        vr::VR_Shutdown();
+    return ok ? 0 : 2;
+}
+
+} // namespace panel

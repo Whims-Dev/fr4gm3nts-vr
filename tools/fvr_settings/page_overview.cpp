@@ -1,0 +1,847 @@
+// Overview page: headset card, stat cards, resource breakdowns, troubleshooting, updates, body view.
+
+#include "panel.h"
+
+namespace panel {
+
+// Which of our own pieces a process is, for labels in the breakdowns.
+static const char* ProcessRole(const std::string& exe)
+{
+    std::string e = exe;
+    for (char& ch : e)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (e == "vrserver.exe")
+        return "SteamVR + FragmentsVR driver";
+    if (e == "fvr_settings.exe")
+        return "FragmentsVR panel / VR View";
+    if (e.rfind("vr", 0) == 0 && (e == "vrcompositor.exe" || e == "vrmonitor.exe" || e == "vrdashboard.exe" || e == "vrwebhelper.exe" ||
+                                    e == "vrstartup.exe"))
+        return "SteamVR";
+    return nullptr;
+}
+
+// Full-panel overlay listing what a chip's number is made of, grouped by app.
+void DrawBreakdown(DriverLink& link, Ui& ui)
+{
+    if (ui.breakdown < 0)
+        return;
+    const SystemSnapshot& sys = link.system;
+    const int kind = ui.breakdown;
+    const char* titles[4] = { "CPU", "RAM", "GPU", "VRAM" };
+    const char* notes[4] = {
+        "Share of all CPU cores, averaged over the last 2 seconds.",
+        "Memory each app is using right now (its working set).",
+        "How busy each app keeps the GPU's busiest engine, like Task Manager.",
+        "Video memory each app has on the graphics card right now.",
+    };
+    auto metric = [&](const ProcInfo& p) { return kind == 0 ? p.cpu : kind == 1 ? p.ramMb : kind == 2 ? p.gpu : p.vramMb; };
+    const bool percent = kind == 0 || kind == 2;
+    auto fmt = [&](float v, char* out, size_t n) {
+        if (percent)
+            snprintf(out, n, "%.1f%%", v);
+        else if (v >= 1024.0f)
+            snprintf(out, n, "%.2f GB", v / 1024.0f);
+        else
+            snprintf(out, n, "%.0f MB", v);
+    };
+
+    // Group by app name: Discord's five processes are one row "Discord.exe x5".
+    struct Group
+    {
+        std::string name;
+        int count = 0;
+        float value = 0;
+    };
+    std::map<std::string, Group> groups;
+    for (const ProcInfo& p : sys.procs) {
+        Group& g = groups[p.name];
+        g.name = p.name;
+        ++g.count;
+        g.value += metric(p);
+    }
+    std::vector<Group> rows;
+    for (auto& [_, g] : groups)
+        if (g.value > (percent ? 0.05f : 1.0f))
+            rows.push_back(g);
+    std::sort(rows.begin(), rows.end(), [](const Group& a, const Group& b) { return a.value > b.value; });
+    // What the listed processes don't account for: Windows' own protected processes
+    // (which apps can't measure one by one), the kernel and the graphics driver.
+    {
+        float listed = 0;
+        for (const ProcInfo& p : sys.procs)
+            listed += metric(p);
+        const float total = kind == 0 ? sys.cpu : kind == 1 ? sys.ramUsedMb : kind == 2 ? sys.gpu : sys.vramUsedMb;
+        const float rest = total - listed;
+        if (rest > (percent ? 0.5f : 64.0f))
+            rows.push_back({ "Windows + protected processes", 0, rest });
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.55f));
+    ImGui::Begin("##breakdown", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleColor();
+    const float w = std::min(io.DisplaySize.x - 120 * S(), 960 * S()), h = io.DisplaySize.y - 110 * S();
+    const ImVec2 cardPos((io.DisplaySize.x - w) * 0.5f, (io.DisplaySize.y - h) * 0.5f);
+    ImGui::SetCursorScreenPos(cardPos);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.07f, 0.08f, 0.11f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(col::Accent.x, col::Accent.y, col::Accent.z, 0.35f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * S(), 22 * S()));
+    ImGui::BeginChild("card", ImVec2(w, h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+    const bool cardHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+
+    GlitchText(g_fonts.semibold, g_fonts.base * 1.6f, titles[kind]);
+    {
+        char total[64];
+        if (kind == 0)
+            snprintf(total, sizeof(total), "%.0f%% of all cores", sys.cpu);
+        else if (kind == 1)
+            snprintf(total, sizeof(total), "%.1f of %.0f GB in use", sys.ramUsedMb / 1024.0f, sys.ramTotalMb / 1024.0f);
+        else if (kind == 2)
+            snprintf(total, sizeof(total), "%.0f%% busy", sys.gpu);
+        else
+            snprintf(total, sizeof(total), "%.1f of %.0f GB in use", sys.vramUsedMb / 1024.0f, std::round(sys.vramTotalMb / 1024.0f));
+        ImGui::SameLine(0, 18 * S());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g_fonts.base * 0.45f);
+        Text(g_fonts.semibold, g_fonts.base, col::Accent, total);
+    }
+    Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, notes[kind]);
+    ImGui::Dummy(ImVec2(0, 8 * S()));
+
+    const float inner = ImGui::GetContentRegionAvail().x;
+    const float listH = ImGui::GetContentRegionAvail().y - 60 * S();
+    ImGui::BeginChild("rows", ImVec2(inner, listH), ImGuiChildFlags_None);
+    const float top = rows.empty() ? 1.0f : std::max(rows.front().value, 0.001f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float rowH = g_fonts.base * 1.9f;
+    if (rows.empty())
+        Text(g_fonts.regular, g_fonts.base, col::Dim, "Collecting... (give it a couple of seconds)");
+    for (const Group& g : rows) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const char* role = ProcessRole(g.name);
+        const ImVec4 c = role ? col::Accent : col::Text;
+        if (role)
+            dl->AddRectFilled(p, ImVec2(p.x + inner - 14 * S(), p.y + rowH - 4 * S()), U32(col::Accent, 0.07f), 8 * S());
+        // name (+ how many processes), role tag, bar, value
+        char name[160];
+        if (g.count > 1)
+            snprintf(name, sizeof(name), "%s  x%d", g.name.c_str(), g.count);
+        else
+            snprintf(name, sizeof(name), "%s", g.name.c_str());
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.92f);
+        const float th = ImGui::GetTextLineHeight();
+        dl->AddText(ImVec2(p.x + 12 * S(), p.y + (rowH - 4 * S() - th) * 0.5f), U32(c), name);
+        const float nameW = ImGui::CalcTextSize(name).x;
+        ImGui::PopFont();
+        if (role) {
+            ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.75f);
+            const float rh = ImGui::GetTextLineHeight();
+            dl->AddText(ImVec2(p.x + 12 * S() + nameW + 12 * S(), p.y + (rowH - 4 * S() - rh) * 0.5f), U32(col::Accent2), role);
+            ImGui::PopFont();
+        }
+        char v[32];
+        fmt(g.value, v, sizeof(v));
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.92f);
+        const float vw = ImGui::CalcTextSize(v).x;
+        const float columnW = ImGui::CalcTextSize("0000.00 MB").x; // fixed, so the bars line up
+        const float valueRight = p.x + inner - 30 * S();
+        dl->AddText(ImVec2(valueRight - vw, p.y + (rowH - 4 * S() - th) * 0.5f), U32(col::Text), v);
+        ImGui::PopFont();
+        const float barL = p.x + inner * 0.55f, barR = valueRight - columnW - 18 * S(), barY = p.y + (rowH - 4 * S()) * 0.5f;
+        if (barR > barL) {
+            dl->AddRectFilled(ImVec2(barL, barY - 3 * S()), ImVec2(barR, barY + 3 * S()), U32(ImVec4(1, 1, 1, 0.06f)), 3 * S());
+            GradientBar(dl, ImVec2(barL, barY - 3 * S()), ImVec2(barL + (barR - barL) * std::clamp(g.value / top, 0.02f, 1.0f), barY + 3 * S()),
+                role ? col::Accent2 : col::Accent, role ? col::Accent2 : Mix(col::Accent, col::Accent2, 0.4f));
+        }
+        ImGui::Dummy(ImVec2(inner, rowH));
+    }
+    ImGui::EndChild();
+
+    ImGui::Dummy(ImVec2(0, 6 * S()));
+    if (GhostButton("Close"))
+        ui.breakdown = -1;
+    ImGui::SameLine(0, 16 * S());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10 * S());
+    Text(g_fonts.regular, g_fonts.base * 0.8f, col::Dim, "Updates every 2 seconds. Highlighted rows are SteamVR and FragmentsVR.");
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    // Clicking outside the card closes it.
+    if (!cardHovered && ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered())
+        ui.breakdown = -1;
+    ImGui::End();
+}
+
+// ---------------------------------------------------------------- pages
+
+static void HeroCard(DriverLink& link, float width)
+{
+    const float h = 150 * S();
+    const bool connected = link.StatB("connected"), streaming = link.StatB("streaming");
+    BeginCard("hero", width, h);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+
+    {
+        // Center the three lines (label, name, details) in the card's height.
+        const float sp = ImGui::GetStyle().ItemSpacing.y;
+        const float block = LineHeightOf(g_fonts.semibold, g_fonts.base * 0.72f) + 2 * S() +
+                            LineHeightOf(g_fonts.semibold, g_fonts.base * 2.0f) + 4 * S() +
+                            LineHeightOf(g_fonts.regular, g_fonts.base) + 4 * sp;
+        ImGui::SetCursorPosY((h - block) * 0.5f);
+    }
+    Text(g_fonts.semibold, g_fonts.base * 0.72f, col::Dim, connected ? "YOUR HEADSET" : "NO HEADSET YET");
+    ImGui::Dummy(ImVec2(0, 2 * S()));
+    Text(g_fonts.bold, g_fonts.base * 2.0f, col::Text, connected ? link.Stat("headset").c_str() : "Waiting for your Quest");
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    const std::string sub = connected
+        ? link.Stat("headsetIp") + "   \xc2\xb7   HEVC over Wi-Fi   \xc2\xb7   " + (streaming ? "streaming" : "starting the stream")
+        : "Open FragmentsVR on the Quest. It finds this PC by itself.";
+    Text(g_fonts.regular, g_fonts.base, col::Dim, sub.c_str());
+    if (connected && !link.Stat("headsetBattery").empty() && link.StatF("headsetBattery") >= 0) {
+        // Small battery gauge: outline, fill by level, nub on the right.
+        const float pct = std::clamp(link.StatF("headsetBattery"), 0.0f, 100.0f);
+        const bool charging = link.StatB("headsetCharging");
+        const ImVec4 c = charging ? col::Accent : pct > 30 ? col::Good : pct > 15 ? col::Warn : col::Bad;
+        ImGui::SameLine(0, 28 * S()); // same line as the IP: the card has no room for another row in VR
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float bw = 30 * S(), bh = 14 * S(), cy = p.y + ImGui::GetTextLineHeight() * 0.5f;
+        dl->AddRect(ImVec2(p.x, cy - bh * 0.5f), ImVec2(p.x + bw, cy + bh * 0.5f), U32(col::Dim), 3 * S(), 0, 1.5f * S());
+        dl->AddRectFilled(ImVec2(p.x + bw + 1 * S(), cy - 3 * S()), ImVec2(p.x + bw + 4 * S(), cy + 3 * S()), U32(col::Dim), 1 * S());
+        dl->AddRectFilled(ImVec2(p.x + 3 * S(), cy - bh * 0.5f + 3 * S()),
+            ImVec2(p.x + 3 * S() + (bw - 6 * S()) * pct / 100.0f, cy + bh * 0.5f - 3 * S()), U32(c), 1.5f * S());
+        ImGui::Dummy(ImVec2(bw + 10 * S(), 0));
+        ImGui::SameLine(0, 0);
+        char b[48];
+        snprintf(b, sizeof(b), charging ? "%.0f%%  charging" : "%.0f%%", pct);
+        Text(g_fonts.semibold, g_fonts.base * 0.9f, c, b);
+    }
+
+    // Big status word on the right.
+    const char* word = streaming ? "LIVE" : connected ? "SYNC" : "IDLE";
+    {
+        // A spiky burst (like the comic-panel stars in the art) in the state's color, with the word inside.
+        const ImVec4 bc = streaming ? col::Good : connected ? col::Warn : col::Track;
+        const float outerR = std::min(h * 0.46f, 62 * S()), innerR = outerR * 0.71f;
+        const ImVec2 c(wp.x + width - outerR - 36 * S(), wp.y + h * 0.5f);
+        constexpr int kPoints = 14;
+        std::vector<ImVec2> star;
+        for (int i = 0; i < kPoints * 2; ++i) {
+            const float a = (static_cast<float>(i) / (kPoints * 2)) * 6.2831853f, r = (i & 1) ? innerR : outerR;
+            star.emplace_back(c.x + std::cos(a) * r, c.y + std::sin(a) * r);
+        }
+        for (size_t i = 0; i < star.size(); ++i) // a triangle fan: the star is concave
+            dl->AddTriangleFilled(c, star[i], star[(i + 1) % star.size()], U32(bc));
+        dl->AddPolyline(star.data(), static_cast<int>(star.size()), U32(col::Ink), ImDrawFlags_Closed, std::max(2.0f, 2.2f * S()));
+        const float size = g_fonts.base * 1.2f;
+        ImGui::PushFont(g_fonts.bold, size);
+        const ImVec2 ws = ImGui::CalcTextSize(word);
+        dl->AddText(ImVec2(c.x - ws.x * 0.5f, c.y - ws.y * 0.5f), U32(col::Ink), word);
+        ImGui::PopFont();
+    }
+    EndCard();
+}
+
+
+// Looks at the live stats for common problems and says, in plain words, what's going on.
+static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link, Ui& ui)
+{
+    std::vector<std::pair<std::string, Issue>> out;
+    char t[160], d[512];
+    auto add = [&](const char* key, const ImVec4& c, int action = 0) { out.push_back({ key, Issue{ t, d, c, action } }); };
+    const SystemSnapshot& sys = ui.system();
+
+    if (!link.StatB("connected")) {
+        snprintf(t, sizeof(t), "Headset not connected");
+        snprintf(d, sizeof(d), "Open FragmentsVR on the Quest, on the same network as this PC. If it keeps searching, check that "
+                               "Windows Firewall allows SteamVR (vrserver.exe) on private networks.");
+        add("0connect", col::Warn);
+        return out;
+    }
+    if (!link.StatB("streaming"))
+        return out; // just connected: the stream is starting
+
+    const float renderFps = link.StatF("renderFps"), wait = link.StatF("frameWaitMs");
+    const bool gpuFull = sys.valid && sys.gpu >= 90;
+    if (wait > 4.0f) {
+        snprintf(t, sizeof(t), "Frames wait %.0f ms on the GPU before streaming", wait);
+        if (link.Stat("gpuPriority") == "unchanged")
+            snprintf(d, sizeof(d), "Windows didn't give FragmentsVR high GPU priority, so each frame queues behind the game's "
+                                   "next one and the game gets slowed down. Restarting SteamVR usually fixes this.");
+        else
+            snprintf(d, sizeof(d), "The GPU is too busy to pick up each frame on time. Lower the game's graphics settings or "
+                                   "SteamVR's resolution (SteamVR settings, Video).");
+        add("1wait", wait > 8.0f ? col::Bad : col::Warn, 4);
+    }
+    if (renderFps > 1.0f && renderFps < 85.0f && wait <= 4.0f) {
+        snprintf(t, sizeof(t), "The game runs at %.0f of 90 fps", renderFps);
+        if (gpuFull)
+            snprintf(d, sizeof(d), "Your GPU is maxed out (%.0f%%). Lower the game's graphics settings or SteamVR's resolution "
+                                   "(SteamVR settings, Video).", sys.gpu);
+        else
+            snprintf(d, sizeof(d), "The GPU has room, so the game itself is slow, usually its CPU work: busy worlds and many "
+                                   "avatars. In VRChat, hiding or limiting avatars helps most.");
+        add("2fps", renderFps < 60.0f ? col::Bad : col::Warn, gpuFull ? 4 : 0);
+    }
+
+    const float lost = link.StatF("videoLostRecent");
+    if (lost > 0) {
+        const float mhz = link.StatF("wifiMhz"), rssi = link.StatF("wifiRssi");
+        snprintf(t, sizeof(t), "Wi-Fi lost %.0f video frame%s recently", lost, lost == 1 ? "" : "s");
+        if (mhz > 0 && mhz < 3000)
+            snprintf(d, sizeof(d), "The headset is on 2.4 GHz, which is slow and crowded. Connect it to your router's 5 or 6 GHz network.");
+        else if (rssi < 0 && rssi <= -67)
+            snprintf(d, sizeof(d), "The headset's signal is weak (%.0f dBm). Being closer to the router, with nothing in between, helps most.", rssi);
+        else if (!link.StatB("autoBitrate"))
+            snprintf(d, sizeof(d), "Each lost frame shows as a hiccup. Auto bitrate eases off while the Wi-Fi is struggling.");
+        else
+            snprintf(d, sizeof(d), "Auto bitrate is easing off. If it keeps happening, other Wi-Fi traffic may be getting in the "
+                                   "way: try the connection test for a bitrate that holds up.");
+        add("3lost", lost > 20 ? col::Bad : col::Warn, link.StatB("autoBitrate") ? 1 : 2);
+    }
+
+    const float enc = link.StatF("encodeMs");
+    if (enc >= 10.0f || link.StatF("framesSkipped") > 4) {
+        snprintf(t, sizeof(t), "The encoder is at its limit (%.1f ms a frame)", enc);
+        snprintf(d, sizeof(d), "At 90 Hz each frame has 11 ms. Lower Encoder quality or Foveation center detail on the Picture page.");
+        add("4encode", col::Warn);
+    }
+    if (link.StatF("sendErrors") > 0) {
+        snprintf(t, sizeof(t), "Network send errors");
+        snprintf(d, sizeof(d), "This PC couldn't send some video. Check its network connection: a wired connection to the router works best.");
+        add("5send", col::Warn);
+    }
+    if (sys.valid && sys.vramTotalMb > 0 && sys.vramUsedMb / sys.vramTotalMb > 0.93f) {
+        snprintf(t, sizeof(t), "VRAM is almost full (%.1f of %.0f GB)", sys.vramUsedMb / 1024.0f, std::round(sys.vramTotalMb / 1024.0f));
+        snprintf(d, sizeof(d), "When it fills up, textures spill into slower memory and games stutter. Close what you don't need.");
+        add("6vram", col::Warn, 3);
+    }
+    if (sys.valid && sys.ramTotalMb > 0 && sys.ramUsedMb / sys.ramTotalMb > 0.92f) {
+        snprintf(t, sizeof(t), "RAM is almost full (%.1f of %.0f GB)", sys.ramUsedMb / 1024.0f, sys.ramTotalMb / 1024.0f);
+        snprintf(d, sizeof(d), "Windows starts swapping to disk, which causes long hitches. Close programs you don't need.");
+        add("7ram", col::Warn);
+    }
+    const float battery = link.StatF("headsetBattery");
+    if (!link.Stat("headsetBattery").empty() && battery >= 0 && battery < 20 && !link.StatB("headsetCharging")) {
+        snprintf(t, sizeof(t), "Headset battery at %.0f%%", battery);
+        snprintf(d, sizeof(d), "Plug it in soon. A long USB-C cable lets you keep playing while it charges.");
+        add("8battery", battery < 10 ? col::Bad : col::Warn);
+    }
+    return out;
+}
+
+static void UpdateIssues(DriverLink& link, Ui& ui)
+{
+    const double now = ImGui::GetTime();
+    for (auto& [key, issue] : DetectIssues(link, ui))
+        ui.issues[key] = { issue, now };
+    for (auto it = ui.issues.begin(); it != ui.issues.end();)
+        it = now - it->second.second > 10.0 ? ui.issues.erase(it) : std::next(it); // cleared 10 s ago
+}
+
+static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
+{
+    const double now = ImGui::GetTime();
+    BeginCard("trouble", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel("TROUBLESHOOTING");
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto dot = [&](const ImVec4& c) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        dl->AddCircleFilled(ImVec2(p.x + 6 * S(), p.y + ImGui::GetTextLineHeight() * 0.55f), 5 * S(), U32(c));
+        ImGui::Dummy(ImVec2(20 * S(), 0));
+        ImGui::SameLine(0, 0);
+    };
+    if (ui.issues.empty()) {
+        dot(col::Good);
+        Text(g_fonts.semibold, g_fonts.base, col::Good, "Everything looks healthy");
+        ImGui::SameLine(0, 12 * S());
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, "Problems with the stream, Wi-Fi or your PC show up here.");
+    }
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+    bool first = true;
+    for (auto& [key, entry] : ui.issues) {
+        const Issue& is = entry.first;
+        const bool current = now - entry.second < 3.0;
+        if (!first)
+            ImGui::Dummy(ImVec2(0, 8 * S()));
+        first = false;
+        dot(current ? is.color : col::Line);
+        Text(g_fonts.semibold, g_fonts.base, current ? col::Text : col::Dim, current ? is.title.c_str() : (is.title + "  (cleared)").c_str());
+        ImGui::Indent(20 * S());
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, is.detail.c_str());
+        ImGui::Dummy(ImVec2(0, 2 * S()));
+        const char* label = is.action == 1 ? "Run the connection test" : is.action == 2 ? "Turn on auto bitrate"
+                          : is.action == 3 ? "Show what's using VRAM" : is.action == 4 ? "Show what's using the GPU" : nullptr;
+        if (label && current) {
+            ImGui::PushID(key.c_str());
+            if (GhostButton(label)) {
+                if (is.action == 1) {
+                    link.Command("tune start");
+                    ui.tuneApplied = static_cast<int>(link.StatF("tuneRun"));
+                } else if (is.action == 2) {
+                    ApplyValues(link, ui, { { "autoBitrate", 1.0f } }, "Turned on auto bitrate");
+                } else {
+                    ui.breakdown = is.action == 3 ? 3 : 2;
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::Unindent(20 * S());
+    }
+    ImGui::PopTextWrapPos();
+    EndCard();
+}
+
+// Update check (updater.cpp): a card when a newer release is out, and a small status row at the bottom of Overview.
+Updater g_updater;
+Store g_store;
+bool g_updaterStarted = false;
+
+static void OpenInBrowser(const std::string& url)
+{
+    // Only GitHub's own pages (or whatever the test override points at).
+    if (url.rfind("https://github.com/", 0) != 0 && !std::getenv("FVR_UPDATE_API"))
+        return;
+    ShellExecuteW(nullptr, L"open", std::wstring(url.begin(), url.end()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+static void UpdateCard(float width)
+{
+    const Updater::Snapshot s = g_updater.Get();
+    const bool newer = !s.latest.empty() && Updater::IsNewer(s.latest, Updater::Version());
+    const bool show = s.state == Updater::State::Available || s.state == Updater::State::Downloading ||
+                      s.state == Updater::State::Ready || (s.state == Updater::State::Failed && newer);
+    if (!show)
+        return;
+    BeginCard("update", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel("UPDATE AVAILABLE", col::Accent);
+    char title[160];
+    snprintf(title, sizeof title, "FragmentsVR %s is out  (you have %s)", s.latest.c_str(), Updater::Version());
+    Text(g_fonts.semibold, g_fonts.base * 1.1f, col::Text, title);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+    if (!s.notes.empty() && s.state == Updater::State::Available) {
+        std::string notes = s.notes.size() > 360 ? s.notes.substr(0, 360) + "..." : s.notes;
+        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, notes.c_str());
+    }
+    ImGui::Dummy(ImVec2(0, 6 * S()));
+    if (s.state == Updater::State::Downloading) {
+        char t[64];
+        snprintf(t, sizeof t, "Downloading and checking the installer...  %d%%", (int)(s.progress * 100));
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text, t);
+    } else if (s.state == Updater::State::Ready) {
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Text,
+            "Downloaded and checked. The installer opens on your PC: take the headset off, close SteamVR when it asks, "
+            "and plug the headset in with its cable if you want the Quest app updated too (you can skip that).");
+        ImGui::Dummy(ImVec2(0, 6 * S()));
+        if (GhostButton("Open the installer"))
+            g_updater.LaunchInstaller();
+    } else if (s.state == Updater::State::Failed) {
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Bad, s.error.c_str());
+        ImGui::Dummy(ImVec2(0, 6 * S()));
+        if (GhostButton("Try again"))
+            g_updater.CheckNow();
+    } else {
+        if (GhostButton("Update now"))
+            g_updater.Download();
+        ImGui::SameLine(0, 10 * S());
+        if (!s.pageUrl.empty() && GhostButton("Release notes"))
+            OpenInBrowser(s.pageUrl);
+    }
+    ImGui::PopTextWrapPos();
+    EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+}
+
+static void UpdateRow(float width)
+{
+    const Updater::Snapshot s = g_updater.Get();
+    BeginCard("updaterow", width);
+    CardLabel("UPDATES");
+    std::string status = std::string("FragmentsVR ") + Updater::Version();
+    ImVec4 color = col::Dim;
+    switch (s.state) {
+    case Updater::State::Checking: status += "  \xc2\xb7  checking..."; break;
+    case Updater::State::UpToDate: status += "  \xc2\xb7  up to date"; color = col::Good; break;
+    case Updater::State::Available: case Updater::State::Downloading: case Updater::State::Ready:
+        status += "  \xc2\xb7  " + s.latest + " is available"; color = col::Accent; break;
+    case Updater::State::Failed: status += "  \xc2\xb7  " + s.error; color = col::Warn; break;
+    default: break;
+    }
+    Text(g_fonts.regular, g_fonts.base * 0.9f, color, status.c_str());
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    if (GhostButton("Check for updates"))
+        g_updater.CheckNow();
+    const float buttonH = ImGui::GetItemRectSize().y;
+    ImGui::SameLine(0, 24 * S());
+    bool on = g_updater.AutoCheck();
+    if (LabeledSwitch("##autoupdate", &on, "Check automatically", buttonH))
+        g_updater.SetAutoCheck(on);
+    if (ImGui::IsItemHovered())
+        Hint("Asks GitHub once a day for a newer release. Nothing is installed without your click.");
+    EndCard();
+}
+
+// Body tracking: a small 3D skeleton you can turn by dragging, built from the headset, the
+// controllers and any trackers. Joints SteamVR doesn't report are estimated and drawn grey.
+static void DrawBodyCard(Ui& ui, float width)
+{
+    const float k = S();
+    Ui::BodyView& b = ui.body;
+    ImGui::PushID("body");
+    {
+        const float y = ImGui::GetCursorPosY();
+        Text(g_fonts.bold, g_fonts.base * 1.2f, col::Text, "Body tracking");
+        ImGui::SameLine(0, 14 * k);
+        ImGui::SetCursorPosY(y + 4 * k);
+        char sub[64];
+        snprintf(sub, sizeof(sub), b.trackers.empty() ? "No trackers" : "%d tracker%s", static_cast<int>(b.trackers.size()),
+            b.trackers.size() == 1 ? "" : "s");
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, sub);
+    }
+    ImGui::Dummy(ImVec2(0, 2 * k));
+    const float viewH = 340 * k, listW = std::min(width * 0.34f, 400.0f * k), viewW = width - listW - 24 * k;
+    // view presets
+    {
+        struct P { const char* n; float yaw, pitch; };
+        const P presets[] = { { "Back", 0, 8 }, { "Side", 90, 8 }, { "Front", 180, 8 }, { "Top", 0, 80 } };
+        for (const P& p : presets) {
+            if (GhostButton(p.n, ImVec2(14, 5))) {
+                ui.viewYaw = p.yaw;
+                ui.viewPitch = p.pitch;
+                ui.viewAuto = false;
+            }
+            ImGui::SameLine(0, 8 * k);
+        }
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2 * k);
+        bool a = ui.viewAuto;
+        if (Switch("##auto", &a))
+            ui.viewAuto = a;
+        ImGui::SameLine(0, 10 * k);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * k);
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, "Auto-turn");
+    }
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##view", ImVec2(viewW, viewH));
+    if (ImGui::IsItemActive()) {
+        const ImVec2 d = ImGui::GetIO().MouseDelta;
+        ui.viewYaw += d.x * 0.5f;
+        ui.viewPitch = std::clamp(ui.viewPitch + d.y * 0.4f, -80.0f, 80.0f);
+        ui.viewAuto = false;
+    } else if (ui.viewAuto) {
+        ui.viewYaw += ImGui::GetIO().DeltaTime * 22.0f;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(p0, ImVec2(p0.x + viewW, p0.y + viewH), true);
+    const ImVec2 c(p0.x + viewW * 0.5f, p0.y + viewH * 0.44f);
+    const float scale = viewH * 0.46f; // pixels per metre
+    const float ya = ui.viewYaw * 3.14159265f / 180.0f, pa = ui.viewPitch * 3.14159265f / 180.0f;
+    const float yawH = std::atan2(b.headFwd[0], -b.headFwd[1]);
+    // Body-local coordinates: x to your right, y up, z backward (so forward is -z), origin on the floor under the head.
+    struct Pt { ImVec2 s; float depth, persp; };
+    auto proj = [&](const float* p) {
+        const float x = p[0], y = p[1] - 0.9f, z = p[2];
+        const float xr = x * std::cos(ya) + z * std::sin(ya), zr = -x * std::sin(ya) + z * std::cos(ya);
+        const float yr = y * std::cos(pa) - zr * std::sin(pa), z2 = y * std::sin(pa) + zr * std::cos(pa);
+        const float s = 5.2f / (5.2f + z2); // a little perspective, like the mock
+        return Pt{ ImVec2(c.x + xr * s * scale, c.y - yr * s * scale), z2, s };
+    };
+    auto toLocal = [&](const float* w, float* o) {
+        const float x = w[0] - b.head[0], z = w[2] - b.head[2];
+        o[0] = x * std::cos(yawH) + z * std::sin(yawH);
+        o[1] = w[1];
+        o[2] = -x * std::sin(yawH) + z * std::cos(yawH);
+    };
+    // floor ring + front arrow
+    {
+        ImVec2 ring[40];
+        for (int i = 0; i < 40; ++i) {
+            const float t = i / 40.0f * 6.2831853f, q[3] = { std::cos(t) * 0.5f, 0, std::sin(t) * 0.5f };
+            ring[i] = proj(q).s;
+        }
+        dl->AddPolyline(ring, 40, U32(ImVec4(0.227f, 0.204f, 0.322f, 1)), ImDrawFlags_Closed, 2.0f * k);
+        const float o[3] = { 0, 0, 0 }, f[3] = { 0, 0, -0.5f };
+        const Pt a = proj(o), fp = proj(f);
+        dl->AddLine(a.s, fp.s, U32(col::Accent, 0.8f), 3.0f * k);
+        dl->AddCircleFilled(fp.s, 6 * k, U32(col::Accent));
+        dl->AddText(g_fonts.bold, g_fonts.base * 0.72f, ImVec2(fp.s.x + 10 * k, fp.s.y - 2 * k), U32(col::Accent), "Front");
+    }
+    // The mock's pose in metres (side, up, back), scaled to your height; real positions override it.
+    enum { Head, Neck, SL, SR, EL, ER, HL, HR, Chest, Pelvis, PL, PR, KL, KR, FL, FR, JN };
+    const float def[JN][3] = { { 0, 1.68f, -0.02f }, { 0, 1.50f, 0 }, { -0.19f, 1.46f, 0 }, { 0.19f, 1.46f, 0 }, { -0.26f, 1.18f, -0.06f },
+        { 0.26f, 1.18f, -0.06f }, { -0.27f, 0.92f, -0.18f }, { 0.27f, 0.92f, -0.18f }, { 0, 1.26f, -0.03f }, { 0, 0.96f, 0 },
+        { -0.09f, 0.92f, 0 }, { 0.09f, 0.92f, 0 }, { -0.10f, 0.52f, -0.07f }, { 0.10f, 0.52f, -0.07f }, { -0.11f, 0.06f, 0.04f },
+        { 0.11f, 0.06f, -0.12f } };
+    const float hs = std::max(b.head[1], 1.2f) / 1.68f;
+    float J[JN][3];
+    bool real[JN] = {};
+    for (int i = 0; i < JN; ++i)
+        for (int a = 0; a < 3; ++a)
+            J[i][a] = def[i][a] * (a == 2 ? 1.0f : hs);
+    J[Head][1] = std::max(b.head[1], 1.2f);
+    real[Head] = true;
+    auto find = [&](int role) -> const Ui::BodyView::Tracker* {
+        for (const auto& t : b.trackers)
+            if (t.role == role)
+                return &t;
+        return nullptr;
+    };
+    const auto* hipT = find(0);
+    const auto* lfT = find(1);
+    const auto* rfT = find(2);
+    auto setReal = [&](int j, const float* w) {
+        toLocal(w, J[j]);
+        real[j] = true;
+    };
+    if (hipT) {
+        setReal(Pelvis, hipT->p);
+        for (int s2 : { PL, PR })
+            J[s2][1] = J[Pelvis][1];
+        J[PL][0] = J[Pelvis][0] - 0.09f, J[PR][0] = J[Pelvis][0] + 0.09f;
+        for (int a = 0; a < 3; a += 2) // chest between neck and pelvis
+            J[Chest][a] = J[Neck][a] + (J[Pelvis][a] - J[Neck][a]) * 0.44f;
+        J[Chest][1] = J[Neck][1] + (J[Pelvis][1] - J[Neck][1]) * 0.44f;
+    }
+    if (lfT)
+        setReal(FL, lfT->p);
+    if (rfT)
+        setReal(FR, rfT->p);
+    for (int h2 = 0; h2 < 2; ++h2)
+        if (b.hand[h2])
+            setReal(h2 ? HR : HL, b.handPos[h2]);
+    // knees sit halfway between hip and foot, nudged forward; elbows halfway between shoulder and hand
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const int pl = s2 ? PR : PL, kn = s2 ? KR : KL, ft = s2 ? FR : FL;
+        for (int a = 0; a < 3; ++a)
+            J[kn][a] = (J[pl][a] + J[ft][a]) * 0.5f;
+        J[kn][2] -= 0.07f;
+        const int sh = s2 ? SR : SL, el = s2 ? ER : EL, hd = s2 ? HR : HL;
+        for (int a = 0; a < 3; ++a)
+            J[el][a] = (J[sh][a] + J[hd][a]) * 0.5f;
+        J[el][1] -= 0.04f;
+        J[el][2] += 0.05f;
+        J[el][0] += (s2 ? 0.05f : -0.05f);
+    }
+    const ImVec4 estC(0.42f, 0.40f, 0.56f, 1);
+    static const int bones[][2] = { { Head, Neck }, { Neck, SL }, { Neck, SR }, { SL, EL }, { SR, ER }, { EL, HL }, { ER, HR }, { Neck, Chest },
+        { Chest, Pelvis }, { Pelvis, PL }, { Pelvis, PR }, { PL, KL }, { PR, KR }, { KL, FL }, { KR, FR } };
+    Pt P[JN];
+    for (int i = 0; i < JN; ++i)
+        P[i] = proj(J[i]);
+    for (const auto& bn : bones) {
+        const Pt &a = P[bn[0]], &e = P[bn[1]];
+        const float fade = std::clamp(1.0f - (a.depth + e.depth) / 4.4f, 0.4f, 1.0f);
+        dl->AddLine(a.s, e.s, U32(estC, fade), 5.0f * k * (a.persp + e.persp) * 0.5f);
+    }
+    for (int i : { Neck, SL, SR, EL, ER, Chest, PL, PR, KL, KR }) {
+        const float fade = std::clamp(1.0f - P[i].depth / 2.2f, 0.45f, 1.0f);
+        dl->AddCircleFilled(P[i].s, 6 * k * P[i].persp, U32(estC, fade));
+    }
+    // headset: dark disc, pale rim, a visor bar
+    {
+        const Pt& h = P[Head];
+        const float r = 24 * k * h.persp;
+        dl->AddCircleFilled(h.s, r, U32(col::Bg));
+        dl->AddCircle(h.s, r, U32(ImVec4(0.847f, 0.859f, 0.941f, 1)), 32, 4 * k * h.persp);
+        dl->AddRectFilled(ImVec2(h.s.x - r * 0.75f, h.s.y - r * 0.25f), ImVec2(h.s.x + r * 0.75f, h.s.y + r * 0.33f),
+            U32(ImVec4(0.847f, 0.859f, 0.941f, 1)), r * 0.3f);
+    }
+    // controllers (pink with L / R)
+    for (int i = 0; i < 2; ++i) {
+        const Pt& h = P[i ? HR : HL];
+        const float r = 14 * k * h.persp;
+        dl->AddCircleFilled(h.s, r, U32(b.hand[i] ? col::Accent : estC));
+        dl->AddCircle(h.s, r, U32(ImVec4(0.07f, 0.024f, 0.043f, 1)), 24, 2 * k);
+        ImGui::PushFont(g_fonts.bold, g_fonts.base * 0.62f);
+        const ImVec2 ts = ImGui::CalcTextSize(i ? "R" : "L");
+        ImGui::PopFont();
+        dl->AddText(g_fonts.bold, g_fonts.base * 0.62f, ImVec2(h.s.x - ts.x * 0.5f, h.s.y - ts.y * 0.5f), U32(ImVec4(0.07f, 0.024f, 0.043f, 1)), i ? "R" : "L");
+    }
+    // trackers: dark rounded squares with a coloured outline and a centre dot; selected = pale ring
+    auto drawTracker = [&](int idx, int joint) {
+        const auto& t = b.trackers[idx];
+        const Pt& q = P[joint];
+        const bool low = t.battery >= 0 && t.battery < 0.2f;
+        const ImVec4 tc = low ? col::Warn : col::Good;
+        const float r = 13 * k * q.persp;
+        if (idx == ui.selTracker)
+            dl->AddCircle(q.s, r * 1.9f, U32(col::Text), 32, 3 * k);
+        dl->AddRectFilled(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(col::Bg), 8 * k);
+        dl->AddRect(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(tc), 8 * k, 0, 5 * k * q.persp);
+        dl->AddCircleFilled(q.s, 4 * k, U32(tc));
+    };
+    for (size_t i = 0; i < b.trackers.size(); ++i) {
+        const int role = b.trackers[i].role;
+        if (role >= 0 && role <= 2)
+            drawTracker(static_cast<int>(i), role == 0 ? Pelvis : role == 1 ? FL : FR);
+    }
+    dl->PopClipRect();
+    // legend
+    {
+        float lx = p0.x + 4 * k;
+        const float ly = p0.y + viewH - 4 * k - g_fonts.base * 0.7f;
+        auto key = [&](const ImVec4& cl, const char* text, bool square) {
+            if (square)
+                dl->AddRectFilled(ImVec2(lx, ly + 3 * k), ImVec2(lx + 10 * k, ly + 13 * k), U32(cl), 2 * k);
+            else
+                dl->AddCircleFilled(ImVec2(lx + 5 * k, ly + 8 * k), 5 * k, U32(cl));
+            dl->AddText(g_fonts.regular, g_fonts.base * 0.7f, ImVec2(lx + 16 * k, ly), U32(col::Dim), text);
+            ImGui::PushFont(g_fonts.regular, g_fonts.base * 0.7f);
+            lx += 16 * k + ImGui::CalcTextSize(text).x + 16 * k;
+            ImGui::PopFont();
+        };
+        key(ImVec4(0.847f, 0.859f, 0.941f, 1), "Headset", false);
+        key(col::Accent, "Controllers", false);
+        key(col::Good, "Trackers", true);
+        key(col::Warn, "Low battery", true);
+        key(ImVec4(0.42f, 0.40f, 0.56f, 1), "Estimated", false);
+    }
+    // tracker list
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + viewW + 24 * k, p0.y));
+    ImGui::BeginChild("##trk", ImVec2(listW, viewH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    if (b.trackers.empty()) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + listW);
+        Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim,
+            "No trackers found. Turn on hip or foot trackers in SteamVR and they show up here, so the body above follows you.");
+        ImGui::PopTextWrapPos();
+    }
+    static const char* roleName[] = { "Hip", "Left foot", "Right foot", "Tracker" };
+    for (size_t i = 0; i < b.trackers.size(); ++i) {
+        const auto& t = b.trackers[i];
+        ImGui::PushID(static_cast<int>(i));
+        const ImVec2 rp = ImGui::GetCursorScreenPos();
+        const float rh = 54 * k;
+        if (ImGui::InvisibleButton("##t", ImVec2(listW, rh)))
+            ui.selTracker = ui.selTracker == static_cast<int>(i) ? -1 : static_cast<int>(i);
+        const bool sel = ui.selTracker == static_cast<int>(i);
+        if (sel || ImGui::IsItemHovered())
+            dl->AddRectFilled(rp, ImVec2(rp.x + listW, rp.y + rh), U32(ImVec4(1, 1, 1, sel ? 0.10f : 0.05f)), 10 * k);
+        const bool low = t.battery >= 0 && t.battery < 0.2f;
+        dl->AddRectFilled(ImVec2(rp.x + 10 * k, rp.y + rh * 0.5f - 7 * k), ImVec2(rp.x + 24 * k, rp.y + rh * 0.5f + 7 * k),
+            U32(low ? col::Warn : col::Good), 3 * k);
+        dl->AddText(g_fonts.semibold, g_fonts.base * 0.95f, ImVec2(rp.x + 36 * k, rp.y + 6 * k), U32(col::Text), roleName[std::clamp(t.role, 0, 3)]);
+        {
+            const char* st = low ? "Low battery" : sel ? "Ringed in the figure" : "Tap to find it";
+            dl->AddText(g_fonts.regular, g_fonts.base * 0.75f, ImVec2(rp.x + 36 * k + 150 * k, rp.y + 10 * k), U32(low ? col::Warn : col::Dim), st);
+        }
+        if (t.battery >= 0) {
+            const float bx = rp.x + 36 * k, by = rp.y + 34 * k, bw = listW - 100 * k;
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + 8 * k), U32(col::Track), 4 * k);
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw * std::clamp(t.battery, 0.0f, 1.0f), by + 8 * k), U32(low ? col::Warn : col::Good), 4 * k);
+            char pc[16];
+            snprintf(pc, sizeof(pc), "%.0f%%", t.battery * 100);
+            dl->AddText(g_fonts.semibold, g_fonts.base * 0.8f, ImVec2(bx + bw + 10 * k, by - 6 * k), U32(low ? col::Warn : col::Dim), pc);
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + viewH));
+    ImGui::Dummy(ImVec2(0, 6 * k));
+    Text(g_fonts.regular, g_fonts.base * 0.82f, col::Dim, "Drag to turn the view. Grey joints are estimated from your headset and controllers.");
+    ImGui::PopID();
+}
+
+void DrawOverview(DriverLink& link, Ui& ui, float width)
+{
+    const float gap = 16 * S();
+    const float cardW = (width - gap * 2) / 3;
+    char v[64];
+    UpdateIssues(link, ui);
+    HeroCard(link, width);
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    UpdateCard(width);
+    if (!ui.issues.empty()) { // problems go where they're seen first
+        TroubleshootCard(link, ui, width);
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+    }
+
+    const bool streaming = link.StatB("streaming");
+    const float fps = link.StatF("sendFps");
+    snprintf(v, sizeof(v), "%.0f", streaming ? fps : 0.0f);
+    StatCard("fps", "FRAME RATE", v, "fps", !streaming ? col::Line : fps >= 85 ? col::Good : fps >= 60 ? col::Warn : col::Bad, cardW,
+        &ui.history["sendFps"]);
+    ImGui::SameLine(0, gap);
+    snprintf(v, sizeof(v), "%.0f", streaming ? link.StatF("mbps") : 0.0f);
+    const bool autoLowered = link.StatB("autoBitrate") && link.StatF("bitrateTargetMbps") > 0 &&
+                             link.StatF("bitrateTargetMbps") + 0.5f < link.StatF("bitrateMaxMbps");
+    char rateLabel[48];
+    snprintf(rateLabel, sizeof(rateLabel), autoLowered ? "BITRATE  \xc2\xb7  AUTO %.0f" : "BITRATE", link.StatF("bitrateTargetMbps"));
+    StatCard("mbps", rateLabel, v, "Mbps", streaming ? (autoLowered ? col::Warn : col::Accent) : col::Line, cardW, &ui.history["mbps"]);
+    ImGui::SameLine(0, gap);
+    const float enc = link.StatF("encodeMs");
+    snprintf(v, sizeof(v), "%.1f", enc);
+    StatCard("enc", "ENCODE TIME", v, "ms", enc <= 0 ? col::Line : enc < 9 ? col::Good : enc < 11 ? col::Warn : col::Bad, cardW,
+        &ui.history["encodeMs"]);
+
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    snprintf(v, sizeof(v), "%.0f", link.StatF("trackingHz"));
+    StatCard("trk", "HEAD TRACKING", v, "Hz", link.StatF("trackingHz") > 60 ? col::Accent : col::Line, cardW, &ui.history["trackingHz"]);
+    ImGui::SameLine(0, gap);
+    DualCard("aud", "AUDIO", "Game sound", link.StatB("gameAudio"), "Mic", link.StatB("mic"), "live", "quiet", cardW);
+    if (HasFaceEyes(link)) {
+        ImGui::SameLine(0, gap);
+        DualCard("face", "FACE & EYES", "Eyes", link.StatB("eyes"), "Face", link.StatB("face"), "tracking", "off", cardW);
+    }
+
+    ImGui::Dummy(ImVec2(0, 8 * S()));
+    if (GhostButton("Open VR View")) {
+        // Same exe in VR View mode (SteamVR's own VR View stays black with our headset).
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --vrview";
+        STARTUPINFOW si{ sizeof(si) };
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    if (ImGui::IsItemHovered())
+        Hint("A desktop window showing what you see, for recording or for people watching.");
+    // CPU / RAM / GPU / VRAM chips, right-aligned on the same row. Click one for what it's made of.
+    if (ui.system().valid) {
+        const SystemSnapshot& sys = ui.system();
+        const ImVec2 bMin = ImGui::GetItemRectMin(), bMax = ImGui::GetItemRectMax();
+        const float rightX = ImGui::GetWindowPos().x + ImGui::GetCursorStartPos().x + width;
+        char vals[4][32];
+        snprintf(vals[0], 32, sys.cpu >= 0 ? "%.0f%%" : "...", sys.cpu);
+        snprintf(vals[1], 32, "%.1f / %.0f GB", sys.ramUsedMb / 1024.0f, sys.ramTotalMb / 1024.0f);
+        snprintf(vals[2], 32, sys.gpu >= 0 ? "%.0f%%" : "...", sys.gpu);
+        snprintf(vals[3], 32, "%.1f / %.0f GB", sys.vramUsedMb / 1024.0f, std::round(sys.vramTotalMb / 1024.0f));
+        const float fill[4] = { sys.cpu / 100.0f, sys.ramTotalMb > 0 ? sys.ramUsedMb / sys.ramTotalMb : 0,
+            sys.gpu / 100.0f, sys.vramTotalMb > 0 ? sys.vramUsedMb / sys.vramTotalMb : 0 };
+        const char* labels[4] = { "CPU", "RAM", "GPU", "VRAM" };
+        const float chipGap = 10 * S(), h = bMax.y - bMin.y;
+        float widths[4], total = 0;
+        for (int i = 0; i < 4; ++i) {
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.85f);
+            widths[i] = ImGui::CalcTextSize(vals[i]).x;
+            ImGui::PopFont();
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.68f);
+            widths[i] += ImGui::CalcTextSize(labels[i]).x + 3 * 12 * S();
+            ImGui::PopFont();
+            total += widths[i] + (i ? chipGap : 0);
+        }
+        float x = rightX - total;
+        for (int i = 0; i < 4; ++i) {
+            ImGui::SetCursorScreenPos(ImVec2(x, bMin.y));
+            if (ResourceChip(labels[i], vals[i], std::clamp(fill[i], 0.0f, 1.0f), ImVec2(widths[i], h)))
+                ui.breakdown = i;
+            x += widths[i] + chipGap;
+        }
+    }
+
+    ImGui::Dummy(ImVec2(0, 16 * S()));
+    DrawBodyCard(ui, width);
+    if (ui.issues.empty()) {
+        ImGui::Dummy(ImVec2(0, 8 * S()));
+        TroubleshootCard(link, ui, width);
+    }
+    ImGui::Dummy(ImVec2(0, 8 * S()));
+    UpdateRow(width);
+}
+
+} // namespace panel
