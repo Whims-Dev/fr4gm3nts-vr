@@ -253,18 +253,24 @@ static void HeroCard(DriverLink& link, float width)
 }
 
 
-// Looks at the live stats for common problems and says, in plain words, what's going on.
 // The installed setup wizard (<install>\uninstall.exe, three folders up from this exe) on just its
-// Your Quest page: puts the installed APK on a headset over USB.
-static void LaunchQuestInstall()
+// Your Quest page: puts the installed APK on a headset over USB. (Also from the desktop notice.)
+static void RunInstalledSetup(const wchar_t* args)
 {
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
     const std::filesystem::path setup = std::filesystem::path(buf).parent_path().parent_path().parent_path().parent_path() / L"uninstall.exe";
     if (std::filesystem::exists(setup))
-        ShellExecuteW(nullptr, L"open", setup.c_str(), L"/quest", setup.parent_path().c_str(), SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", setup.c_str(), args, setup.parent_path().c_str(), SW_SHOWNORMAL);
 }
 
+void LaunchQuestInstall() { RunInstalledSetup(L"/quest"); }
+
+// Steam's virtual audio devices, added by the installed setup (asks Windows for administrator
+// permission on the PC's screen). The driver picks them up by itself once they're there.
+static void LaunchSteamAudioInstall() { RunInstalledSetup(L"/steam-audio"); }
+
+// Looks at the live stats for common problems and says, in plain words, what's going on.
 static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link, Ui& ui)
 {
     std::vector<std::pair<std::string, Issue>> out;
@@ -273,19 +279,30 @@ static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link,
     const SystemSnapshot& sys = ui.system();
 
     // A Quest app of another protocol version is looking for this PC (driver: discovery probes).
+    // With a headset connected it's a second one: say so, and keep checking the connected one.
+    const bool other = link.StatB("connected");
     if (link.StatB("questAppNeedsUsb")) {
-        snprintf(t, sizeof(t), "Your Quest has an older FragmentsVR app");
+        snprintf(t, sizeof(t), other ? "Another Quest has an older FragmentsVR app" : "Your Quest has an older FragmentsVR app");
         snprintf(d, sizeof(d), "This version of FragmentsVR can't stream to it, and it is too old to update itself. Plug the Quest into "
                                "this PC with a USB cable, put it on, and install the new app below. After this one time, it updates "
                                "itself over Wi-Fi.");
         add("0quest", col::Warn, 5);
-        return out;
-    }
-    if (link.StatB("questAppNewer")) {
-        snprintf(t, sizeof(t), "Your Quest's FragmentsVR app is newer than this PC's");
+        if (!other)
+            return out;
+    } else if (link.StatB("questAppNewer")) {
+        snprintf(t, sizeof(t), other ? "Another Quest's FragmentsVR app is newer than this PC's" : "Your Quest's FragmentsVR app is newer than this PC's");
         snprintf(d, sizeof(d), "Update FragmentsVR on this PC (Check for updates, at the bottom of this page), then it connects.");
         add("0quest", col::Warn);
-        return out;
+        if (!other)
+            return out;
+    }
+    // Steam's virtual mic is missing (driver: micDevice; older drivers don't say).
+    if (link.Stat("micDevice") == "0") {
+        snprintf(t, sizeof(t), "No headset mic on this PC yet");
+        snprintf(d, sizeof(d), "FragmentsVR passes your mic to games through Steam's virtual microphone, which isn't on this PC. Add it "
+                               "(Windows asks for permission on the PC's screen, once).%s",
+            link.Stat("gameSource") == "2" ? " Until then game sound also plays on this PC's speakers." : "");
+        add("1audio", col::Warn, 6);
     }
     if (!link.StatB("connected")) {
         snprintf(t, sizeof(t), "Headset not connected");
@@ -410,7 +427,7 @@ static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
         ImGui::Dummy(ImVec2(0, 2 * S()));
         const char* label = is.action == 1 ? "Run the connection test" : is.action == 2 ? "Turn on auto bitrate"
                           : is.action == 3 ? "Show what's using VRAM" : is.action == 4 ? "Show what's using the GPU"
-                          : is.action == 5 ? "Install on my Quest" : nullptr;
+                          : is.action == 5 ? "Install on my Quest" : is.action == 6 ? "Add the audio devices" : nullptr;
         if (is.action == 1 && static_cast<int>(link.StatF("tuneState")) == 1) {
             TuneProgress(link, inner - 20 * S()); // the test this button started (the result shows as a note at the bottom when done)
         } else if (label && current) {
@@ -423,6 +440,8 @@ static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
                     ApplyValues(link, ui, { { "autoBitrate", 1.0f } }, "Turned on auto bitrate");
                 } else if (is.action == 5) {
                     LaunchQuestInstall();
+                } else if (is.action == 6) {
+                    LaunchSteamAudioInstall();
                 } else {
                     ui.breakdown = is.action == 3 ? 3 : 2;
                 }
@@ -710,14 +729,27 @@ static void DrawBodyCard(Ui& ui, float width)
                 return &t;
         return nullptr;
     };
-    const auto* hipT = find(0);
-    const auto* lfT = find(1);
-    const auto* rfT = find(2);
+    // The joint each tracker role stands for.
+    auto jointOf = [](int role) {
+        switch (role) {
+        case Ui::Hip: return static_cast<int>(Pelvis);
+        case Ui::LeftFoot: return static_cast<int>(FL);
+        case Ui::RightFoot: return static_cast<int>(FR);
+        case Ui::Chest: return static_cast<int>(Chest);
+        case Ui::LeftKnee: return static_cast<int>(KL);
+        case Ui::RightKnee: return static_cast<int>(KR);
+        case Ui::LeftElbow: return static_cast<int>(EL);
+        case Ui::RightElbow: return static_cast<int>(ER);
+        case Ui::LeftShoulder: return static_cast<int>(SL);
+        case Ui::RightShoulder: return static_cast<int>(SR);
+        default: return -1;
+        }
+    };
     auto setReal = [&](int j, const float* w) {
         toLocal(w, J[j]);
         real[j] = true;
     };
-    if (hipT) {
+    if (const auto* hipT = find(Ui::Hip)) {
         setReal(Pelvis, hipT->p);
         for (int s2 : { PL, PR })
             J[s2][1] = J[Pelvis][1];
@@ -726,25 +758,30 @@ static void DrawBodyCard(Ui& ui, float width)
             J[Chest][a] = J[Neck][a] + (J[Pelvis][a] - J[Neck][a]) * 0.44f;
         J[Chest][1] = J[Neck][1] + (J[Pelvis][1] - J[Neck][1]) * 0.44f;
     }
-    if (lfT)
-        setReal(FL, lfT->p);
-    if (rfT)
-        setReal(FR, rfT->p);
+    for (int r = 0; r < Ui::RoleCount; ++r)
+        if (const int j = jointOf(r); j >= 0 && j != Pelvis)
+            if (const auto* t = find(r))
+                setReal(j, t->p);
     for (int h2 = 0; h2 < 2; ++h2)
         if (b.hand[h2])
             setReal(h2 ? HR : HL, b.handPos[h2]);
-    // knees sit halfway between hip and foot, nudged forward; elbows halfway between shoulder and hand
+    // Untracked knees sit halfway between hip and foot, nudged forward; elbows halfway between
+    // shoulder and hand.
     for (int s2 = 0; s2 < 2; ++s2) {
         const int pl = s2 ? PR : PL, kn = s2 ? KR : KL, ft = s2 ? FR : FL;
-        for (int a = 0; a < 3; ++a)
-            J[kn][a] = (J[pl][a] + J[ft][a]) * 0.5f;
-        J[kn][2] -= 0.07f;
+        if (!real[kn]) {
+            for (int a = 0; a < 3; ++a)
+                J[kn][a] = (J[pl][a] + J[ft][a]) * 0.5f;
+            J[kn][2] -= 0.07f;
+        }
         const int sh = s2 ? SR : SL, el = s2 ? ER : EL, hd = s2 ? HR : HL;
-        for (int a = 0; a < 3; ++a)
-            J[el][a] = (J[sh][a] + J[hd][a]) * 0.5f;
-        J[el][1] -= 0.04f;
-        J[el][2] += 0.05f;
-        J[el][0] += (s2 ? 0.05f : -0.05f);
+        if (!real[el]) {
+            for (int a = 0; a < 3; ++a)
+                J[el][a] = (J[sh][a] + J[hd][a]) * 0.5f;
+            J[el][1] -= 0.04f;
+            J[el][2] += 0.05f;
+            J[el][0] += (s2 ? 0.05f : -0.05f);
+        }
     }
     const ImVec4 estC(0.42f, 0.40f, 0.56f, 1);
     static const int bones[][2] = { { Head, Neck }, { Neck, SL }, { Neck, SR }, { SL, EL }, { SR, ER }, { EL, HL }, { ER, HR }, { Neck, Chest },
@@ -795,9 +832,8 @@ static void DrawBodyCard(Ui& ui, float width)
         dl->AddCircleFilled(q.s, 4 * k, U32(tc));
     };
     for (size_t i = 0; i < b.trackers.size(); ++i) {
-        const int role = b.trackers[i].role;
-        if (role >= 0 && role <= 2)
-            drawTracker(static_cast<int>(i), role == 0 ? Pelvis : role == 1 ? FL : FR);
+        if (const int j = jointOf(b.trackers[i].role); j >= 0)
+            drawTracker(static_cast<int>(i), j);
     }
     dl->PopClipRect();
     // legend
@@ -826,15 +862,17 @@ static void DrawBodyCard(Ui& ui, float width)
     if (b.trackers.empty()) {
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + listW);
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim,
-            "No trackers found. Turn on hip or foot trackers in SteamVR and they show up here, so the body above follows you.");
+            "No trackers found. Turn on body trackers (SlimeVR, Vive...) and they show up here, so the body above follows you.");
         ImGui::PopTextWrapPos();
     }
-    static const char* roleName[] = { "Hip", "Left foot", "Right foot", "Tracker" };
+    static const char* roleName[Ui::RoleCount] = { "Hip", "Left foot", "Right foot", "Tracker", "Chest", "Left knee", "Right knee",
+        "Left elbow", "Right elbow", "Left shoulder", "Right shoulder" };
     for (size_t i = 0; i < b.trackers.size(); ++i) {
         const auto& t = b.trackers[i];
         ImGui::PushID(static_cast<int>(i));
         const ImVec2 rp = ImGui::GetCursorScreenPos();
-        const float rh = 54 * k;
+        // Rows shrink to fit (up to eleven trackers); the battery bar sits at the row's bottom.
+        const float rh = std::min(54 * k, viewH / static_cast<float>(b.trackers.size()));
         if (ImGui::InvisibleButton("##t", ImVec2(listW, rh)))
             ui.selTracker = ui.selTracker == static_cast<int>(i) ? -1 : static_cast<int>(i);
         const bool sel = ui.selTracker == static_cast<int>(i);
@@ -843,13 +881,18 @@ static void DrawBodyCard(Ui& ui, float width)
         const bool low = t.battery >= 0 && t.battery < 0.2f;
         dl->AddRectFilled(ImVec2(rp.x + 10 * k, rp.y + rh * 0.5f - 7 * k), ImVec2(rp.x + 24 * k, rp.y + rh * 0.5f + 7 * k),
             U32(low ? col::Warn : col::Good), 3 * k);
-        dl->AddText(g_fonts.semibold, g_fonts.base * 0.95f, ImVec2(rp.x + 36 * k, rp.y + 6 * k), U32(col::Text), roleName[std::clamp(t.role, 0, 3)]);
+        const char* name = roleName[std::clamp(t.role, 0, Ui::RoleCount - 1)];
+        dl->AddText(g_fonts.semibold, g_fonts.base * 0.95f, ImVec2(rp.x + 36 * k, rp.y + 6 * k), U32(col::Text), name);
         {
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.95f);
+            const float nameW = ImGui::CalcTextSize(name).x;
+            ImGui::PopFont();
             const char* st = low ? "Low battery" : sel ? "Ringed in the figure" : "Tap to find it";
-            dl->AddText(g_fonts.regular, g_fonts.base * 0.75f, ImVec2(rp.x + 36 * k + 150 * k, rp.y + 10 * k), U32(low ? col::Warn : col::Dim), st);
+            dl->AddText(g_fonts.regular, g_fonts.base * 0.75f, ImVec2(rp.x + 36 * k + std::max(150 * k, nameW + 16 * k), rp.y + 10 * k),
+                U32(low ? col::Warn : col::Dim), st);
         }
         if (t.battery >= 0) {
-            const float bx = rp.x + 36 * k, by = rp.y + 34 * k, bw = listW - 100 * k;
+            const float bx = rp.x + 36 * k, by = rp.y + rh - 20 * k, bw = listW - 100 * k;
             dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + 8 * k), U32(col::Track), 4 * k);
             dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw * std::clamp(t.battery, 0.0f, 1.0f), by + 8 * k), U32(low ? col::Warn : col::Good), 4 * k);
             char pc[16];

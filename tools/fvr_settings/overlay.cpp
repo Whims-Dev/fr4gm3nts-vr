@@ -1,6 +1,7 @@
 // SteamVR mode: the dashboard tab, the wrist display and card overlays, pointers and input (RunOverlay).
 
 #include "panel.h"
+#include "notify.h"
 
 namespace panel {
 
@@ -187,6 +188,45 @@ static std::vector<Ui::Battery> ReadBatteries()
 
 // ---------------------------------------------------------------- SteamVR dashboard tab
 
+// A body tracker's role from its SteamVR names: "vive_tracker_left_knee", "human://LEFT_KNEE",
+// "TrackerRole_Waist"... Compared without case, spaces or underscores. Thigh and upper-leg
+// trackers report as knees (SteamVR has no thigh role), upper arms as shoulders.
+static int TrackerRoleFromName(const std::string& names)
+{
+    std::string n;
+    for (const char ch : names)
+        if (std::isalnum(static_cast<unsigned char>(ch)))
+            n += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    auto has = [&](std::initializer_list<const char*> words) {
+        for (const char* w : words)
+            if (n.find(w) != std::string::npos)
+                return true;
+        return false;
+    };
+    for (int side = 0; side < 2; ++side) {
+        const std::string s = side ? "right" : "left";
+        auto sided = [&](std::initializer_list<const char*> parts) {
+            for (const char* p : parts)
+                if (n.find(s + p) != std::string::npos)
+                    return true;
+            return false;
+        };
+        if (sided({ "foot", "ankle", "lowerleg", "calf", "shin" }))
+            return side ? Ui::RightFoot : Ui::LeftFoot;
+        if (sided({ "knee", "thigh", "upperleg" }))
+            return side ? Ui::RightKnee : Ui::LeftKnee;
+        if (sided({ "elbow", "lowerarm", "forearm" }))
+            return side ? Ui::RightElbow : Ui::LeftElbow;
+        if (sided({ "shoulder", "upperarm" }))
+            return side ? Ui::RightShoulder : Ui::LeftShoulder;
+    }
+    if (has({ "waist", "hip", "pelvis" }))
+        return Ui::Hip;
+    if (has({ "chest", "spine", "torso" }))
+        return Ui::Chest;
+    return Ui::Unknown;
+}
+
 int RunOverlay()
 {
     g_cardFx = true;
@@ -328,6 +368,9 @@ int RunOverlay()
 
     DriverLink link;
     link.Start();
+    // Problems nobody in VR can see (the only headset can't connect): a Windows notification.
+    notify::Start();
+    auto lastNotice = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     auto last = std::chrono::steady_clock::now();
     auto lastInput = last - std::chrono::seconds(10);
     bool running = true, wasVisible = false, drawnOnce = false;
@@ -338,6 +381,15 @@ int RunOverlay()
                 vr::VRSystem()->AcknowledgeQuit_Exiting();
                 running = false;
             }
+        }
+        if (std::chrono::steady_clock::now() - lastNotice > std::chrono::seconds(2)) {
+            lastNotice = std::chrono::steady_clock::now();
+            char reply[128] = {};
+            if (vr::IVRDebug* debug = vr::VRDebug())
+                debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "questapp", reply, sizeof(reply));
+            notify::Update(std::strstr(reply, "questAppNeedsUsb=1") ? notify::Kind::OldQuestApp
+                           : std::strstr(reply, "questAppNewer=1")  ? notify::Kind::NewerQuestApp
+                                                                     : notify::Kind::None);
         }
         bool hadInput = false;
         while (vr::VROverlay()->PollNextOverlayEvent(overlay, &ev, sizeof(ev))) {
@@ -476,22 +528,19 @@ int RunOverlay()
                         Ui::BodyView::Tracker t;
                         for (int a = 0; a < 3; ++a)
                             t.p[a] = st[d].mDeviceToAbsoluteTracking.m[a][3];
-                        char kind[128] = {};
                         vr::ETrackedPropertyError err = vr::TrackedProp_Success;
-                        sys->GetStringTrackedDeviceProperty(d, vr::Prop_ControllerType_String, kind, sizeof(kind), &err);
-                        std::string ks = kind;
-                        std::transform(ks.begin(), ks.end(), ks.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-                        if (ks.find("waist") != std::string::npos || ks.find("hip") != std::string::npos)
-                            t.role = 0;
-                        else if (ks.find("left_foot") != std::string::npos || ks.find("leftfoot") != std::string::npos)
-                            t.role = 1;
-                        else if (ks.find("right_foot") != std::string::npos || ks.find("rightfoot") != std::string::npos)
-                            t.role = 2;
-                        else { // guess from where it is
-                            const float rel = t.p[1] / std::max(b.head[1], 1.0f);
-                            const float side = (t.p[0] - b.head[0]) * E.m[0][0] + (t.p[2] - b.head[2]) * E.m[2][0];
-                            t.role = rel > 0.4f && rel < 0.75f ? 0 : rel <= 0.4f ? (side < 0 ? 1 : 2) : 3;
+                        // The role is in its controller type (Vive trackers: "vive_tracker_left_knee", set in
+                        // SteamVR's Manage Trackers) or its serial (SlimeVR: "human://LEFT_KNEE").
+                        std::string names;
+                        for (vr::ETrackedDeviceProperty prop : { vr::Prop_ControllerType_String, vr::Prop_SerialNumber_String }) {
+                            char s[128] = {};
+                            sys->GetStringTrackedDeviceProperty(d, prop, s, sizeof(s), &err);
+                            names += s;
+                            names += ' ';
                         }
+                        // No guessing from where it is: a kick puts a foot at hip height and the
+                        // figure mixes up limbs. Without a role it's listed, not placed.
+                        t.role = TrackerRoleFromName(names);
                         if (sys->GetBoolTrackedDeviceProperty(d, vr::Prop_DeviceProvidesBatteryStatus_Bool, &err))
                             t.battery = std::clamp(sys->GetFloatTrackedDeviceProperty(d, vr::Prop_DeviceBatteryPercentage_Float, &err), 0.0f, 1.0f);
                         b.trackers.push_back(std::move(t));
@@ -1300,6 +1349,7 @@ int RunOverlay()
         Sleep(11);
     }
 
+    notify::Stop();
     link.Stop();
     ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();

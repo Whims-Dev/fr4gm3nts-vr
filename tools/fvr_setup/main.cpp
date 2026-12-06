@@ -30,6 +30,10 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <setupapi.h>
+#include <newdev.h>
+#include <softpub.h>
+#include <wintrust.h>
 #include <tlhelp32.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -338,6 +342,7 @@ struct App
     bool removeSettings = false, removeAddons = false, confirmed = false;
     bool uninstallMode = false, skipReg = false, shotMode = false, dryRun = false;
     bool questOnly = false; // /quest: only the Your Quest page, with the installed APK (from the panel)
+    bool updateMode = false; // /update: the panel's one-click update (no prompts)
     fs::path dir;
     fs::path runtime;
     Payload payload;
@@ -351,6 +356,7 @@ struct App
     std::atomic<float> filesPct{ 0 };
     std::mutex mutex;
     std::string filesError;
+    std::string audioResult; // InstallSteamAudio's message, shown under the install progress
     Quest quest;
     bool closeAfterUninstall = false;
     bool adbUsed = false;
@@ -396,6 +402,238 @@ int WifiChannel()
     return 0;
 }
 
+// ---------------------------------------------------------------- Steam's virtual audio devices
+// The driver sends game sound to the headset and plays the headset mic through two virtual audio
+// devices that come with Steam: "Steam Streaming Speakers" and "Steam Streaming Microphone". Steam
+// only adds them the first time something streams from the PC (Remote Play, Steam Link), so many
+// PCs don't have them. Steam keeps them in <Steam>\bin\drivers.exe, a zip archive signed by Valve
+// whose drivers are signed by Microsoft: this unpacks the two from the PC's own Steam (with
+// Windows' tar) and adds them the way Steam does, as root-enumerated devices.
+
+const GUID kMediaClass = { 0x4d36e96c, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+const GUID kVerifyV2 = { 0xaac56b, 0xcd44, 0x11d0, { 0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee } }; // WINTRUST_ACTION_GENERIC_VERIFY_V2
+
+struct SteamAudioDevice
+{
+    const wchar_t* hardwareId;
+    const wchar_t* file; // in drivers/Windows10/x64/ (.inf, .sys; the .cat is lower case)
+};
+const SteamAudioDevice kSteamAudio[] = { { L"ROOT\\SteamStreamingSpeakers", L"SteamStreamingSpeakers" },
+    { L"ROOT\\SteamStreamingMicrophone", L"SteamStreamingMicrophone" } };
+
+bool DevicePresent(const wchar_t* hardwareId)
+{
+    HDEVINFO set = SetupDiGetClassDevsW(&kMediaClass, nullptr, nullptr, DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE)
+        return false;
+    bool found = false;
+    SP_DEVINFO_DATA info{ sizeof(info) };
+    for (DWORD i = 0; !found && SetupDiEnumDeviceInfo(set, i, &info); ++i) {
+        wchar_t ids[1024] = {};
+        if (!SetupDiGetDeviceRegistryPropertyW(set, &info, SPDRP_HARDWAREID, nullptr, reinterpret_cast<BYTE*>(ids), sizeof(ids) - 4, nullptr))
+            continue;
+        for (const wchar_t* p = ids; *p; p += wcslen(p) + 1)
+            if (_wcsicmp(p, hardwareId) == 0)
+                found = true;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
+}
+
+bool SteamAudioPresent()
+{
+    return std::all_of(std::begin(kSteamAudio), std::end(kSteamAudio), [](const SteamAudioDevice& d) { return DevicePresent(d.hardwareId); });
+}
+
+// <Steam>\bin\drivers.exe, if Steam is installed.
+fs::path SteamDriversArchive()
+{
+    wchar_t path[MAX_PATH] = {};
+    DWORD size = sizeof(path);
+    fs::path steam;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, path, &size) == ERROR_SUCCESS)
+        steam = path;
+    size = sizeof(path);
+    if (steam.empty() &&
+        RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath", RRF_RT_REG_SZ, nullptr, path, &size) == ERROR_SUCCESS)
+        steam = path;
+    std::error_code ec;
+    const fs::path archive = steam.make_preferred() / L"bin" / L"drivers.exe";
+    return !steam.empty() && fs::is_regular_file(archive, ec) ? archive : fs::path();
+}
+
+bool SignatureValid(const fs::path& file)
+{
+    WINTRUST_FILE_INFO fi{ sizeof(fi) };
+    fi.pcwszFilePath = file.c_str();
+    WINTRUST_DATA wd{ sizeof(wd) };
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    GUID action = kVerifyV2;
+    const LONG r = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
+    return r == ERROR_SUCCESS;
+}
+
+// Adds whichever of the two devices is missing. Returns what to tell the user ("" = nothing to say).
+std::string InstallSteamAudio()
+{
+    if (SteamAudioPresent())
+        return {};
+    const fs::path archive = SteamDriversArchive();
+    if (archive.empty())
+        return "Steam's audio devices are missing and Steam's driver files weren't found: no headset mic.";
+    if (!SignatureValid(archive))
+        return "Steam's audio devices are missing and Steam's driver files aren't signed as expected: no headset mic.";
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    const fs::path dir = fs::path(tmp) / L"FragmentsVR-steam-audio";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring cmd = L"\"" + (fs::path(sys) / L"tar.exe").wstring() + L"\" -xf \"" + archive.wstring() + L"\" -C \"" + dir.wstring() + L"\"";
+    for (const auto& d : kSteamAudio) {
+        const std::wstring lower = [&] {
+            std::wstring s = d.file;
+            std::transform(s.begin(), s.end(), s.begin(), ::towlower);
+            return s;
+        }();
+        for (const std::wstring& f : { std::wstring(d.file) + L".inf", std::wstring(d.file) + L".sys", lower + L".cat" })
+            cmd += L" drivers/Windows10/x64/" + f;
+    }
+    std::string out;
+    if (RunProcess(cmd, &out, 30000) != 0) {
+        fs::remove_all(dir, ec);
+        return "Couldn't unpack Steam's audio drivers: no headset mic.";
+    }
+    const fs::path drivers = dir / L"drivers" / L"Windows10" / L"x64";
+    std::string result;
+    for (const auto& d : kSteamAudio) {
+        if (DevicePresent(d.hardwareId))
+            continue;
+        const fs::path inf = drivers / (std::wstring(d.file) + L".inf");
+        // A root device with this hardware ID, then its driver (what "devcon install" does).
+        bool ok = false;
+        HDEVINFO set = SetupDiCreateDeviceInfoList(&kMediaClass, nullptr);
+        if (set != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA info{ sizeof(info) };
+            std::wstring ids = std::wstring(d.hardwareId) + L'\0' + L'\0';
+            BOOL reboot = FALSE;
+            ok = SetupDiCreateDeviceInfoW(set, L"MEDIA", &kMediaClass, nullptr, nullptr, DICD_GENERATE_ID, &info) &&
+                 SetupDiSetDeviceRegistryPropertyW(set, &info, SPDRP_HARDWAREID, reinterpret_cast<const BYTE*>(ids.c_str()),
+                     static_cast<DWORD>(ids.size() * sizeof(wchar_t))) &&
+                 SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &info) &&
+                 UpdateDriverForPlugAndPlayDevicesW(nullptr, d.hardwareId, inf.c_str(), INSTALLFLAG_FORCE, &reboot);
+            if (!ok) { // don't leave a device without a driver behind
+                const DWORD err = GetLastError();
+                SetupDiCallClassInstaller(DIF_REMOVE, set, &info);
+                SetLastError(err);
+            }
+            SetupDiDestroyDeviceInfoList(set);
+        }
+        if (!ok) {
+            char b[160];
+            snprintf(b, sizeof b, "Couldn't add %ls (error %lu).", d.file, GetLastError());
+            result += result.empty() ? b : std::string(" ") + b;
+        }
+    }
+    fs::remove_all(dir, ec);
+    return result.empty() ? "Added Steam's audio devices for headset sound and mic." : result;
+}
+
+bool Elevated()
+{
+    HANDLE token = nullptr;
+    TOKEN_ELEVATION e{};
+    DWORD size = 0;
+    const bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+                    GetTokenInformation(token, TokenElevation, &e, sizeof(e), &size) && e.TokenIsElevated;
+    if (token)
+        CloseHandle(token);
+    return ok;
+}
+
+fs::path SteamAudioResultFile()
+{
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    return fs::path(tmp) / L"FragmentsVR-steam-audio.txt";
+}
+
+fs::path SelfPath();
+
+// Adding drivers needs administrator rights; the installer runs as the user. So this runs itself
+// with /steam-audio as administrator (one UAC prompt) and reads what it says.
+std::string InstallSteamAudioElevated(bool wait = true)
+{
+    if (SteamAudioPresent())
+        return {};
+    if (Elevated())
+        return InstallSteamAudio();
+    std::error_code ec;
+    fs::remove(SteamAudioResultFile(), ec);
+    const std::wstring exe = SelfPath().wstring();
+    SHELLEXECUTEINFOW sei{ sizeof(sei) };
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe.c_str();
+    sei.lpParameters = L"/steam-audio";
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess)
+        return "Steam's audio devices weren't added (administrator permission was declined): no headset mic.";
+    if (!wait) { // the one-click update: the prompt waits on the PC's screen, SteamVR starts meanwhile
+        CloseHandle(sei.hProcess);
+        return {};
+    }
+    WaitForSingleObject(sei.hProcess, 120000);
+    CloseHandle(sei.hProcess);
+    std::ifstream in(SteamAudioResultFile());
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    fs::remove(SteamAudioResultFile(), ec);
+    if (text.empty()) // an administrator account of someone else has its own temp folder
+        text = SteamAudioPresent() ? "Added Steam's audio devices for headset sound and mic." : "Steam's audio devices weren't added: no headset mic.";
+    return text;
+}
+
+// /steam-audio-check: what InstallSteamAudio would do, without installing (a test, writes the
+// result file).
+std::string CheckSteamAudio()
+{
+    std::string r;
+    for (const auto& d : kSteamAudio)
+        r += Narrow(d.hardwareId) + (DevicePresent(d.hardwareId) ? ": present\n" : ": missing\n");
+    const fs::path archive = SteamDriversArchive();
+    r += "archive: " + (archive.empty() ? std::string("not found") : Narrow(archive.wstring())) + "\n";
+    if (archive.empty())
+        return r;
+    r += std::string("signature: ") + (SignatureValid(archive) ? "valid" : "INVALID") + "\n";
+    wchar_t tmp[MAX_PATH], sys[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    GetSystemDirectoryW(sys, MAX_PATH);
+    const fs::path dir = fs::path(tmp) / L"FragmentsVR-steam-audio-check";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    std::wstring cmd = L"\"" + (fs::path(sys) / L"tar.exe").wstring() + L"\" -xf \"" + archive.wstring() + L"\" -C \"" + dir.wstring() +
+                       L"\" drivers/Windows10/x64/SteamStreamingMicrophone.inf drivers/Windows10/x64/SteamStreamingMicrophone.sys "
+                       L"drivers/Windows10/x64/steamstreamingmicrophone.cat drivers/Windows10/x64/SteamStreamingSpeakers.inf "
+                       L"drivers/Windows10/x64/SteamStreamingSpeakers.sys drivers/Windows10/x64/steamstreamingspeakers.cat";
+    r += "tar exit: " + std::to_string(RunProcess(cmd, nullptr, 30000)) + "\n";
+    for (const auto& e : fs::recursive_directory_iterator(dir, ec))
+        if (e.is_regular_file())
+            r += "  " + Narrow(e.path().filename().wstring()) + " " + std::to_string(e.file_size()) + "\n";
+    fs::remove_all(dir, ec);
+    r += std::string("elevated: ") + (Elevated() ? "yes" : "no") + "\n";
+    return r;
+}
+
 void RunChecks()
 {
     g.checks.clear();
@@ -424,6 +662,13 @@ void RunChecks()
             g.checks.push_back({ "PC network", "Wi-Fi on 5 or 6 GHz", 0 });
         else
             g.checks.push_back({ "PC network is on 2.4 GHz Wi-Fi", "A cable or 5 GHz Wi-Fi gives a better picture", 1 });
+    }
+    // Headset sound and mic go through Steam's virtual audio devices; most PCs lack them.
+    if (!SteamAudioPresent()) {
+        if (!SteamDriversArchive().empty())
+            g.checks.push_back({ "Headset sound and mic", "Steam's audio devices will be added", 0 });
+        else
+            g.checks.push_back({ "Steam's audio devices not found", "No headset mic. Make sure Steam is installed", 1 });
     }
     // Only worth a row when there is something to say.
     if (!OtherDrivers(g.dir / L"fragments").empty())
@@ -555,6 +800,13 @@ void InstallFiles()
             for (const auto& other : OtherDrivers(g.dir / L"fragments"))
                 VrPathReg(g.runtime, L"removedriver", other);
             VrPathReg(g.runtime, L"adddriver", g.dir / L"fragments");
+        }
+        g.filesPct = 0.97f;
+        // During a one-click update nobody may be at the PC to answer the administrator prompt: it's
+        // left on the screen and the update goes on (the driver picks the devices up when they appear).
+        if (std::string audio = InstallSteamAudioElevated(!g.updateMode); !audio.empty()) {
+            std::lock_guard lock(g.mutex);
+            g.audioResult = std::move(audio);
         }
         g.filesPct = 1.0f;
         g.files = Phase::Ok;
@@ -1189,6 +1441,9 @@ void DrawInstallStep(HWND hwnd)
         snprintf(pct, sizeof pct, "%d%%", (int)(g.filesPct * 100));
         TextRight(g_fonts.regular, 13, kLeft + kContentW - 18, 131, kMuted, pct);
         Progress(kLeft + 18, 164, kContentW - 36, g.filesPct);
+        std::lock_guard lock(g.mutex);
+        if (!g.audioResult.empty())
+            Text(g_fonts.regular, 13, kLeft + 4, 210, g.audioResult.rfind("Added", 0) == 0 ? kMuted : kWarn, g.audioResult.c_str(), kContentW - 8);
         return;
     }
     bool hasPayload = g.payload.valid();
@@ -1906,6 +2161,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
             g.questOnly = true;
         } else if (_wcsicmp(a.c_str(), L"/update") == 0) {
             update = true;
+            g.updateMode = true;
+        } else if (_wcsicmp(a.c_str(), L"/steam-audio") == 0 || _wcsicmp(a.c_str(), L"/steam-audio-check") == 0) {
+            // Add Steam's virtual audio devices (as administrator), or only report what it would do.
+            const bool check = _wcsicmp(a.c_str(), L"/steam-audio-check") == 0;
+            const std::string r = check ? CheckSteamAudio() : InstallSteamAudioElevated();
+            std::ofstream(SteamAudioResultFile(), std::ios::trunc) << r;
+            LocalFree(argv);
+            return check || SteamAudioPresent() ? 0 : 1;
         } else if (_wcsnicmp(a.c_str(), L"/closepid=", 10) == 0) {
             closePid = static_cast<DWORD>(_wtoi(a.c_str() + 10));
         } else if (a == L"--shot" && i + 1 < argc) {

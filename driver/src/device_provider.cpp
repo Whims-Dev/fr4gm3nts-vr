@@ -171,7 +171,8 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
         // Sound both ways through Steam's virtual audio devices; SteamVR switches to them
         // while it runs because the headset names them as its own.
         m_audio = std::make_unique<AudioBridge>();
-        m_audio->Start([net](const uint8_t* packet, size_t size) { net->SendAudio(packet, size); });
+        m_audio->Start([net](const uint8_t* packet, size_t size) { net->SendAudio(packet, size); },
+            [hmd](const std::string& playback, const std::string& recording) { hmd->UpdateAudioDevices(playback, recording); });
         m_hmd->SetAudioDevices(m_audio->PlaybackDeviceId(), m_audio->RecordingDeviceId());
 
         // Eye + face tracking to VRChat over OSC, on this PC (no network or firewall involved).
@@ -350,6 +351,8 @@ constexpr int kTunePeriodsPerStep = 4; // feedback arrives every 0.5 s; the firs
 
 std::string DeviceProvider::HandleCommand(const std::string& cmd)
 {
+    if (cmd == "questapp") // the panel polls this even with the dashboard closed (its desktop notice)
+        return m_network ? m_network->QuestAppLines() : "questAppNeedsUsb=0\nquestAppNewer=0\n";
     if (cmd == "grips") {
         // The panel reads these to let you grab its wrist display: overlay apps don't get
         // controller input while the SteamVR menu has it.

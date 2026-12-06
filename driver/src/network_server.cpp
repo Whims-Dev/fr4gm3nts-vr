@@ -588,11 +588,18 @@ std::string NetworkServer::StatsLines()
         ip != 0 && status.headsetBattery >= 0 ? status.headsetBattery * 100.0f : -1.0f, status.headsetCharging ? 1 : 0,
         ip != 0 ? status.wifiLinkMbps : 0.0f, ip != 0 ? status.wifiFrequencyMhz : 0.0f, ip != 0 ? status.wifiRssiDbm : 0.0f);
     // The Quest app update this PC carries, and how sending it went (sending / sent <code> / failed).
-    // Probes from a mismatched app in the last 5 s (and nothing connected): what the panel should say.
-    const bool needsUsb = ip == 0 && m_lastPreUpdateProbe.load() > 0 && now - m_lastPreUpdateProbe.load() < 5.0;
-    const bool pcOlder = ip == 0 && m_lastNewerProbe.load() > 0 && now - m_lastNewerProbe.load() < 5.0;
-    return std::string(b) + "questAppVersion=" + std::to_string(m_appVersionCode) + "\nquestAppUpdate=" + appUpdate +
-           "\nquestAppNeedsUsb=" + (needsUsb ? "1" : "0") + "\nquestAppNewer=" + (pcOlder ? "1" : "0") + "\n";
+    return std::string(b) + "questAppVersion=" + std::to_string(m_appVersionCode) + "\nquestAppUpdate=" + appUpdate + "\n" + QuestAppLines();
+}
+
+std::string NetworkServer::QuestAppLines() const
+{
+    // Probes from a mismatched app in the last 5 s: what the panel (and its desktop notice) should
+    // say. Also while another headset is connected: a connected app speaks this version, so these
+    // come from a second headset. No side effects: polled on its own, the panel's "stats" isn't.
+    const double now = VsyncClock::Now();
+    const bool needsUsb = m_lastPreUpdateProbe.load() > 0 && now - m_lastPreUpdateProbe.load() < 5.0;
+    const bool pcOlder = m_lastNewerProbe.load() > 0 && now - m_lastNewerProbe.load() < 5.0;
+    return std::string("questAppNeedsUsb=") + (needsUsb ? "1" : "0") + "\nquestAppNewer=" + (pcOlder ? "1" : "0") + "\n";
 }
 
 std::string NetworkServer::StatusLine()

@@ -13,19 +13,21 @@
 
 namespace fvr {
 
-// Sound between SteamVR and the headset, using the virtual audio devices Steam installs
-// (no extra drivers needed):
+// Sound between SteamVR and the headset, using the virtual audio devices Steam installs (the
+// FragmentsVR installer adds them from Steam's own files when they're missing):
 //   game audio:  SteamVR plays to "Steam Streaming Speakers" -> loopback capture -> headset
+//                (without them: loopback of the PC's default output, so the PC plays it too)
 //   microphone:  headset -> played into "Speakers (Steam Streaming Microphone)", which
 //                apps hear as "Microphone (Steam Streaming Microphone)"
 // The headset device reports both device IDs to SteamVR, which then routes audio there
-// while it runs.
+// while it runs. Devices added while running are picked up (onDevices tells the headset).
 class AudioBridge
 {
 public:
     using PacketSender = std::function<void(const uint8_t* packet, size_t size)>;
+    using DevicesChanged = std::function<void(const std::string& playbackId, const std::string& recordingId)>;
 
-    bool Start(PacketSender sendAudio);
+    bool Start(PacketSender sendAudio, DevicesChanged onDevices = {});
     void Stop();
 
     // Windows endpoint IDs for SteamVR's headset audio properties (UTF-8; empty if absent).
@@ -49,8 +51,13 @@ public:
 private:
     void CaptureThread();
     void MicThread();
+    // Looks for Steam's devices; starts the mic when its device appears. Capture thread.
+    void FindSteamDevices(bool tellHeadset);
 
     PacketSender m_send;
+    DevicesChanged m_onDevices;
+    std::atomic<bool> m_micStarted{ false }; // the mic thread runs (Steam's virtual mic exists)
+    std::atomic<int> m_gameSource{ 0 }; // 0 none, 1 Steam Streaming Speakers, 2 the PC's default output
     std::atomic<bool> m_running{ false };
     std::thread m_captureThread;
     std::thread m_micThread;

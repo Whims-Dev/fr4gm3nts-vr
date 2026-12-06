@@ -63,6 +63,8 @@ public:
         m_audioPlayback = std::move(playback);
         m_audioRecording = std::move(recording);
     }
+    // The same, later (Steam's audio devices were added while SteamVR runs): tells SteamVR now.
+    void UpdateAudioDevices(const std::string& playback, const std::string& recording);
 
     // Backs the "settings" / "set <key> <value>" debug requests used by the settings panel.
     void SetLiveSettings(LiveSettings* settings) { m_liveSettings = settings; }

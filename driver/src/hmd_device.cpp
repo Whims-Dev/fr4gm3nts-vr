@@ -296,6 +296,20 @@ void HmdDevice::OnHeadsetDisconnected()
     Log("head tracking back on the preview window");
 }
 
+void HmdDevice::UpdateAudioDevices(const std::string& playback, const std::string& recording)
+{
+    if (m_objectId == vr::k_unTrackedDeviceIndexInvalid)
+        return SetAudioDevices(playback, recording);
+    vr::CVRPropertyHelpers* props = vr::VRProperties();
+    const vr::PropertyContainerHandle_t c = props->TrackedDeviceToPropertyContainer(m_objectId);
+    if (!playback.empty() && playback != m_audioPlayback)
+        props->SetStringProperty(c, vr::Prop_Audio_DefaultPlaybackDeviceId_String, playback.c_str());
+    if (!recording.empty() && recording != m_audioRecording)
+        props->SetStringProperty(c, vr::Prop_Audio_DefaultRecordingDeviceId_String, recording.c_str());
+    SetAudioDevices(playback, recording);
+    Log("audio devices for SteamVR updated");
+}
+
 vr::EVRInitError HmdDevice::Activate(uint32_t objectId)
 {
     m_objectId = objectId;

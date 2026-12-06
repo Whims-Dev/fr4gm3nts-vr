@@ -60,6 +60,7 @@ public:
     bool HasClient() const { return m_hasClient.load(); }
     std::string StatusLine();
     std::string StatsLines(); // key=value lines for the settings panel
+    std::string QuestAppLines() const; // questAppNeedsUsb / questAppNewer only (debug request "questapp")
 
 private:
     void DiscoveryThread();

@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -141,123 +142,175 @@ std::string FormatName(const SampleFormat& f)
 
 } // namespace
 
-bool AudioBridge::Start(PacketSender sendAudio)
+bool AudioBridge::Start(PacketSender sendAudio, DevicesChanged onDevices)
 {
     m_send = std::move(sendAudio);
+    m_onDevices = std::move(onDevices);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-    std::wstring gameName, micName, recName;
-    m_gameRenderId = FindEndpoint(eRender, L"Steam Streaming Speakers", &gameName);
-    m_micRenderId = FindEndpoint(eRender, L"Steam Streaming Microphone", &micName);
-    const std::wstring recordingId = FindEndpoint(eCapture, L"Steam Streaming Microphone", &recName);
-    m_playbackId = Utf8(m_gameRenderId);
-    m_recordingId = Utf8(recordingId);
-
-    if (m_gameRenderId.empty())
-        Log("audio: 'Steam Streaming Speakers' not found - no game sound to the headset");
-    else
-        Log("audio: game sound from '%s'", Utf8(gameName).c_str());
-    if (m_micRenderId.empty() || recordingId.empty())
-        Log("audio: Steam's virtual microphone not found - headset mic unavailable");
-    else
-        Log("audio: headset mic into '%s' (apps hear '%s')", Utf8(micName).c_str(), Utf8(recName).c_str());
-
     m_micRing.assign(proto::kAudioRate, 0); // 1 s of mono
     m_running = true;
-    if (!m_gameRenderId.empty())
-        m_captureThread = std::thread(&AudioBridge::CaptureThread, this);
-    if (!m_micRenderId.empty())
-        m_micThread = std::thread(&AudioBridge::MicThread, this);
+    FindSteamDevices(false); // the IDs SteamVR gets when it activates the headset
+    m_captureThread = std::thread(&AudioBridge::CaptureThread, this);
     return true;
+}
+
+void AudioBridge::FindSteamDevices(bool tellHeadset)
+{
+    std::wstring gameName, micName, recName;
+    const bool hadGame = !m_gameRenderId.empty(), hadMic = !m_micRenderId.empty();
+    if (!hadGame) {
+        m_gameRenderId = FindEndpoint(eRender, L"Steam Streaming Speakers", &gameName);
+        if (!m_gameRenderId.empty())
+            Log("audio: game sound through '%s'", Utf8(gameName).c_str());
+    }
+    if (!hadMic) {
+        const std::wstring render = FindEndpoint(eRender, L"Steam Streaming Microphone", &micName);
+        const std::wstring recording = FindEndpoint(eCapture, L"Steam Streaming Microphone", &recName);
+        if (!render.empty() && !recording.empty()) {
+            m_micRenderId = render;
+            m_recordingId = Utf8(recording);
+            Log("audio: headset mic into '%s' (apps hear '%s')", Utf8(micName).c_str(), Utf8(recName).c_str());
+            if (m_running) {
+                m_micThread = std::thread(&AudioBridge::MicThread, this);
+                m_micStarted = true;
+            }
+        }
+    }
+    m_playbackId = Utf8(m_gameRenderId);
+    const bool changed = hadGame != !m_gameRenderId.empty() || hadMic != !m_micRenderId.empty();
+    if (!tellHeadset) {
+        if (m_gameRenderId.empty())
+            Log("audio: 'Steam Streaming Speakers' not found - game sound from the PC's default output for now");
+        if (m_micRenderId.empty())
+            Log("audio: Steam's virtual microphone not found - no headset mic until it's added (the installer does)");
+    } else if (changed && m_onDevices) {
+        m_onDevices(m_playbackId, m_recordingId);
+    }
 }
 
 void AudioBridge::Stop()
 {
     m_running = false;
     if (m_captureThread.joinable())
-        m_captureThread.join();
+        m_captureThread.join(); // after this nothing starts the mic thread
     if (m_micThread.joinable())
         m_micThread.join();
 }
 
-// ---- game audio: loopback-capture Steam Streaming Speakers, send to the headset ----
+// ---- game audio: loopback-capture Steam Streaming Speakers (else the PC's default output), send to the headset ----
 
 void AudioBridge::CaptureThread()
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    ComPtr<IMMDevice> dev = OpenEndpoint(m_gameRenderId);
-    ComPtr<IAudioClient> client;
-    WAVEFORMATEX* mix = nullptr;
-    if (!dev || FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) ||
-        FAILED(client->GetMixFormat(&mix))) {
-        Log("audio: can't open game audio device");
-        CoUninitialize();
-        return;
-    }
-    const SampleFormat fmt = Describe(mix);
-    m_captureFormat = FormatName(fmt);
-    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000 /* 20 ms */, 0, mix, nullptr);
-    CoTaskMemFree(mix);
-    ComPtr<IAudioCaptureClient> capture;
-    if (FAILED(hr) || FAILED(client->GetService(IID_PPV_ARGS(&capture))) || FAILED(client->Start())) {
-        Log("audio: loopback capture failed (0x%08lx)", static_cast<unsigned long>(hr));
-        CoUninitialize();
-        return;
-    }
-    Log("audio: capturing game sound (%s)", m_captureFormat.c_str());
-
     std::vector<int16_t> pending; // interleaved stereo
     std::vector<uint8_t> packet(sizeof(proto::AudioPacketHeader) + kGameFramesPerPacket * 4);
+    auto defaultOutput = [] {
+        ComPtr<IMMDeviceEnumerator> en;
+        ComPtr<IMMDevice> dev;
+        LPWSTR id = nullptr;
+        std::wstring result;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) &&
+            SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && SUCCEEDED(dev->GetId(&id))) {
+            result = id;
+            CoTaskMemFree(id);
+        }
+        return result;
+    };
+    // Every 2 s: are Steam's devices there now (added while SteamVR runs), and if we're on the
+    // default output, is it still the default?
+    auto lastLook = std::chrono::steady_clock::now();
     while (m_running) {
-        Sleep(2);
-        UINT32 next = 0;
-        while (SUCCEEDED(capture->GetNextPacketSize(&next)) && next > 0) {
-            BYTE* data = nullptr;
-            UINT32 frames = 0;
-            DWORD flags = 0;
-            if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr)))
-                break;
-            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-            const float volume = m_gameVolume.load();
-            float blockPeak = 0.0f;
-            double blockSquares = 0.0;
-            for (UINT32 i = 0; i < frames; ++i) {
-                const BYTE* frame = data + static_cast<size_t>(i) * fmt.blockAlign;
-                float l = 0, r = 0;
-                if (!silent) {
-                    l = ReadSample(frame, fmt, 0) * volume;
-                    r = (fmt.channels > 1 ? ReadSample(frame, fmt, 1) : ReadSample(frame, fmt, 0)) * volume;
+        const std::wstring source = m_gameRenderId.empty() ? defaultOutput() : m_gameRenderId;
+        m_gameSource = source.empty() ? 0 : m_gameRenderId.empty() ? 2 : 1;
+        ComPtr<IMMDevice> dev = source.empty() ? nullptr : OpenEndpoint(source);
+        ComPtr<IAudioClient> client;
+        ComPtr<IAudioCaptureClient> capture;
+        WAVEFORMATEX* mix = nullptr;
+        HRESULT hr = E_FAIL;
+        if (dev && SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) && SUCCEEDED(client->GetMixFormat(&mix))) {
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000 /* 20 ms */, 0, mix, nullptr);
+            if (SUCCEEDED(hr))
+                hr = client->GetService(IID_PPV_ARGS(&capture));
+            if (SUCCEEDED(hr))
+                hr = client->Start();
+        }
+        const SampleFormat fmt = mix ? Describe(mix) : SampleFormat{};
+        if (mix)
+            CoTaskMemFree(mix);
+        if (FAILED(hr)) {
+            if (!source.empty())
+                Log("audio: loopback capture failed (0x%08lx)", static_cast<unsigned long>(hr));
+            m_gameSource = 0;
+            for (int i = 0; i < 20 && m_running; ++i)
+                Sleep(100);
+            FindSteamDevices(true);
+            continue;
+        }
+        m_captureFormat = FormatName(fmt);
+        Log("audio: capturing game sound from %s (%s)", m_gameRenderId.empty() ? "the PC's default output" : "Steam Streaming Speakers",
+            m_captureFormat.c_str());
+        pending.clear();
+        bool reopen = false;
+        while (m_running && !reopen) {
+            Sleep(2);
+            UINT32 next = 0;
+            while (SUCCEEDED(capture->GetNextPacketSize(&next)) && next > 0) {
+                BYTE* data = nullptr;
+                UINT32 frames = 0;
+                DWORD flags = 0;
+                if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr)))
+                    break;
+                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                const float volume = m_gameVolume.load();
+                float blockPeak = 0.0f;
+                double blockSquares = 0.0;
+                for (UINT32 i = 0; i < frames; ++i) {
+                    const BYTE* frame = data + static_cast<size_t>(i) * fmt.blockAlign;
+                    float l = 0, r = 0;
+                    if (!silent) {
+                        l = ReadSample(frame, fmt, 0) * volume;
+                        r = (fmt.channels > 1 ? ReadSample(frame, fmt, 1) : ReadSample(frame, fmt, 0)) * volume;
+                    }
+                    blockPeak = std::max({ blockPeak, std::fabs(l), std::fabs(r) });
+                    blockSquares += 0.5 * (static_cast<double>(l) * l + static_cast<double>(r) * r);
+                    pending.push_back(ToInt16(l));
+                    pending.push_back(ToInt16(r));
                 }
-                blockPeak = std::max({ blockPeak, std::fabs(l), std::fabs(r) });
-                blockSquares += 0.5 * (static_cast<double>(l) * l + static_cast<double>(r) * r);
-                pending.push_back(ToInt16(l));
-                pending.push_back(ToInt16(r));
+                m_gameLevel.Add(blockPeak, blockSquares, frames);
+                capture->ReleaseBuffer(frames);
             }
-            m_gameLevel.Add(blockPeak, blockSquares, frames);
-            capture->ReleaseBuffer(frames);
-        }
 
-        size_t offset = 0;
-        while (pending.size() - offset >= kGameFramesPerPacket * 2) {
-            proto::AudioPacketHeader h{};
-            h.type = static_cast<uint8_t>(proto::StreamType::Audio);
-            h.channels = 2;
-            h.frames = kGameFramesPerPacket;
-            h.sequence = m_sequence++;
-            h.sampleRate = fmt.rate;
-            std::memcpy(packet.data(), &h, sizeof(h));
-            std::memcpy(packet.data() + sizeof(h), pending.data() + offset, kGameFramesPerPacket * 4);
-            if (m_send)
-                m_send(packet.data(), packet.size());
-            ++m_packetsSent;
-            offset += kGameFramesPerPacket * 2;
+            size_t offset = 0;
+            while (pending.size() - offset >= kGameFramesPerPacket * 2) {
+                proto::AudioPacketHeader h{};
+                h.type = static_cast<uint8_t>(proto::StreamType::Audio);
+                h.channels = 2;
+                h.frames = kGameFramesPerPacket;
+                h.sequence = m_sequence++;
+                h.sampleRate = fmt.rate;
+                std::memcpy(packet.data(), &h, sizeof(h));
+                std::memcpy(packet.data() + sizeof(h), pending.data() + offset, kGameFramesPerPacket * 4);
+                if (m_send)
+                    m_send(packet.data(), packet.size());
+                ++m_packetsSent;
+                offset += kGameFramesPerPacket * 2;
+            }
+            pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(offset));
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastLook > std::chrono::seconds(2)) {
+                lastLook = now;
+                const bool hadSpeakers = !m_gameRenderId.empty();
+                if (m_gameRenderId.empty() || m_micRenderId.empty())
+                    FindSteamDevices(true);
+                // Steam's speakers just appeared, or the default output changed: capture the new one.
+                reopen = (!hadSpeakers && !m_gameRenderId.empty()) || (m_gameRenderId.empty() && defaultOutput() != source);
+            }
         }
-        pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(offset));
+        client->Stop();
     }
-    client->Stop();
     CoUninitialize();
 }
-
 // ---- microphone: play the headset mic into Steam's virtual microphone ----
 
 void AudioBridge::OnMicPacket(const proto::AudioPacketHeader& h, const int16_t* samples)
@@ -414,7 +467,9 @@ std::string AudioBridge::StatsLines()
     // "Active" = data moved since the panel last asked (it asks every ~0.5 s).
     const uint64_t game = m_packetsSent.load(), mic = m_micPackets.load();
     char b[160];
-    snprintf(b, sizeof(b), "gameAudio=%d\nmic=%d\n", game != m_statsGame ? 1 : 0, mic != m_statsMic ? 1 : 0);
+    // gameSource: 0 none, 1 Steam Streaming Speakers, 2 the PC's default output. micDevice: Steam's virtual mic exists.
+    snprintf(b, sizeof(b), "gameAudio=%d\nmic=%d\ngameSource=%d\nmicDevice=%d\n", game != m_statsGame ? 1 : 0, mic != m_statsMic ? 1 : 0,
+        m_gameSource.load(), m_micStarted.load() ? 1 : 0);
     m_statsGame = game;
     m_statsMic = mic;
     return b;

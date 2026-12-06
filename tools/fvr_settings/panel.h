@@ -214,6 +214,9 @@ struct Ui
     std::string playNotice; // "Gravity on" etc., shown in the Play space page's title row
     double playNoticeAt = -100;
     // The standing-universe positions of everything SteamVR tracks, refreshed by RunOverlay (metres).
+    // Where a body tracker sits, from its SteamVR role or name (never guessed from its position).
+    enum TrackerRole { Hip = 0, LeftFoot, RightFoot, Unknown, Chest, LeftKnee, RightKnee, LeftElbow, RightElbow,
+        LeftShoulder, RightShoulder, RoleCount };
     struct BodyView
     {
         bool valid = false;
@@ -223,7 +226,7 @@ struct Ui
         struct Tracker
         {
             float p[3] = {};
-            int role = 3;        // 0 hip, 1 left foot, 2 right foot, 3 unknown
+            int role = 3;        // a TrackerRole
             float battery = -1;  // 0..1, -1 unknown
             std::string name;
         };
@@ -400,6 +403,7 @@ bool ResourceChip(const char* label, const char* value, float fill, ImVec2 size)
 // page_overview.cpp
 void DrawBreakdown(DriverLink& link, Ui& ui);
 void DrawOverview(DriverLink& link, Ui& ui, float width);
+void LaunchQuestInstall(); // page_overview.cpp: the installer's Your Quest page
 
 // page_settings.cpp
 bool StepButton(const char* id, bool plus);
@@ -492,6 +496,7 @@ extern int g_shotBindEdit; // screenshot.cpp
 extern bool g_shotFloor; // screenshot.cpp
 extern bool g_demoHealthy; // screenshot.cpp
 extern bool g_demoOldQuest; // screenshot.cpp: --old-quest, a Quest app too old for this PC is searching
+extern bool g_demoNoMic;    // screenshot.cpp: --no-mic, Steam's virtual microphone is missing
 extern bool g_shotNoWatch, g_shotNoMedia, g_shotStats; // screenshot.cpp
 extern bool g_shotFloating; // screenshot.cpp
 extern std::string g_shotPress; // screenshot.cpp

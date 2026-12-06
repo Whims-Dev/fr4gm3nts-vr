@@ -11,6 +11,7 @@ int g_shotBindEdit = -1;   // --bind-edit N: the Play space controls editor open
 bool g_shotFloor = false;  // --floor: the Set floor steps showing
 bool g_demoHealthy = false; // --screenshot ... --demo --healthy: no problems to show
 bool g_demoOldQuest = false; // --old-quest
+bool g_demoNoMic = false;     // --no-mic
 
 static void FillDemo(DriverLink& link, int step)
 {
@@ -28,6 +29,10 @@ static void FillDemo(DriverLink& link, int step)
         link.stats["renderFps"] = "90";
         link.stats["frameWaitMs"] = "0.4";
         link.stats["videoLostRecent"] = "0";
+    }
+    if (g_demoNoMic) {
+        link.stats["micDevice"] = "0";
+        link.stats["gameSource"] = "2";
     }
     if (g_demoOldQuest) {
         link.stats["connected"] = "0";
@@ -121,12 +126,17 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         std::copy(hl, hl + 3, b.handPos[0]);
         std::copy(hr, hr + 3, b.handPos[1]);
         Ui::BodyView::Tracker t;
-        t.role = 0, t.battery = 0.86f, t.p[0] = 0.1f, t.p[1] = 0.98f, t.p[2] = -0.2f;
-        b.trackers.push_back(t);
-        t.role = 1, t.battery = 0.88f, t.p[0] = -0.05f, t.p[1] = 0.1f, t.p[2] = -0.1f;
-        b.trackers.push_back(t);
-        t.role = 2, t.battery = 0.18f, t.p[0] = 0.27f, t.p[1] = 0.12f, t.p[2] = -0.3f;
-        b.trackers.push_back(t);
+        // A SlimeVR set like the user's: chest, hip, both knees (thigh trackers), both feet.
+        auto add = [&](int role, float battery, float x, float y, float z) {
+            t.role = role, t.battery = battery, t.p[0] = x, t.p[1] = y, t.p[2] = z;
+            b.trackers.push_back(t);
+        };
+        add(Ui::Chest, 0.91f, 0.1f, 1.24f, -0.15f);
+        add(Ui::Hip, 0.86f, 0.1f, 0.98f, -0.2f);
+        add(Ui::LeftKnee, 0.74f, -0.03f, 0.54f, -0.28f);
+        add(Ui::RightKnee, 0.69f, 0.24f, 0.54f, -0.3f);
+        add(Ui::LeftFoot, 0.88f, -0.05f, 0.1f, -0.1f);
+        add(Ui::RightFoot, 0.18f, 0.27f, 0.12f, -0.3f);
         ui.viewYaw = 24, ui.viewPitch = 12;
     }
     g_updaterStarted = true; // no real check in a screenshot

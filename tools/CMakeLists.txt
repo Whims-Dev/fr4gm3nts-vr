@@ -43,6 +43,7 @@ set(FVR_SETTINGS_SOURCES # see fvr_settings/panel.h for what each file holds
     fvr_settings/perf.cpp
     fvr_settings/updater.cpp
     fvr_settings/netutil.cpp
+    fvr_settings/notify.cpp
     fvr_settings/store.cpp
     fvr_settings/playspace.cpp)
 add_executable(fvr_settings WIN32
@@ -115,7 +116,7 @@ add_executable(fvr_setup WIN32
 )
 target_include_directories(fvr_setup SYSTEM PRIVATE ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(fvr_setup PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(fvr_setup PRIVATE d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 shell32 shlwapi advapi32 user32 iphlpapi ws2_32)
+target_link_libraries(fvr_setup PRIVATE d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 shell32 shlwapi advapi32 user32 iphlpapi ws2_32 setupapi newdev wintrust)
 set_target_properties(fvr_setup PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/build/installer/base
     RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/build/installer/base
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/build/installer/base
