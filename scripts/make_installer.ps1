@@ -10,7 +10,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $base = Join-Path $root 'build\installer\base\fvr_setup.exe'
 $apk = Join-Path $root 'build\quest\FragmentsVR.apk'
 $pkg = Join-Path $root 'driver_package\fragments'
-foreach ($f in $base, $apk, (Join-Path $pkg 'bin\win64\driver_fragments.dll'), (Join-Path $pkg 'bin\win64\fvr_settings.exe')) {
+foreach ($f in $base, $apk, "$apk.version", (Join-Path $pkg 'bin\win64\driver_fragments.dll'), (Join-Path $pkg 'bin\win64\fvr_settings.exe')) {
     if (-not (Test-Path $f)) { throw "Missing $f. Build everything first (scripts\build.ps1, quest\build.ps1)." }
 }
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') {
@@ -24,6 +24,7 @@ Get-ChildItem $pkg -Recurse -File | Where-Object { $_.Extension -notin '.pdb', '
     $files['fragments/' + $_.FullName.Substring($pkg.Length + 1).Replace('\', '/')] = $_.FullName
 }
 $files['quest/FragmentsVR.apk'] = $apk
+$files['quest/FragmentsVR.apk.version'] = "$apk.version" # its Android versionCode: lets the PC update the headset
 $files['THIRD_PARTY_NOTICES.md'] = Join-Path $root 'THIRD_PARTY_NOTICES.md'
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') { $files["tools/adb/$f"] = Join-Path $AdbDir $f }
 

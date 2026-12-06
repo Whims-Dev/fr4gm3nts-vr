@@ -7,6 +7,11 @@
 //   /skipreg                      test switch: leave SteamVR's driver list alone
 //   /dir=<path>                   install folder (default %LOCALAPPDATA%\FragmentsVR)
 //   /silent                       install (or uninstall) without a window; exit code 0 = done
+//   uninstall.exe /quest          only the Your Quest page: puts the installed APK on a headset over USB
+//                                 (the panel offers it when the Quest app is too old to update itself)
+//   /update [/closepid=<pid>]     the panel's one-click update, no window: closes the game (pid) and SteamVR
+//                                 normally, installs, starts SteamVR again; the result goes to
+//                                 %LOCALAPPDATA%\FragmentsVR\update_result.txt for the panel to show
 //   --shot <folder>               render every screen to PNG files and exit (no install)
 //
 // Payload layout, appended to the exe:  "FVRPAY01" u32 count { u16 pathLen, path (utf8, '/'), u64 size, bytes }...
@@ -332,6 +337,7 @@ struct App
 {
     bool removeSettings = false, removeAddons = false, confirmed = false;
     bool uninstallMode = false, skipReg = false, shotMode = false, dryRun = false;
+    bool questOnly = false; // /quest: only the Your Quest page, with the installed APK (from the panel)
     fs::path dir;
     fs::path runtime;
     Payload payload;
@@ -641,7 +647,10 @@ void QuestInstall()
     for (size_t i = 0; i < devices.size(); ++i) {
         g.quest.pct = 0.1f + 0.85f * (float)i / (float)devices.size();
         std::string out;
-        int rc = RunProcess(L"\"" + AdbExe().wstring() + L"\" -s " + Widen(devices[i].serial) + L" install -r \"" +
+        // -g grants the app's permissions now (microphone; eye + face tracking on the Pro), so its
+        // first launch asks nothing. The Quest step says so on screen; they can be turned off in
+        // the headset's settings.
+        int rc = RunProcess(L"\"" + AdbExe().wstring() + L"\" -s " + Widen(devices[i].serial) + L" install -r -g \"" +
                                 (g.dir / L"quest" / L"FragmentsVR.apk").wstring() + L"\"", &out, 180000);
         if (rc != 0 || out.find("Success") == std::string::npos) {
             std::string last;
@@ -655,6 +664,14 @@ void QuestInstall()
             g.quest.install = Phase::Failed;
             return;
         }
+        // Let the app install its own updates (sent over the stream by the PC) without ever asking:
+        // this is the "install unknown apps" switch for FragmentsVR alone, which the first update
+        // would otherwise send the user into Settings for. Best effort: without it that first
+        // update just asks in the headset.
+        std::string op;
+        RunProcess(L"\"" + AdbExe().wstring() + L"\" -s " + Widen(devices[i].serial) +
+                       L" shell appops set com.fragmentsvr.client REQUEST_INSTALL_PACKAGES allow",
+            &op, 15000);
         names += (names.empty() ? "" : ", ") + devices[i].name;
     }
     std::lock_guard lock(g.quest.mutex);
@@ -832,15 +849,22 @@ struct Fonts
 {
     ImFont* regular = nullptr;
     ImFont* semibold = nullptr;
+    ImFont* bold = nullptr;
 } g_fonts;
 ImTextureID g_logo = 0;
 float g_k = 1.0f; // DPI scale
 
 ImU32 C(int r, int g_, int b, float a = 1.0f) { return IM_COL32(r, g_, b, (int)(a * 255.0f + 0.5f)); }
 
-const ImU32 kCyan = IM_COL32(79, 216, 224, 255), kViolet = IM_COL32(179, 107, 224, 255);
-const ImU32 kText = IM_COL32(232, 235, 243, 255), kMuted = IM_COL32(138, 147, 168, 255), kBody = IM_COL32(154, 163, 184, 255);
-const ImU32 kGreen = IM_COL32(79, 216, 143, 255), kAmber = IM_COL32(240, 192, 96, 255), kRed = IM_COL32(240, 108, 108, 255);
+// The settings panel's glitch-pop colors (tools/fvr_settings/panel.h, namespace col).
+const ImU32 kAccent = IM_COL32(255, 61, 127, 255);  // hot pink
+const ImU32 kAccent2 = IM_COL32(143, 155, 255, 255); // periwinkle: offset "sticker" shadows
+const ImU32 kPale = IM_COL32(216, 219, 240, 255);    // outlines, selected things
+const ImU32 kInk = IM_COL32(18, 6, 11, 255);         // text on pink / green / pale
+const ImU32 kTrack = IM_COL32(44, 39, 64, 255);      // empty tracks, off switches
+const ImU32 kTile = IM_COL32(18, 17, 31, 255);       // filled tiles
+const ImU32 kText = IM_COL32(246, 243, 255, 255), kMuted = IM_COL32(138, 134, 164, 255), kBody = IM_COL32(170, 166, 196, 255);
+const ImU32 kGood = IM_COL32(166, 230, 0, 255), kWarn = IM_COL32(255, 106, 77, 255), kBad = IM_COL32(255, 76, 91, 255);
 
 float K(float v) { return v * g_k; }
 float FS(float size) { return size * 1.2f * g_k; } // text is drawn a fifth larger than the mockup's CSS sizes
@@ -900,9 +924,10 @@ void TwoLine(float x, float cy, const char* title, const char* sub)
 void FringeText(ImFont* f, float size, float x, float y, const char* s, float fringeAlpha = 0.6f)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddText(f, FS(size), P(x - 1, y), C(79, 216, 224, fringeAlpha), s);
-    dl->AddText(f, FS(size), P(x + 1, y), C(224, 96, 192, fringeAlpha), s);
-    dl->AddText(f, FS(size), P(x, y), IM_COL32(255, 255, 255, 255), s);
+    // The glitch split: pink to the left, periwinkle to the right, white on top.
+    dl->AddText(f, FS(size), P(x - 1.5f, y), C(255, 61, 127, fringeAlpha), s);
+    dl->AddText(f, FS(size), P(x + 1.5f, y), C(143, 155, 255, fringeAlpha), s);
+    dl->AddText(f, FS(size), P(x, y), kText, s);
 }
 
 void GradientRect(ImVec2 a, ImVec2 b, float rounding, ImU32 c0, ImU32 c1, bool horizontal)
@@ -956,8 +981,7 @@ void Glow(ImVec2 center, float radius, int r, int g_, int b, float alpha)
 void Card(float x, float y, float w, float h)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    GradientRect(P(x, y), P(x + w, y + h), K(12), C(24, 30, 50, 0.92f), C(14, 18, 32, 0.92f), false);
-    dl->AddRect(P(x, y), P(x + w, y + h), C(255, 255, 255, 0.09f), K(12));
+    dl->AddRectFilled(P(x, y), P(x + w, y + h), kTile, K(16)); // a filled tile, like the panel's
 }
 
 void Separator(float x0, float x1, float y)
@@ -977,17 +1001,17 @@ void Icon(float cx, float cy, int level) // 0 ok, 1 tip, 2 blocker
     ImVec2 c = P(cx, cy);
     float r = K(9);
     if (level == 0) {
-        dl->AddCircle(c, r, kGreen, 32, K(2.0f));
-        Poly3(dl, ImVec2(c.x - r * 0.45f, c.y + r * 0.05f), ImVec2(c.x - r * 0.1f, c.y + r * 0.4f), ImVec2(c.x + r * 0.5f, c.y - r * 0.35f), kGreen, K(2.0f));
+        dl->AddCircleFilled(c, r + K(1), kGood, 32);
+        Poly3(dl, ImVec2(c.x - r * 0.45f, c.y + r * 0.05f), ImVec2(c.x - r * 0.1f, c.y + r * 0.4f), ImVec2(c.x + r * 0.5f, c.y - r * 0.35f), kInk, K(2.2f));
     } else if (level == 1) {
         ImVec2 t[3] = { ImVec2(c.x, c.y - r), ImVec2(c.x + r * 1.05f, c.y + r * 0.85f), ImVec2(c.x - r * 1.05f, c.y + r * 0.85f) };
-        dl->AddPolyline(t, 3, kAmber, ImDrawFlags_Closed, K(2.0f));
-        dl->AddLine(ImVec2(c.x, c.y - r * 0.35f), ImVec2(c.x, c.y + r * 0.2f), kAmber, K(2.0f));
-        dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.55f), K(1.1f), kAmber);
+        dl->AddPolyline(t, 3, kWarn, ImDrawFlags_Closed, K(2.0f));
+        dl->AddLine(ImVec2(c.x, c.y - r * 0.35f), ImVec2(c.x, c.y + r * 0.2f), kWarn, K(2.0f));
+        dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.55f), K(1.1f), kWarn);
     } else {
-        dl->AddCircle(c, r, kRed, 32, K(2.0f));
-        dl->AddLine(ImVec2(c.x - r * 0.4f, c.y - r * 0.4f), ImVec2(c.x + r * 0.4f, c.y + r * 0.4f), kRed, K(2.0f));
-        dl->AddLine(ImVec2(c.x + r * 0.4f, c.y - r * 0.4f), ImVec2(c.x - r * 0.4f, c.y + r * 0.4f), kRed, K(2.0f));
+        dl->AddCircle(c, r, kBad, 32, K(2.0f));
+        dl->AddLine(ImVec2(c.x - r * 0.4f, c.y - r * 0.4f), ImVec2(c.x + r * 0.4f, c.y + r * 0.4f), kBad, K(2.0f));
+        dl->AddLine(ImVec2(c.x + r * 0.4f, c.y - r * 0.4f), ImVec2(c.x - r * 0.4f, c.y + r * 0.4f), kBad, K(2.0f));
     }
 }
 
@@ -1002,18 +1026,24 @@ bool Button(const char* id, float x, float y, float w, float h, const char* labe
     ImGui::PopID();
     float dim = enabled ? 1.0f : 0.4f;
     ImVec2 a = P(x, y), b = P(x + w, y + h);
-    if (primary) {
-        float lift = down ? -0.08f : (hov ? 0.1f : 0.0f);
-        auto adj = [&](int r, int g_, int bl) { return C(std::clamp((int)(r + 255 * lift), 0, 255), std::clamp((int)(g_ + 255 * lift), 0, 255), std::clamp((int)(bl + 255 * lift), 0, 255), dim); };
-        if (hov)
-            dl->AddRectFilled(ImVec2(a.x - K(2), a.y - K(2)), ImVec2(b.x + K(2), b.y + K(2)), C(120, 160, 230, 0.18f), K(10));
-        GradientRect(a, b, K(8), adj(39, 184, 196), adj(176, 90, 208), true);
+    const float round = (b.y - a.y) * 0.5f; // pills, like the panel's buttons
+    if (primary && !enabled) { // not yet: a flat dark pill, no shadow
+        dl->AddRectFilled(a, b, kTrack, round);
+    } else if (primary) {
+        // Pink pill with an ink edge on a periwinkle "sticker" shadow; it presses into the shadow.
+        const float sink = K(down ? 2.0f : 0.0f);
+        dl->AddRectFilled(ImVec2(a.x + K(3), a.y + K(3)), ImVec2(b.x + K(3), b.y + K(3)), C(143, 155, 255, dim), round);
+        a.x += sink, a.y += sink, b.x += sink, b.y += sink;
+        dl->AddRectFilled(a, b, hov ? C(255, 92, 148, dim) : C(255, 61, 127, dim), round);
+        dl->AddRect(a, b, C(18, 6, 11, dim), round, 0, K(1.5f));
     } else {
-        GradientRect(a, b, K(8), C(27, 33, 54, dim), C(19, 24, 40, dim), false);
-        dl->AddRect(a, b, C(255, 255, 255, hov ? 0.32f : 0.16f), K(8));
+        if (hov && enabled)
+            dl->AddRectFilled(a, b, C(255, 255, 255, 0.07f), round);
+        dl->AddRect(a, b, C(216, 219, 240, enabled ? 1.0f : 0.4f), round, 0, K(1.5f));
     }
     ImVec2 ts = TextSize(g_fonts.semibold, 14, label);
-    dl->AddText(g_fonts.semibold, FS(14), ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), C(255, 255, 255, primary ? dim : (enabled ? 0.95f : 0.4f)), label);
+    dl->AddText(g_fonts.semibold, FS(14), ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f),
+        primary ? (enabled ? kInk : kMuted) : C(246, 243, 255, enabled ? 1.0f : 0.4f), label);
     return clicked && enabled;
 }
 
@@ -1026,25 +1056,29 @@ bool Toggle(const char* id, float x, float y, bool on, bool locked)
     ImGui::PopID();
     float a = locked ? 0.55f : 1.0f;
     ImVec2 t0 = P(x, y + 11), t1 = P(x + 44, y + 33);
-    if (on) {
-        dl->AddRectFilled(ImVec2(t0.x - K(1), t0.y - K(1)), ImVec2(t1.x + K(1), t1.y + K(1)), C(120, 160, 230, 0.2f * a), K(12));
-        GradientRect(t0, t1, K(11), C(79, 216, 224, a), C(179, 107, 224, a), true);
+    if (on && locked) { // on and can't be turned off ("Required"): a quiet outline, knob at the on side
+        dl->AddRect(t0, t1, C(166, 230, 0, 0.6f), K(11), 0, K(1.5f));
+        dl->AddCircleFilled(P(x + 33, y + 22), K(7.5f), C(166, 230, 0, 0.6f));
+    } else if (on) { // acid green on a pink sticker shadow, dark knob (the panel's switch)
+        dl->AddRectFilled(ImVec2(t0.x + K(2.5f), t0.y + K(2.5f)), ImVec2(t1.x + K(2.5f), t1.y + K(2.5f)), kAccent, K(11));
+        dl->AddRectFilled(t0, t1, kGood, K(11));
+        dl->AddRect(t0, t1, kInk, K(11), 0, K(1.5f));
+        dl->AddCircleFilled(P(x + 33, y + 22), K(7.5f), kInk);
     } else {
-        dl->AddRectFilled(t0, t1, C(42, 48, 66, a), K(11));
+        dl->AddRectFilled(t0, t1, C(44, 39, 64, a), K(11));
+        dl->AddRect(t0, t1, C(216, 219, 240, 0.35f * a), K(11), 0, K(1.2f));
+        dl->AddCircleFilled(P(x + 11, y + 22), K(7.5f), C(216, 219, 240, a));
     }
-    dl->AddCircleFilled(P(x + (on ? 33 : 11), y + 22), K(8), C(232, 235, 243, a));
     return clicked && !locked;
 }
 
 void Progress(float x, float y, float w, float frac)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(P(x, y), P(x + w, y + 8), C(27, 32, 48), K(4));
+    dl->AddRectFilled(P(x, y), P(x + w, y + 8), kTrack, K(4));
     float fw = w * std::clamp(frac, 0.0f, 1.0f);
-    if (fw > 1) {
-        dl->AddRectFilled(P(x, y - 2), P(x + fw, y + 10), C(179, 107, 224, 0.18f), K(6));
-        GradientRect(P(x, y), P(x + fw, y + 8), K(4), kCyan, kViolet, true);
-    }
+    if (fw > 1) // pink while it runs, acid green once it is full
+        dl->AddRectFilled(P(x, y), P(x + fw, y + 8), frac >= 0.999f ? kGood : kAccent, K(4));
 }
 
 std::string Clip(ImFont* f, float size, const std::string& s, float maxW)
@@ -1064,21 +1098,16 @@ float kSide = 230, kLeft = 266, kContentW = 678;
 void DrawBackground()
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(ImVec2(0, 0), P(kWidth, kHeight), C(11, 14, 26));
-    dl->PushClipRect(ImVec2(0, 0), P(kWidth, kHeight), true);
-    Glow(P(kWidth, 0), K(620), 40, 170, 170, 0.62f);
-    Glow(P(0, kHeight), K(560), 170, 60, 210, 0.50f);
-    Glow(P(kWidth * 0.7f, kHeight * 1.1f), K(360), 70, 90, 220, 0.30f);
-    dl->PopClipRect();
+    dl->AddRectFilled(ImVec2(0, 0), P(kWidth, kHeight), C(12, 10, 18)); // the panel's flat #0c0a12
 }
 
 void DrawSidebar(bool uninstall)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    GradientRect(ImVec2(0, 0), P(kSide, kHeight), 0, C(6, 9, 16, 0.92f), C(8, 10, 20, 0.82f), false);
+    dl->AddRectFilled(ImVec2(0, 0), P(kSide, kHeight), C(9, 8, 14));
     dl->AddLine(P(kSide, 0), P(kSide, kHeight), C(255, 255, 255, 0.07f));
-    // Logo tile
-    dl->AddRect(P(19, 21), P(59, 61), C(179, 107, 224, 0.45f), K(8), 0, K(2));
+    // Logo tile, on a periwinkle sticker shadow
+    dl->AddRectFilled(P(23, 25), P(61, 63), kAccent2, K(8));
     if (g_logo) {
         dl->AddImageRounded(g_logo, P(20, 22), P(58, 60), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, K(7));
     } else {
@@ -1095,32 +1124,35 @@ void DrawSidebar(bool uninstall)
         for (int i = 0; i < 4; ++i) {
             float y = 114 + i * 50;
             bool active = g.step == i, done = g.step > i;
-            if (active) {
-                GradientRect(P(12, y), P(kSide - 12, y + 44), 0, C(79, 216, 224, 0.10f), C(79, 216, 224, 0.0f), true);
-                dl->AddRectFilled(P(12, y), P(15, y + 44), kCyan);
+            if (active) { // the current step is a pink pill on a periwinkle shadow, like the panel's open tab
+                dl->AddRectFilled(P(17, y + 5), P(kSide - 13, y + 47), kAccent2, K(21));
+                dl->AddRectFilled(P(14, y + 2), P(kSide - 16, y + 44), kAccent, K(21));
+                dl->AddRect(P(14, y + 2), P(kSide - 16, y + 44), kInk, K(21), 0, K(1.5f));
             }
-            ImU32 ring = active || done ? kCyan : C(138, 147, 168, 0.5f);
-            ImVec2 c = P(44, y + 22);
-            if (done || active)
-                dl->AddCircleFilled(c, K(12), C(79, 216, 224, active ? 0.14f : 0.06f));
-            dl->AddCircle(c, K(12), ring, 32, K(1.5f));
+            ImVec2 c = P(40, y + 23);
             if (done) {
-                Poly3(dl, ImVec2(c.x - K(5), c.y + K(0.5f)), ImVec2(c.x - K(1.5f), c.y + K(4)), ImVec2(c.x + K(5), c.y - K(3.5f)), kCyan, K(2));
-            } else {
+                dl->AddCircleFilled(c, K(11), kGood, 32);
+                Poly3(dl, ImVec2(c.x - K(5), c.y + K(0.5f)), ImVec2(c.x - K(1.5f), c.y + K(4)), ImVec2(c.x + K(5), c.y - K(3.5f)), kInk, K(2.2f));
+            } else if (active) {
+                dl->AddCircleFilled(c, K(11), kInk, 32);
                 char n[2] = { (char)('1' + i), 0 };
-                TextCenterAt(g_fonts.regular, 12, 44, y + 22, active ? kText : kMuted, n);
+                TextCenterAt(g_fonts.semibold, 12, 40, y + 23, kAccent, n);
+            } else {
+                dl->AddCircle(c, K(11), C(216, 219, 240, 0.35f), 32, K(1.5f));
+                char n[2] = { (char)('1' + i), 0 };
+                TextCenterAt(g_fonts.regular, 12, 40, y + 23, kMuted, n);
             }
-            Text(g_fonts.regular, 14, 66, y + 12, active ? kText : (done ? kBody : kMuted), names[i]);
+            Text(active ? g_fonts.semibold : g_fonts.regular, 14, 62, y + 13, active ? kInk : (done ? kText : kMuted), names[i]);
         }
     }
     Text(g_fonts.regular, 11, 22, kHeight - 30, C(125, 134, 154), (std::string("v") + kVersion).c_str());
     if (g.dryRun)
-        Text(g_fonts.regular, 11, 22, kHeight - 54, kAmber, "Practice run: nothing is installed", kSide - 30);
+        Text(g_fonts.regular, 11, 22, kHeight - 54, kWarn, "Practice run: nothing is installed", kSide - 30);
 }
 
 void Header(const char* title, const char* subtitle)
 {
-    FringeText(g_fonts.semibold, 30, kLeft, 28, title);
+    FringeText(g_fonts.bold, 30, kLeft, 28, title);
     Text(g_fonts.regular, 14, kLeft, 74, kBody, subtitle);
 }
 
@@ -1181,7 +1213,7 @@ void DrawInstallStep(HWND hwnd)
     Text(g_fonts.regular, 12, kLeft + 4, 332, kMuted, "Add-ons for games and apps are in the panel's Add-ons page after install.");
     if (files == Phase::Failed) {
         std::lock_guard lock(g.mutex);
-        Text(g_fonts.regular, 13, kLeft + 4, 360, kAmber, g.filesError.c_str(), kContentW - 8);
+        Text(g_fonts.regular, 13, kLeft + 4, 360, kWarn, g.filesError.c_str(), kContentW - 8);
     }
 }
 
@@ -1247,11 +1279,18 @@ void DrawQuestStep()
     }
     Progress(kLeft + 18, 112 + 112, kContentW - 36, inst == Phase::Idle ? 0.0f : q.pct.load());
     if (inst == Phase::Failed)
-        Text(g_fonts.regular, 13, kLeft + 4, 266, kAmber, message.c_str(), kContentW - 8);
+        Text(g_fonts.regular, 13, kLeft + 4, 266, kWarn, message.c_str(), kContentW - 8);
 
     float y = inst == Phase::Failed ? 304.0f : 270.0f;
+    if (!g.helpOpen) { // (the open help steps need the room)
+        // The install grants the app's permissions (adb install -g, QuestInstall): say so.
+        const char* note = "FragmentsVR also gets microphone access (and eye and face tracking on Quest Pro), so it opens "
+                           "without asking. You can turn these off in the headset's settings.";
+        Text(g_fonts.regular, 13, kLeft + 4, y, kMuted, note, kContentW - 8);
+        y += TextSize(g_fonts.regular, 13, note, kContentW - 8).y / g_k + 14;
+    }
     if (hint && inst != Phase::Failed) {
-        Text(g_fonts.semibold, 14, kLeft + 4, y, kAmber,
+        Text(g_fonts.semibold, 14, kLeft + 4, y, kWarn,
              "Put the headset on and choose Allow on the \"Allow USB debugging?\" prompt.", kContentW - 8);
         if (!g.helpOpen)
             Text(g_fonts.regular, 13, kLeft + 4, y + 20, kBody,
@@ -1266,8 +1305,8 @@ void DrawQuestStep()
     if (ImGui::InvisibleButton("help", ls))
         g.helpOpen = !g.helpOpen;
     bool hov = ImGui::IsItemHovered();
-    ImGui::GetWindowDrawList()->AddText(g_fonts.regular, FS(13), ImVec2(K(kLeft + 4) + ts.x, K(y)), hov ? C(150, 235, 240) : kCyan, link);
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(K(kLeft + 4) + ts.x, K(y) + ls.y), ImVec2(K(kLeft + 4) + ts.x + ls.x, K(y) + ls.y), hov ? C(150, 235, 240) : kCyan);
+    ImGui::GetWindowDrawList()->AddText(g_fonts.regular, FS(13), ImVec2(K(kLeft + 4) + ts.x, K(y)), hov ? C(255, 140, 180) : kAccent, link);
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(K(kLeft + 4) + ts.x, K(y) + ls.y), ImVec2(K(kLeft + 4) + ts.x + ls.x, K(y) + ls.y), hov ? C(255, 140, 180) : kAccent);
     if (g.helpOpen) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         static const char* steps[] = {
@@ -1284,8 +1323,8 @@ void DrawQuestStep()
         for (const char* line : steps)
             total += TextSize(g_fonts.regular, 13, line, wrap).y / g_k + gap;
         float boxTop = y + 28, boxH = total + 22 - gap;
-        dl->AddRectFilled(P(kLeft, boxTop), P(kLeft + kContentW, boxTop + boxH), C(79, 216, 224, 0.06f), K(12));
-        dl->AddRect(P(kLeft, boxTop), P(kLeft + kContentW, boxTop + boxH), C(79, 216, 224, 0.25f), K(12));
+        dl->AddRectFilled(P(kLeft, boxTop), P(kLeft + kContentW, boxTop + boxH), kTile, K(16));
+        dl->AddRectFilled(P(kLeft, boxTop + 14), P(kLeft + 3, boxTop + boxH - 14), kAccent2, K(2)); // a periwinkle edge: help, not a problem
         float ty = boxTop + 12;
         for (const char* line : steps) {
             Text(g_fonts.regular, 13, kLeft + 18, ty, C(196, 203, 220), line, wrap);
@@ -1311,9 +1350,11 @@ void DrawAllSet(bool uninstall, bool questInstalled)
     const float blockBottom = 96 + 20 + (steps4 ? 3 * 26 : 0); // below the icon's centre
     const float cy = (kHeight - 40) * 0.5f - (blockBottom - 46) * 0.5f;
     ImVec2 c = P(cx, cy);
-    dl->AddCircleFilled(c, K(46), C(79, 216, 143, 0.08f), 48);
-    dl->AddCircle(c, K(34), kGreen, 48, K(3));
-    Poly3(dl, ImVec2(c.x - K(14), c.y + K(1)), ImVec2(c.x - K(4), c.y + K(11)), ImVec2(c.x + K(15), c.y - K(10)), kGreen, K(3.5f));
+    // A big acid-green badge on a pink sticker shadow, ink check.
+    dl->AddCircleFilled(ImVec2(c.x + K(4), c.y + K(4)), K(36), kAccent, 48);
+    dl->AddCircleFilled(c, K(36), kGood, 48);
+    dl->AddCircle(c, K(36), kInk, 48, K(2));
+    Poly3(dl, ImVec2(c.x - K(14), c.y + K(1)), ImVec2(c.x - K(4), c.y + K(11)), ImVec2(c.x + K(15), c.y - K(10)), kInk, K(4.5f));
     TextCenter(g_fonts.semibold, 22, cx, cy + 60, kText, uninstall ? "FragmentsVR was removed" : "All set");
     if (steps4) {
         const char* steps[] = { "1. Make sure SteamVR is running on this PC.", "2. In the headset, open your Library.",
@@ -1338,7 +1379,7 @@ Nav DrawWizard(HWND hwnd, bool* quit)
     Nav nav;
     DrawBackground();
     if (g.uninstallMode && g.dryRun)
-        Text(g_fonts.regular, 11, kLeft, kHeight - 30, kAmber, "Practice run: nothing is removed");
+        Text(g_fonts.regular, 11, kLeft, kHeight - 30, kWarn, "Practice run: nothing is removed");
     if (!g.uninstallMode)
         DrawSidebar(false); // the uninstaller is just its one page, no steps
     const float by = kHeight - 22 - 40;
@@ -1386,7 +1427,7 @@ Nav DrawWizard(HWND hwnd, bool* quit)
         if (files == Phase::Failed) {
             {
                 std::lock_guard lock(g.mutex);
-                Text(g_fonts.regular, 13, kLeft + 4, 240, kAmber, g.filesError.c_str(), kContentW - 8);
+                Text(g_fonts.regular, 13, kLeft + 4, 240, kWarn, g.filesError.c_str(), kContentW - 8);
             }
             if (Button("close", right - 110, by, 110, 40, "Close", false))
                 *quit = true;
@@ -1405,7 +1446,9 @@ Nav DrawWizard(HWND hwnd, bool* quit)
         { "Your Quest", "Plug it in with a USB cable and put the headset on." },
         { "Done", "FragmentsVR is installed." },
     };
-    if (g.step < 4)
+    if (g.questOnly)
+        Header("Your Quest", "Plug it in with a USB cable and put the headset on. This puts the newest FragmentsVR app on it.");
+    else if (g.step < 4)
         Header(titles[g.step][0], titles[g.step][1]);
 
     bool questDone = g.quest.install == Phase::Ok;
@@ -1435,19 +1478,31 @@ Nav DrawWizard(HWND hwnd, bool* quit)
         if (qi == Phase::Running) {
             Button("qbusy", right - 150, by, 150, 40, "Installing...", true, false);
         } else if (qi == Phase::Ok) {
-            if (Button("qnext", right - 110, by, 110, 40, "Next", true))
-                nav.next = true;
+            if (Button("qnext", right - 110, by, 110, 40, g.questOnly ? "Close" : "Next", true)) {
+                if (g.questOnly)
+                    *quit = true;
+                else
+                    nav.next = true;
+            }
         } else if (found) {
             if (Button("qinstall", right - 170, by, 170, 40, "Install on Quest", true)) {
                 g.quest.install = Phase::Running;
                 g.quest.pct = 0.1f;
                 std::thread(QuestInstall).detach();
             }
-            if (Button("qskip", right - 170 - 90 - 10, by, 90, 40, "Skip", false))
-                nav.skip = true;
+            if (Button("qskip", right - 170 - 90 - 10, by, 90, 40, g.questOnly ? "Cancel" : "Skip", false)) {
+                if (g.questOnly)
+                    *quit = true;
+                else
+                    nav.skip = true;
+            }
         } else {
-            if (Button("qskip2", right - 110, by, 110, 40, "Skip", true))
-                nav.skip = true;
+            if (Button("qskip2", right - 110, by, 110, 40, g.questOnly ? "Cancel" : "Skip", true)) {
+                if (g.questOnly)
+                    *quit = true;
+                else
+                    nav.skip = true;
+            }
         }
         break;
     }
@@ -1580,10 +1635,13 @@ void LoadFonts()
     const float size = 14.0f * g_k;
     g_fonts.regular = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", size);
     g_fonts.semibold = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf", size);
+    g_fonts.bold = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", size);
     if (!g_fonts.regular)
         g_fonts.regular = io.Fonts->AddFontDefault();
     if (!g_fonts.semibold)
         g_fonts.semibold = g_fonts.regular;
+    if (!g_fonts.bold)
+        g_fonts.bold = g_fonts.semibold;
 }
 
 // Minimize and close, drawn in the top-right corner in place of the system title bar.
@@ -1718,8 +1776,99 @@ void Demo(int variant)
     case 15: g.step = 2; g.quest.offline = 1; break;
     case 16: g.step = 2; g.quest.scanned = false; g.quest.scanning = true; g.quest.scanBegan = -100; break;
     case 13: g.files = Phase::Running; g.filesPct = 0.6f; g.confirmed = true; break;
+    case 17: g.step = 2; g.questOnly = true; g.quest.devices = { { "x", "Quest 2" } }; break; // /quest (stays set: last)
     default: break;
     }
+}
+
+// ---------------------------------------------------------------- one-click update (/update)
+
+std::vector<DWORD> FindPids(const wchar_t* exe)
+{
+    std::vector<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return pids;
+    PROCESSENTRY32W e{ sizeof e };
+    for (BOOL more = Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e))
+        if (_wcsicmp(e.szExeFile, exe) == 0)
+            pids.push_back(e.th32ProcessID);
+    CloseHandle(snap);
+    return pids;
+}
+
+// Like clicking the X on every visible window of these processes (a normal close: they save first).
+void CloseWindowsOf(const std::vector<DWORD>& pids)
+{
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            const auto* list = reinterpret_cast<const std::vector<DWORD>*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (IsWindowVisible(hwnd) && std::find(list->begin(), list->end(), pid) != list->end())
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&pids));
+}
+
+void WriteUpdateResult(bool ok, const std::string& text)
+{
+    wchar_t* local = nullptr;
+    SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local);
+    const fs::path dir = fs::path(local ? local : L".") / L"FragmentsVR";
+    CoTaskMemFree(local);
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    std::ofstream f(dir / L"update_result.txt", std::ios::trunc);
+    f << (ok ? "ok" : "fail") << "\n" << text << "\n";
+}
+
+// Never force-closes anything: if SteamVR won't close, the update stops and says so.
+int RunUpdate(DWORD gamePid)
+{
+    if (!g.payload.valid()) {
+        WriteUpdateResult(false, "The downloaded installer is damaged. Check for updates again.");
+        return 1;
+    }
+    // A running game makes SteamVR ask on the desktop before quitting; the user already
+    // agreed in the panel, so close the game first, normally.
+    if (gamePid) {
+        if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, gamePid)) {
+            CloseWindowsOf({ gamePid });
+            WaitForSingleObject(h, 15000);
+            CloseHandle(h);
+        }
+    }
+    const bool steamVrWasRunning = !FindPids(L"vrserver.exe").empty() || !FindPids(L"vrmonitor.exe").empty();
+    CloseWindowsOf(FindPids(L"vrmonitor.exe"));
+    for (int i = 0; i < 400 && SteamVrRunning(); ++i) // 40 s: SteamVR, then the panel (which quits with it)
+        Sleep(100);
+    if (SteamVrRunning()) {
+        WriteUpdateResult(false, "SteamVR didn't close, so nothing was changed. Close SteamVR and try again.");
+        return 1;
+    }
+    Sleep(1500); // SteamVR's helpers let go of their files
+    InstallFiles();
+    StopAdb();
+    const bool ok = g.files == Phase::Ok;
+    WriteUpdateResult(ok, ok ? std::string(kVersion) : g.filesError);
+    if (steamVrWasRunning) {
+        const fs::path start = g.runtime / L"bin" / L"win64" / L"vrstartup.exe";
+        std::error_code ec;
+        if (!g.runtime.empty() && fs::exists(start, ec)) {
+            std::wstring cmd = L"\"" + start.wstring() + L"\"";
+            STARTUPINFOW si{ sizeof si };
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        } else {
+            ShellExecuteW(nullptr, L"open", L"steam://rungameid/250820", nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    }
+    return ok ? 0 : 1;
 }
 
 } // namespace
@@ -1730,7 +1879,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     fs::path shotDir;
-    bool silent = false;
+    bool silent = false, update = false;
+    DWORD closePid = 0;
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wchar_t* local = nullptr;
@@ -1752,6 +1902,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
             g.dryRun = true;
         } else if (_wcsicmp(a.c_str(), L"/silent") == 0) {
             silent = true;
+        } else if (_wcsicmp(a.c_str(), L"/quest") == 0) {
+            g.questOnly = true;
+        } else if (_wcsicmp(a.c_str(), L"/update") == 0) {
+            update = true;
+        } else if (_wcsnicmp(a.c_str(), L"/closepid=", 10) == 0) {
+            closePid = static_cast<DWORD>(_wtoi(a.c_str() + 10));
         } else if (a == L"--shot" && i + 1 < argc) {
             g.shotMode = true;
             shotDir = argv[++i];
@@ -1772,6 +1928,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     g.payload = LoadPayload();
     if (!g.uninstallMode)
         RunChecks();
+    if (update && !g.uninstallMode && !g.shotMode) {
+        const int r = g.dryRun ? (WriteUpdateResult(true, kVersion), 0) : RunUpdate(closePid);
+        return r;
+    }
     if (silent) { // no window: do it and report through the exit code
         if (g.uninstallMode)
             Uninstall();
@@ -1782,7 +1942,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
             SpawnSelfDelete();
         return g.files == Phase::Ok ? 0 : 1;
     }
-    g.scanning = !g.shotMode && !g.uninstallMode;
+    if (g.questOnly && !g.shotMode && !g.uninstallMode) {
+        // Run from the installed copy (uninstall.exe): its folder holds quest\FragmentsVR.apk and adb.
+        if (!g.dryRun)
+            g.dir = SelfPath().parent_path();
+        g.step = 2;
+        g.quest.lastScan = -100;
+    }
+    g.scanning = !g.shotMode && !g.uninstallMode && !g.questOnly;
     g.scanStart = 0;
 
     WNDCLASSEXW wc{ sizeof wc, CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"FragmentsVRSetup", nullptr };
@@ -1871,7 +2038,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (g.shotMode) {
         std::error_code ec;
         fs::create_directories(shotDir, ec);
-        for (int v = g.uninstallMode ? 11 : 0; v <= (g.uninstallMode ? 13 : 16); ++v) {
+        for (int v = g.uninstallMode ? 11 : 0; v <= (g.uninstallMode ? 13 : 17); ++v) {
             if (!g.uninstallMode && v >= 11 && v <= 13)
                 continue;
             Demo(v);
