@@ -11,3 +11,6 @@ __pycache__/
 # local handoff notes
 /NOTES.md
 /CLAUDE.md
+
+# design sketches, kept local
+/docs/mockups/
