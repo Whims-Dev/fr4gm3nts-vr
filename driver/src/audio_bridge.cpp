@@ -17,6 +17,15 @@ using Microsoft::WRL::ComPtr;
 
 namespace fvr {
 
+struct SampleFormat
+{
+    bool isFloat = true;
+    uint32_t bits = 32;
+    uint32_t channels = 2;
+    uint32_t rate = 48000;
+    uint32_t blockAlign = 8;
+};
+
 namespace {
 
 // PKEY_Device_FriendlyName, spelled out so this file doesn't need INITGUID tricks.
@@ -81,16 +90,57 @@ ComPtr<IMMDevice> OpenEndpoint(const std::wstring& id)
     return dev;
 }
 
-// The shared-mode mix format: float32 almost always, PCM16/32 handled too.
-struct SampleFormat
+// IPolicyConfig: the undocumented interface the Sound control panel uses to set an endpoint's
+// "Default Format" (EarTrumpet and SoundSwitch use the same one). Only the first methods are declared;
+// the vtable order up to SetDeviceFormat is what matters.
+MIDL_INTERFACE("f8679f50-850a-41cf-9c72-430f290290c8")
+IPolicyConfig : public IUnknown
 {
-    bool isFloat = true;
-    uint32_t bits = 32;
-    uint32_t channels = 2;
-    uint32_t rate = 48000;
-    uint32_t blockAlign = 8;
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR id, WAVEFORMATEX** format) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR id, INT useDefault, WAVEFORMATEX** format) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR id) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR id, WAVEFORMATEX* endpointFormat, WAVEFORMATEX* mixFormat) = 0;
 };
+const CLSID kPolicyConfigClient = { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
 
+// Steam's virtual mic passes samples from its playback side ("Speakers (Steam Streaming Microphone)")
+// to its recording side as they are. If Windows gave the two sides different rates or channel
+// counts (seen on a PC where FragmentsVR's installer added the device: one side 44100 Hz), apps
+// hear the voice slowed down and deep. Give the recording side the playback side's format.
+void MatchMicFormats(const std::wstring& renderId, const std::wstring& recordingId, bool quiet)
+{
+    ComPtr<IPolicyConfig> policy;
+    if (FAILED(CoCreateInstance(kPolicyConfigClient, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&policy)))) {
+        if (!quiet)
+            Log("audio: can't check the virtual microphone's formats");
+        return;
+    }
+    WAVEFORMATEX *play = nullptr, *rec = nullptr, *playMix = nullptr;
+    if (SUCCEEDED(policy->GetDeviceFormat(renderId.c_str(), 0, &play)) &&
+        SUCCEEDED(policy->GetDeviceFormat(recordingId.c_str(), 0, &rec)) &&
+        SUCCEEDED(policy->GetMixFormat(renderId.c_str(), &playMix))) {
+        static bool s_failedOnce = false; // log a failure to match once, not every 2 s
+        if (play->nSamplesPerSec == rec->nSamplesPerSec && play->nChannels == rec->nChannels) {
+            if (!quiet)
+                Log("audio: virtual microphone sides match (%lu Hz, %u ch)", play->nSamplesPerSec, play->nChannels);
+        } else {
+            const HRESULT hr = policy->SetDeviceFormat(recordingId.c_str(), play, playMix);
+            if (SUCCEEDED(hr) || !s_failedOnce)
+                Log("audio: virtual microphone recording side was %lu Hz %u ch, playback side %lu Hz %u ch: %s (0x%08lx)",
+                rec->nSamplesPerSec, rec->nChannels, play->nSamplesPerSec, play->nChannels,
+                SUCCEEDED(hr) ? "matched them" : "COULD NOT match them, the voice will sound slowed",
+                static_cast<unsigned long>(hr));
+            s_failedOnce = FAILED(hr);
+        }
+    } else if (!quiet) {
+        Log("audio: can't read the virtual microphone's formats");
+    }
+    CoTaskMemFree(play);
+    CoTaskMemFree(rec);
+    CoTaskMemFree(playMix);
+}
+
+// The shared-mode mix format: float32 almost always, PCM16/32 handled too.
 SampleFormat Describe(const WAVEFORMATEX* f)
 {
     SampleFormat s;
@@ -358,43 +408,80 @@ void AudioBridge::OnMicPacket(const proto::AudioPacketHeader& h, const int16_t* 
 void AudioBridge::MicThread()
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    ComPtr<IMMDevice> dev = OpenEndpoint(m_micRenderId);
-    ComPtr<IAudioClient> client;
-    WAVEFORMATEX* mix = nullptr;
-    if (!dev || FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) ||
-        FAILED(client->GetMixFormat(&mix))) {
-        Log("audio: can't open the virtual microphone");
-        CoUninitialize();
-        return;
-    }
-    const SampleFormat fmt = Describe(mix);
-    m_micFormat = FormatName(fmt);
-    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, mix, nullptr);
-    CoTaskMemFree(mix);
-    ComPtr<IAudioRenderClient> render;
-    UINT32 bufferFrames = 0;
-    if (FAILED(hr) || FAILED(client->SetEventHandle(event)) || FAILED(client->GetBufferSize(&bufferFrames)) ||
-        FAILED(client->GetService(IID_PPV_ARGS(&render))) || FAILED(client->Start())) {
-        Log("audio: virtual microphone playback failed (0x%08lx)", static_cast<unsigned long>(hr));
+    const std::wstring recording = FindEndpoint(eCapture, L"Steam Streaming Microphone");
+    bool firstOpen = true;
+    // Reopens whenever the stream dies: changing either side's format in Sound settings (or our
+    // own MatchMicFormats) invalidates it, and before this the mic then stayed silent until SteamVR
+    // restarted.
+    while (m_running) {
+        if (!firstOpen) {
+            for (int i = 0; i < 10 && m_running; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!m_running)
+                break;
+        }
+        if (!recording.empty())
+            MatchMicFormats(m_micRenderId, recording, !firstOpen);
+        const bool quiet = !firstOpen;
+        firstOpen = false;
+        ComPtr<IMMDevice> dev = OpenEndpoint(m_micRenderId);
+        ComPtr<IAudioClient> client;
+        WAVEFORMATEX* mix = nullptr;
+        if (!dev || FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) ||
+            FAILED(client->GetMixFormat(&mix))) {
+            if (!quiet)
+                Log("audio: can't open the virtual microphone, retrying");
+            continue;
+        }
+        const SampleFormat fmt = Describe(mix);
+        m_micFormat = FormatName(fmt);
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, mix, nullptr);
+        CoTaskMemFree(mix);
+        ComPtr<IAudioRenderClient> render;
+        UINT32 bufferFrames = 0;
+        if (FAILED(hr) || FAILED(client->SetEventHandle(event)) || FAILED(client->GetBufferSize(&bufferFrames)) ||
+            FAILED(client->GetService(IID_PPV_ARGS(&render))) || FAILED(client->Start())) {
+            if (!quiet)
+                Log("audio: virtual microphone playback failed (0x%08lx), retrying", static_cast<unsigned long>(hr));
+            CloseHandle(event);
+            continue;
+        }
+        Log("audio: virtual microphone ready (%s)", m_micFormat.c_str());
+        RunMicStream(client.Get(), render.Get(), event, bufferFrames, fmt, recording);
+        client->Stop();
         CloseHandle(event);
-        CoUninitialize();
-        return;
     }
-    Log("audio: virtual microphone ready (%s)", m_micFormat.c_str());
+    CoUninitialize();
+}
 
+void AudioBridge::RunMicStream(IAudioClient* client, IAudioRenderClient* render, void* event, uint32_t bufferFrames,
+    const SampleFormat& fmt, const std::wstring& recording)
+{
     double phase = 0.0; // fractional position between ring samples (resampling)
+    auto lastFormatLook = std::chrono::steady_clock::now();
     while (m_running) {
         WaitForSingleObject(event, 100);
+        // Someone may change the recording side's format by hand while we play: match it again.
+        if (!recording.empty() && std::chrono::steady_clock::now() - lastFormatLook > std::chrono::seconds(2)) {
+            lastFormatLook = std::chrono::steady_clock::now();
+            MatchMicFormats(m_micRenderId, recording, true);
+        }
         UINT32 padding = 0;
-        if (FAILED(client->GetCurrentPadding(&padding)))
-            continue;
+        HRESULT hr = client->GetCurrentPadding(&padding);
+        if (FAILED(hr)) {
+            Log("audio: virtual microphone stream lost (0x%08lx), reopening", static_cast<unsigned long>(hr));
+            return;
+        }
         const UINT32 frames = bufferFrames - padding;
         if (frames == 0)
             continue;
         BYTE* out = nullptr;
-        if (FAILED(render->GetBuffer(frames, &out)))
-            continue;
+        hr = render->GetBuffer(frames, &out);
+        if (FAILED(hr)) {
+            Log("audio: virtual microphone stream lost (0x%08lx), reopening", static_cast<unsigned long>(hr));
+            return;
+        }
 
         bool wroteAny = false;
         {
@@ -430,9 +517,6 @@ void AudioBridge::MicThread()
         }
         render->ReleaseBuffer(frames, wroteAny ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
     }
-    client->Stop();
-    CloseHandle(event);
-    CoUninitialize();
 }
 
 std::string AudioBridge::LevelLines()

@@ -11,7 +11,12 @@
 #include <thread>
 #include <vector>
 
+struct IAudioClient;
+struct IAudioRenderClient;
+
 namespace fvr {
+
+struct SampleFormat; // audio_bridge.cpp
 
 // Sound between SteamVR and the headset, using the virtual audio devices Steam installs (the
 // FragmentsVR installer adds them from Steam's own files when they're missing):
@@ -51,6 +56,9 @@ public:
 private:
     void CaptureThread();
     void MicThread();
+    // Plays the headset mic into an opened stream; returns when the stream dies or on Stop.
+    void RunMicStream(IAudioClient* client, IAudioRenderClient* render, void* event, uint32_t bufferFrames,
+        const SampleFormat& fmt, const std::wstring& recording);
     // Looks for Steam's devices; starts the mic when its device appears. Capture thread.
     void FindSteamDevices(bool tellHeadset);
 

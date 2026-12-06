@@ -794,7 +794,11 @@ static void DrawBodyCard(Ui& ui, float width)
         const float fade = std::clamp(1.0f - (a.depth + e.depth) / 4.4f, 0.4f, 1.0f);
         dl->AddLine(a.s, e.s, U32(estC, fade), 5.0f * k * (a.persp + e.persp) * 0.5f);
     }
-    for (int i : { Neck, SL, SR, EL, ER, Chest, PL, PR, KL, KR }) {
+    // Grey dots only where nothing is tracked (a tracker draws its own square there). The two hip-side
+    // corners get none: between the hip and the knees they looked like extra thigh trackers.
+    for (int i : { Neck, SL, SR, EL, ER, Chest, KL, KR }) {
+        if (real[i])
+            continue;
         const float fade = std::clamp(1.0f - P[i].depth / 2.2f, 0.45f, 1.0f);
         dl->AddCircleFilled(P[i].s, 6 * k * P[i].persp, U32(estC, fade));
     }
