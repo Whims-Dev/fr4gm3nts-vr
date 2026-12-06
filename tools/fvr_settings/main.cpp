@@ -2093,40 +2093,53 @@ void DrawBodyCard(Ui& ui, float width)
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->PushClipRect(p0, ImVec2(p0.x + viewW, p0.y + viewH), true);
-    const ImVec2 c(p0.x + viewW * 0.5f, p0.y + viewH * 0.82f);
-    const float scale = viewH * 0.43f; // pixels per metre
+    const ImVec2 c(p0.x + viewW * 0.5f, p0.y + viewH * 0.44f);
+    const float scale = viewH * 0.46f; // pixels per metre
     const float ya = ui.viewYaw * 3.14159265f / 180.0f, pa = ui.viewPitch * 3.14159265f / 180.0f;
     const float yawH = std::atan2(b.headFwd[0], -b.headFwd[1]);
-    // world (standing) -> body-local (head at the origin of the floor plane, facing -z) -> screen
-    struct Pt { ImVec2 s; float depth; };
-    auto proj = [&](float x, float y, float z) {
-        x -= b.head[0];
-        z -= b.head[2];
-        const float lx = x * std::cos(yawH) + z * std::sin(yawH), lz = -x * std::sin(yawH) + z * std::cos(yawH);
-        const float x1 = lx * std::cos(ya) + lz * std::sin(ya), z1 = -lx * std::sin(ya) + lz * std::cos(ya);
-        const float y2 = y * std::cos(pa) - z1 * std::sin(pa), z2 = y * std::sin(pa) + z1 * std::cos(pa);
-        return Pt{ ImVec2(c.x + x1 * scale, c.y - y2 * scale), z2 };
+    // Body-local coordinates: x to your right, y up, z backward (so forward is -z), origin on the floor under the head.
+    struct Pt { ImVec2 s; float depth, persp; };
+    auto proj = [&](const float* p) {
+        const float x = p[0], y = p[1] - 0.9f, z = p[2];
+        const float xr = x * std::cos(ya) + z * std::sin(ya), zr = -x * std::sin(ya) + z * std::cos(ya);
+        const float yr = y * std::cos(pa) - zr * std::sin(pa), z2 = y * std::sin(pa) + zr * std::cos(pa);
+        const float s = 5.2f / (5.2f + z2); // a little perspective, like the mock
+        return Pt{ ImVec2(c.x + xr * s * scale, c.y - yr * s * scale), z2, s };
+    };
+    auto toLocal = [&](const float* w, float* o) {
+        const float x = w[0] - b.head[0], z = w[2] - b.head[2];
+        o[0] = x * std::cos(yawH) + z * std::sin(yawH);
+        o[1] = w[1];
+        o[2] = -x * std::sin(yawH) + z * std::cos(yawH);
     };
     // floor ring + front arrow
     {
-        ImVec2 ring[48];
-        for (int i = 0; i < 48; ++i) {
-            const float t = i / 48.0f * 6.2831853f;
-            // ring point in body-local coordinates, converted back to standing coordinates
-            const float lx = std::cos(t) * 0.55f, lz = std::sin(t) * 0.55f;
-            const float wx = b.head[0] + lx * std::cos(yawH) - lz * std::sin(yawH), wz = b.head[2] + lx * std::sin(yawH) + lz * std::cos(yawH);
-            ring[i] = proj(wx, 0, wz).s;
+        ImVec2 ring[40];
+        for (int i = 0; i < 40; ++i) {
+            const float t = i / 40.0f * 6.2831853f, q[3] = { std::cos(t) * 0.5f, 0, std::sin(t) * 0.5f };
+            ring[i] = proj(q).s;
         }
-        dl->AddPolyline(ring, 48, U32(col::Pale, 0.30f), ImDrawFlags_Closed, 1.5f * k);
-        const float fx = b.head[0] + 0.55f * std::sin(yawH), fz = b.head[2] - 0.55f * std::cos(yawH);
-        const Pt f = proj(fx, 0, fz);
-        dl->AddCircleFilled(f.s, 5 * k, U32(col::Accent));
-        dl->AddText(g_fonts.semibold, g_fonts.base * 0.7f, ImVec2(f.s.x + 8 * k, f.s.y - 8 * k), U32(col::Accent), "Front");
+        dl->AddPolyline(ring, 40, U32(ImVec4(0.227f, 0.204f, 0.322f, 1)), ImDrawFlags_Closed, 2.0f * k);
+        const float o[3] = { 0, 0, 0 }, f[3] = { 0, 0, -0.5f };
+        const Pt a = proj(o), fp = proj(f);
+        dl->AddLine(a.s, fp.s, U32(col::Accent, 0.8f), 3.0f * k);
+        dl->AddCircleFilled(fp.s, 6 * k, U32(col::Accent));
+        dl->AddText(g_fonts.bold, g_fonts.base * 0.72f, ImVec2(fp.s.x + 10 * k, fp.s.y - 2 * k), U32(col::Accent), "Front");
     }
-    // joints
-    struct J { float p[3]; bool real; ImVec4 color; };
-    const float hy = std::max(b.head[1], 1.2f);
-    const float hx = b.head[0], hz = b.head[2];
+    // The mock's pose in metres (side, up, back), scaled to your height; real positions override it.
+    enum { Head, Neck, SL, SR, EL, ER, HL, HR, Chest, Pelvis, PL, PR, KL, KR, FL, FR, JN };
+    const float def[JN][3] = { { 0, 1.68f, -0.02f }, { 0, 1.50f, 0 }, { -0.19f, 1.46f, 0 }, { 0.19f, 1.46f, 0 }, { -0.26f, 1.18f, -0.06f },
+        { 0.26f, 1.18f, -0.06f }, { -0.27f, 0.92f, -0.18f }, { 0.27f, 0.92f, -0.18f }, { 0, 1.26f, -0.03f }, { 0, 0.96f, 0 },
+        { -0.09f, 0.92f, 0 }, { 0.09f, 0.92f, 0 }, { -0.10f, 0.52f, -0.07f }, { 0.10f, 0.52f, -0.07f }, { -0.11f, 0.06f, 0.04f },
+        { 0.11f, 0.06f, -0.12f } };
+    const float hs = std::max(b.head[1], 1.2f) / 1.68f;
+    float J[JN][3];
+    bool real[JN] = {};
+    for (int i = 0; i < JN; ++i)
+        for (int a = 0; a < 3; ++a)
+            J[i][a] = def[i][a] * (a == 2 ? 1.0f : hs);
+    J[Head][1] = std::max(b.head[1], 1.2f);
+    real[Head] = true;
     auto find = [&](int role) -> const Ui::BodyView::Tracker* {
         for (const auto& t : b.trackers)
             if (t.role == role)
@@ -2136,90 +2149,91 @@ void DrawBodyCard(Ui& ui, float width)
     const auto* hipT = find(0);
     const auto* lfT = find(1);
     const auto* rfT = find(2);
-    // The body's left/right in standing coordinates (head's right vector).
-    const float rx = std::cos(yawH), rz = std::sin(yawH);
-    auto at = [&](float side, float up, float fwd, float* out) {
-        out[0] = hx + rx * side + std::sin(yawH) * fwd;
-        out[1] = up;
-        out[2] = hz + rz * side - std::cos(yawH) * fwd;
+    auto setReal = [&](int j, const float* w) {
+        toLocal(w, J[j]);
+        real[j] = true;
     };
-    float neck[3], hip[3], shL[3], shR[3], hipL[3], hipR[3], kneeL[3], kneeR[3], footL[3], footR[3], elL[3], elR[3], handL[3], handR[3], head[3] = { hx, hy, hz };
-    at(0, hy - 0.14f, -0.02f, neck);
-    if (hipT)
-        std::copy(hipT->p, hipT->p + 3, hip);
-    else
-        at(0, hy * 0.58f, 0, hip);
-    at(-0.19f, hy - 0.20f, 0, shL);
-    at(0.19f, hy - 0.20f, 0, shR);
-    at(-0.10f, hip[1], 0, hipL);
-    at(0.10f, hip[1], 0, hipR);
+    if (hipT) {
+        setReal(Pelvis, hipT->p);
+        for (int s2 : { PL, PR })
+            J[s2][1] = J[Pelvis][1];
+        J[PL][0] = J[Pelvis][0] - 0.09f, J[PR][0] = J[Pelvis][0] + 0.09f;
+        for (int a = 0; a < 3; a += 2) // chest between neck and pelvis
+            J[Chest][a] = J[Neck][a] + (J[Pelvis][a] - J[Neck][a]) * 0.44f;
+        J[Chest][1] = J[Neck][1] + (J[Pelvis][1] - J[Neck][1]) * 0.44f;
+    }
     if (lfT)
-        std::copy(lfT->p, lfT->p + 3, footL);
-    else
-        at(-0.12f, 0.03f, 0, footL);
+        setReal(FL, lfT->p);
     if (rfT)
-        std::copy(rfT->p, rfT->p + 3, footR);
-    else
-        at(0.12f, 0.03f, 0, footR);
-    for (int i = 0; i < 3; ++i) {
-        kneeL[i] = (hipL[i] + footL[i]) * 0.5f;
-        kneeR[i] = (hipR[i] + footR[i]) * 0.5f;
+        setReal(FR, rfT->p);
+    for (int h2 = 0; h2 < 2; ++h2)
+        if (b.hand[h2])
+            setReal(h2 ? HR : HL, b.handPos[h2]);
+    // knees sit halfway between hip and foot, nudged forward; elbows halfway between shoulder and hand
+    for (int s2 = 0; s2 < 2; ++s2) {
+        const int pl = s2 ? PR : PL, kn = s2 ? KR : KL, ft = s2 ? FR : FL;
+        for (int a = 0; a < 3; ++a)
+            J[kn][a] = (J[pl][a] + J[ft][a]) * 0.5f;
+        J[kn][2] -= 0.07f;
+        const int sh = s2 ? SR : SL, el = s2 ? ER : EL, hd = s2 ? HR : HL;
+        for (int a = 0; a < 3; ++a)
+            J[el][a] = (J[sh][a] + J[hd][a]) * 0.5f;
+        J[el][1] -= 0.04f;
+        J[el][2] += 0.05f;
+        J[el][0] += (s2 ? 0.05f : -0.05f);
     }
-    at(-0.22f, hy * 0.62f, 0.05f, handL);
-    at(0.22f, hy * 0.62f, 0.05f, handR);
-    if (b.hand[0])
-        std::copy(b.handPos[0], b.handPos[0] + 3, handL);
-    if (b.hand[1])
-        std::copy(b.handPos[1], b.handPos[1] + 3, handR);
-    for (int i = 0; i < 3; ++i) {
-        elL[i] = (shL[i] + handL[i]) * 0.5f;
-        elR[i] = (shR[i] + handR[i]) * 0.5f;
+    const ImVec4 estC(0.42f, 0.40f, 0.56f, 1);
+    static const int bones[][2] = { { Head, Neck }, { Neck, SL }, { Neck, SR }, { SL, EL }, { SR, ER }, { EL, HL }, { ER, HR }, { Neck, Chest },
+        { Chest, Pelvis }, { Pelvis, PL }, { Pelvis, PR }, { PL, KL }, { PR, KR }, { KL, FL }, { KR, FR } };
+    Pt P[JN];
+    for (int i = 0; i < JN; ++i)
+        P[i] = proj(J[i]);
+    for (const auto& bn : bones) {
+        const Pt &a = P[bn[0]], &e = P[bn[1]];
+        const float fade = std::clamp(1.0f - (a.depth + e.depth) / 4.4f, 0.4f, 1.0f);
+        dl->AddLine(a.s, e.s, U32(estC, fade), 5.0f * k * (a.persp + e.persp) * 0.5f);
     }
-    elL[1] -= 0.06f;
-    elR[1] -= 0.06f;
-    auto bone = [&](const float* a, const float* bb, bool real) {
-        const Pt pa2 = proj(a[0], a[1], a[2]), pb = proj(bb[0], bb[1], bb[2]);
-        const float depth = std::clamp(0.7f - (pa2.depth + pb.depth) * 0.25f, 0.35f, 1.0f);
-        dl->AddLine(pa2.s, pb.s, U32(real ? col::Pale : col::Dim, depth), 3.0f * k);
-    };
-    bone(neck, hip, hipT != nullptr);
-    bone(shL, shR, false);
-    bone(shL, elL, false);
-    bone(elL, handL, b.hand[0]);
-    bone(shR, elR, false);
-    bone(elR, handR, b.hand[1]);
-    bone(hipL, hipR, hipT != nullptr);
-    bone(hipL, kneeL, lfT != nullptr);
-    bone(kneeL, footL, lfT != nullptr);
-    bone(hipR, kneeR, rfT != nullptr);
-    bone(kneeR, footR, rfT != nullptr);
-    bone(neck, head, true);
-    // head
+    for (int i : { Neck, SL, SR, EL, ER, Chest, PL, PR, KL, KR }) {
+        const float fade = std::clamp(1.0f - P[i].depth / 2.2f, 0.45f, 1.0f);
+        dl->AddCircleFilled(P[i].s, 6 * k * P[i].persp, U32(estC, fade));
+    }
+    // headset: dark disc, pale rim, a visor bar
     {
-        const Pt h = proj(head[0], head[1] + 0.06f, head[2]);
-        dl->AddCircleFilled(h.s, 0.11f * scale, U32(col::Bg));
-        dl->AddCircle(h.s, 0.11f * scale, U32(col::Pale), 32, 2.5f * k);
-        const float fx = head[0] + std::sin(yawH) * 0.12f, fz = head[2] - std::cos(yawH) * 0.12f;
-        const Pt nose = proj(fx, head[1] + 0.06f, fz);
-        dl->AddCircleFilled(nose.s, 4 * k, U32(col::Accent));
+        const Pt& h = P[Head];
+        const float r = 24 * k * h.persp;
+        dl->AddCircleFilled(h.s, r, U32(col::Bg));
+        dl->AddCircle(h.s, r, U32(ImVec4(0.847f, 0.859f, 0.941f, 1)), 32, 4 * k * h.persp);
+        dl->AddRectFilled(ImVec2(h.s.x - r * 0.75f, h.s.y - r * 0.25f), ImVec2(h.s.x + r * 0.75f, h.s.y + r * 0.33f),
+            U32(ImVec4(0.847f, 0.859f, 0.941f, 1)), r * 0.3f);
     }
-    // controllers (pink L/R)
-    const char* ln[2] = { "L", "R" };
+    // controllers (pink with L / R)
     for (int i = 0; i < 2; ++i) {
-        const float* hp = i ? handR : handL;
-        const Pt h = proj(hp[0], hp[1], hp[2]);
-        dl->AddCircleFilled(h.s, 11 * k, U32(b.hand[i] ? col::Accent : col::Dim));
-        dl->AddCircle(h.s, 11 * k, U32(col::Ink), 20, 1.5f * k);
-        dl->AddText(g_fonts.bold, g_fonts.base * 0.62f, ImVec2(h.s.x - 4 * k, h.s.y - 8 * k), U32(col::Ink), ln[i]);
+        const Pt& h = P[i ? HR : HL];
+        const float r = 14 * k * h.persp;
+        dl->AddCircleFilled(h.s, r, U32(b.hand[i] ? col::Accent : estC));
+        dl->AddCircle(h.s, r, U32(ImVec4(0.07f, 0.024f, 0.043f, 1)), 24, 2 * k);
+        ImGui::PushFont(g_fonts.bold, g_fonts.base * 0.62f);
+        const ImVec2 ts = ImGui::CalcTextSize(i ? "R" : "L");
+        ImGui::PopFont();
+        dl->AddText(g_fonts.bold, g_fonts.base * 0.62f, ImVec2(h.s.x - ts.x * 0.5f, h.s.y - ts.y * 0.5f), U32(ImVec4(0.07f, 0.024f, 0.043f, 1)), i ? "R" : "L");
     }
-    // trackers (acid squares, coral when the battery is low)
-    for (size_t i = 0; i < b.trackers.size(); ++i) {
-        const auto& t = b.trackers[i];
-        const Pt q = proj(t.p[0], t.p[1], t.p[2]);
+    // trackers: dark rounded squares with a coloured outline and a centre dot; selected = pale ring
+    auto drawTracker = [&](int idx, int joint) {
+        const auto& t = b.trackers[idx];
+        const Pt& q = P[joint];
         const bool low = t.battery >= 0 && t.battery < 0.2f;
-        const float r = (static_cast<int>(i) == ui.selTracker ? 12.0f : 9.0f) * k;
-        dl->AddRectFilled(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(low ? col::Warn : col::Good), 3 * k);
-        dl->AddRect(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(col::Ink), 3 * k, 0, 1.5f * k);
+        const ImVec4 tc = low ? col::Warn : col::Good;
+        const float r = 13 * k * q.persp;
+        if (idx == ui.selTracker)
+            dl->AddCircle(q.s, r * 1.9f, U32(col::Text), 32, 3 * k);
+        dl->AddRectFilled(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(col::Bg), 8 * k);
+        dl->AddRect(ImVec2(q.s.x - r, q.s.y - r), ImVec2(q.s.x + r, q.s.y + r), U32(tc), 8 * k, 0, 5 * k * q.persp);
+        dl->AddCircleFilled(q.s, 4 * k, U32(tc));
+    };
+    for (size_t i = 0; i < b.trackers.size(); ++i) {
+        const int role = b.trackers[i].role;
+        if (role >= 0 && role <= 2)
+            drawTracker(static_cast<int>(i), role == 0 ? Pelvis : role == 1 ? FL : FR);
     }
     dl->PopClipRect();
     // legend
@@ -2236,9 +2250,11 @@ void DrawBodyCard(Ui& ui, float width)
             lx += 16 * k + ImGui::CalcTextSize(text).x + 16 * k;
             ImGui::PopFont();
         };
+        key(ImVec4(0.847f, 0.859f, 0.941f, 1), "Headset", false);
         key(col::Accent, "Controllers", false);
         key(col::Good, "Trackers", true);
-        key(col::Dim, "Estimated", false);
+        key(col::Warn, "Low battery", true);
+        key(ImVec4(0.42f, 0.40f, 0.56f, 1), "Estimated", false);
     }
     // tracker list
     ImGui::SetCursorScreenPos(ImVec2(p0.x + viewW + 24 * k, p0.y));
@@ -2263,7 +2279,11 @@ void DrawBodyCard(Ui& ui, float width)
         const bool low = t.battery >= 0 && t.battery < 0.2f;
         dl->AddRectFilled(ImVec2(rp.x + 10 * k, rp.y + rh * 0.5f - 7 * k), ImVec2(rp.x + 24 * k, rp.y + rh * 0.5f + 7 * k),
             U32(low ? col::Warn : col::Good), 3 * k);
-        dl->AddText(g_fonts.semibold, g_fonts.base * 0.95f, ImVec2(rp.x + 36 * k, rp.y + 8 * k), U32(col::Text), roleName[std::clamp(t.role, 0, 3)]);
+        dl->AddText(g_fonts.semibold, g_fonts.base * 0.95f, ImVec2(rp.x + 36 * k, rp.y + 6 * k), U32(col::Text), roleName[std::clamp(t.role, 0, 3)]);
+        {
+            const char* st = low ? "Low battery" : sel ? "Ringed in the figure" : "Tap to find it";
+            dl->AddText(g_fonts.regular, g_fonts.base * 0.75f, ImVec2(rp.x + 36 * k + 150 * k, rp.y + 10 * k), U32(low ? col::Warn : col::Dim), st);
+        }
         if (t.battery >= 0) {
             const float bx = rp.x + 36 * k, by = rp.y + 34 * k, bw = listW - 100 * k;
             dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + 8 * k), U32(col::Track), 4 * k);
