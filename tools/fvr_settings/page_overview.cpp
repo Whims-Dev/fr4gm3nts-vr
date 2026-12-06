@@ -508,6 +508,120 @@ static void UpdateResultCard(float width, const Updater::Snapshot& s)
     ImGui::Dummy(ImVec2(0, 4 * S()));
 }
 
+// A release's notes (GitHub markdown) drawn as formatted text: "#" headings, "- " / "* " bullets,
+// **bold**, `code` and [links](url) (the link's text only). The sections about how to update
+// ("Updating from ...") and which file to download ("Files") are left out: the card already
+// does both.
+static void ReleaseNotes(const std::string& md, float width)
+{
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float size = g_fonts.base * 0.85f, lineH = LineHeightOf(g_fonts.regular, size);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    float y = 0;
+    bool skipping = false, needGap = false;
+
+    // One block (heading, bullet or paragraph): words laid out left to right, wrapping at `right`.
+    auto block = [&](const std::string& text, float indent, ImFont* baseFont, float fontSize, ImVec4 baseColor) {
+        struct Word { std::string s; bool bold, code; bool spaceBefore; };
+        std::vector<Word> words;
+        bool bold = false, code = false, space = false;
+        std::string cur;
+        auto flush = [&] {
+            if (cur.empty())
+                return; // (a space before a style change stays with the next word)
+            words.push_back({ cur, bold, code, space });
+            space = false;
+            cur.clear();
+        };
+        for (size_t i = 0; i < text.size(); ++i) {
+            const char ch = text[i];
+            if (!code && ch == '*' && i + 1 < text.size() && text[i + 1] == '*') { flush(); bold = !bold; ++i; continue; }
+            if (ch == '`') { flush(); code = !code; continue; }
+            if (!code && ch == '[') { // [text](url) -> text
+                const size_t close = text.find("](", i);
+                const size_t end = close == std::string::npos ? close : text.find(')', close);
+                if (end != std::string::npos) {
+                    for (size_t j = i + 1; j < close; ++j) {
+                        if (text[j] == ' ') { flush(); space = true; }
+                        else cur += text[j];
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            if (ch == ' ') { flush(); space = true; continue; }
+            cur += ch;
+        }
+        flush();
+        const float spaceW = baseFont->CalcTextSizeA(fontSize, FLT_MAX, 0, " ").x;
+        float x = indent;
+        const float lh = LineHeightOf(baseFont, fontSize);
+        bool lineStart = true;
+        for (const Word& w : words) {
+            ImFont* f = w.bold && baseFont == g_fonts.regular ? g_fonts.semibold : baseFont;
+            const ImVec4 c = w.code ? col::Accent2 : w.bold ? col::Text : baseColor;
+            const float ww = f->CalcTextSizeA(fontSize, FLT_MAX, 0, w.s.c_str()).x;
+            float gap = !lineStart && w.spaceBefore ? spaceW : 0;
+            if (!lineStart && x + gap + ww > width) {
+                x = indent;
+                y += lh;
+                gap = 0;
+            }
+            x += gap;
+            dl->AddText(f, fontSize, ImVec2(origin.x + x, origin.y + y), ImGui::GetColorU32(c), w.s.c_str());
+            x += ww;
+            lineStart = false;
+        }
+        y += lh;
+    };
+
+    std::string para;
+    auto endPara = [&] {
+        if (!para.empty()) {
+            if (needGap) y += lineH * 0.45f;
+            block(para, 0, g_fonts.regular, size, col::Dim);
+            needGap = true;
+        }
+        para.clear();
+    };
+    size_t from = 0;
+    while (from <= md.size()) {
+        size_t nl = md.find('\n', from);
+        if (nl == std::string::npos) nl = md.size();
+        std::string line = md.substr(from, nl - from);
+        from = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t lead = line.find_first_not_of(' ');
+        const std::string body = lead == std::string::npos ? "" : line.substr(lead);
+        if (body.empty()) { endPara(); continue; }
+        if (body[0] == '#') {
+            endPara();
+            const std::string h = body.substr(std::min(body.find_first_not_of('#'), body.size()));
+            const std::string title = h.substr(std::min(h.find_first_not_of(' '), h.size()));
+            skipping = title.rfind("Updating", 0) == 0 || title == "Files";
+            if (skipping) continue;
+            if (needGap) y += lineH * 0.8f;
+            block(title, 0, g_fonts.semibold, g_fonts.base * 0.95f, col::Text);
+            y += lineH * 0.15f;
+            needGap = false;
+            continue;
+        }
+        if (skipping) continue;
+        if ((body[0] == '-' || body[0] == '*') && body.size() > 1 && body[1] == ' ') {
+            endPara();
+            if (needGap) y += lineH * 0.3f;
+            const float indent = 16 * S();
+            dl->AddCircleFilled(ImVec2(origin.x + 6 * S(), origin.y + y + lineH * 0.5f), 2.5f * S(), ImGui::GetColorU32(col::Accent), 12);
+            block(body.substr(2), indent, g_fonts.regular, size, col::Dim);
+            needGap = true;
+            continue;
+        }
+        if (!para.empty()) para += ' ';
+        para += body;
+    }
+    endPara();
+    ImGui::Dummy(ImVec2(width, y));
+}
 static void UpdateCard(float width)
 {
     const Updater::Snapshot s = g_updater.Get();
@@ -533,8 +647,8 @@ static void UpdateCard(float width)
     Text(g_fonts.semibold, g_fonts.base * 1.1f, col::Text, title);
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
     if (!s.notes.empty() && s.state == Updater::State::Available) {
-        std::string notes = s.notes.size() > 360 ? s.notes.substr(0, 360) + "..." : s.notes;
-        Text(g_fonts.regular, g_fonts.base * 0.85f, col::Dim, notes.c_str());
+        ImGui::Dummy(ImVec2(0, 2 * S()));
+        ReleaseNotes(s.notes, inner);
     }
     ImGui::Dummy(ImVec2(0, 6 * S()));
     const bool confirming = ImGui::GetTime() < g_updateConfirmUntil;

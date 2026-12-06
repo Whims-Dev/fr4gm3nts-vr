@@ -1678,15 +1678,27 @@ void DrawQuestStep()
         y += g.helpOpen ? 26 : 44;
     }
     Text(g_fonts.regular, 13, kLeft + 4, y, kBody, "Headset not showing up?");
-    ImVec2 ts = TextSize(g_fonts.regular, 13, "Headset not showing up? ");
-    const char* link = g.helpOpen ? "Hide the steps" : "How to turn on developer mode";
-    ImVec2 ls = TextSize(g_fonts.regular, 13, link);
-    ImGui::SetCursorScreenPos(ImVec2(K(kLeft + 4) + ts.x, K(y)));
-    if (ImGui::InvisibleButton("help", ls))
-        g.helpOpen = !g.helpOpen;
-    bool hov = ImGui::IsItemHovered();
-    ImGui::GetWindowDrawList()->AddText(g_fonts.regular, FS(13), ImVec2(K(kLeft + 4) + ts.x, K(y)), hov ? C(255, 140, 180) : kAccent, link);
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(K(kLeft + 4) + ts.x, K(y) + ls.y), ImVec2(K(kLeft + 4) + ts.x + ls.x, K(y) + ls.y), hov ? C(255, 140, 180) : kAccent);
+    {
+        // A small outlined pill with a chevron that opens the steps right here: an in-window
+        // control, not something that looks like a web link.
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const char* label = g.helpOpen ? "Hide the steps" : "How to turn on developer mode";
+        const float tw = TextSize(g_fonts.semibold, 13, "Headset not showing up?").x / g_k;
+        const ImVec2 ls = TextSize(g_fonts.semibold, 13, label);
+        const float bx = kLeft + 4 + tw + 12, by = y - 6, bw = ls.x / g_k + 44, bh = 28;
+        ImGui::SetCursorScreenPos(P(bx, by));
+        if (ImGui::InvisibleButton("help", ImVec2(K(bw), K(bh))))
+            g.helpOpen = !g.helpOpen;
+        const bool hov = ImGui::IsItemHovered();
+        const ImVec2 a = P(bx, by), b = P(bx + bw, by + bh);
+        dl->AddRectFilled(a, b, hov ? C(143, 155, 255, 0.22f) : C(143, 155, 255, 0.1f), K(bh * 0.5f));
+        dl->AddRect(a, b, kAccent2, K(bh * 0.5f), 0, K(1.5f));
+        dl->AddText(g_fonts.semibold, FS(13), ImVec2(a.x + K(14), (a.y + b.y - ls.y) * 0.5f), C(246, 243, 255), label);
+        const float cx = bx + bw - 17, cy = by + bh * 0.5f, s = 4; // chevron: down to open, up to close
+        const float d = g.helpOpen ? -1.0f : 1.0f;
+        dl->AddLine(P(cx - s, cy - d * s * 0.5f), P(cx, cy + d * s * 0.5f), C(246, 243, 255), K(1.6f));
+        dl->AddLine(P(cx, cy + d * s * 0.5f), P(cx + s, cy - d * s * 0.5f), C(246, 243, 255), K(1.6f));
+    }
     if (g.helpOpen) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         static const char* steps[] = {
@@ -1702,7 +1714,7 @@ void DrawQuestStep()
         float total = 0;
         for (const char* line : steps)
             total += TextSize(g_fonts.regular, 13, line, wrap).y / g_k + gap;
-        float boxTop = y + 28, boxH = total + 22 - gap;
+        float boxTop = y + 34, boxH = total + 22 - gap;
         dl->AddRectFilled(P(kLeft, boxTop), P(kLeft + kContentW, boxTop + boxH), kTile, K(16));
         dl->AddRectFilled(P(kLeft, boxTop + 14), P(kLeft + 3, boxTop + boxH - 14), kAccent2, K(2)); // a periwinkle edge: help, not a problem
         float ty = boxTop + 12;

@@ -152,6 +152,12 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     }
     if (g_shotUpdate) {
         const char* notes = "Quest app: pairing steps in the installer. SlashCo timer fixes. Several small bug fixes.";
+        std::string notesFile; // FVR_SHOT_NOTES=<file.md>: real release notes
+        if (const char* nf = std::getenv("FVR_SHOT_NOTES")) {
+            std::ifstream in(nf, std::ios::binary);
+            notesFile.assign(std::istreambuf_iterator<char>(in), {});
+            notes = notesFile.c_str();
+        }
         const Updater::State st[] = { Updater::State::Available, Updater::State::Available, Updater::State::Downloading,
             Updater::State::Ready, Updater::State::Failed };
         if (g_shotUpdate >= 5) {
