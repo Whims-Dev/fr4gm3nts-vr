@@ -24,7 +24,13 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Display controls: local dimming, gamma, brightness, contrast, saturation, and the headset's own
   picture filter (off, sharpening, or sharpening + super sampling)
 - Headset battery in SteamVR and the panel
-- Update check: the panel looks for a newer release on GitHub (once a day, can be turned off on the Overview page), downloads its installer, verifies the SHA-256 published beside it and opens it. Nothing installs without a click
+- Updates: the panel looks for a newer release on GitHub (once a day, can be turned off on the Overview page). **Update now**
+  downloads its installer, verifies the SHA-256 published beside it, closes the game and SteamVR normally, installs
+  and starts SteamVR again. Nothing installs without that click
+- The Quest app updates itself over Wi-Fi: the PC sends its newer copy when the headset connects, and the app installs
+  it the next time you leave it (no prompts after the installer's first install)
+- Play space: move the room by holding the right stick (Space drag), turn or flip it with the left (Space rotate,
+  upside down included), gravity with Moon / Mars / Earth / Jupiter strength and throw momentum
 - Headset-aware: Quest Pro and Quest 2 tested (Quest 3/3S should work, untested). The panel hides eye/face
   settings on headsets without them, and switching headsets needs no SteamVR restart (the driver starts
   with the union of the headsets it has seen)
@@ -66,11 +72,19 @@ To remove it, use *Installed apps* in Windows settings, or run `uninstall.exe` i
 folder. It asks first, and can also remove your settings and add-ons (both off by default).
 
 Installer switches: `/dryrun` (every screen works, nothing is installed), `/silent` (no window),
-`/dir=<folder>`, `/skipreg` (leave SteamVR's driver list alone), `/uninstall`.
+`/dir=<folder>`, `/skipreg` (leave SteamVR's driver list alone), `/uninstall`, `/update` (the panel's
+one-click update: no window, closes and restarts SteamVR), and `/quest` on the installed
+`uninstall.exe` (only the Your Quest page).
+
+The Quest install also gives the app its permissions (microphone, and eye and face tracking on Quest
+Pro; you can turn them off in the headset's settings) and lets it install its own updates, so after
+"Allow USB debugging" nothing in the headset asks for anything.
 
 Start SteamVR first, then open **FragmentsVR** on the headset: Library, the filter at the top
 right, **Unknown Sources**. While this driver is registered, Steam Link's driver won't activate;
-uninstall to switch back. The PC driver and Quest app must be the same protocol version.
+uninstall to switch back. The Quest app keeps itself up to date from the PC. A Quest app from
+0.1.1-beta or older can't: the panel says so and its **Install on my Quest** button reinstalls it
+over USB once.
 
 ## Requirements (building from source)
 
