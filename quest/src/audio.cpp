@@ -167,6 +167,7 @@ bool MicRecorder::Start(Sender send)
     // speakers doesn't get sent back into voice chat.
     AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
     AAudioStreamBuilder_setDataCallback(b, &MicRecorder::OnData, this);
+    AAudioStreamBuilder_setErrorCallback(b, &MicRecorder::OnError, this);
     AAudioStream* s = nullptr;
     const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
     AAudioStreamBuilder_delete(b);
@@ -174,8 +175,11 @@ bool MicRecorder::Start(Sender send)
         LOGE("microphone open failed: %s", AAudio_convertResultToText(r));
         return false;
     }
+    m_failed = false;
+    m_lastDataUs = NowUs();
     m_stream = s;
     m_rate = static_cast<uint32_t>(AAudioStream_getSampleRate(s));
+    m_pending.clear();
     m_pending.reserve(kMicFramesPerPacket);
     AAudioStream_requestStart(s);
     LOGI("microphone: %u Hz mono", m_rate);
@@ -191,9 +195,21 @@ void MicRecorder::Stop()
     }
 }
 
+void MicRecorder::OnError(AAudioStream*, void* selfPtr, aaudio_result_t error)
+{
+    LOGW("microphone error: %s", AAudio_convertResultToText(error));
+    static_cast<MicRecorder*>(selfPtr)->m_failed = true;
+}
+
+bool MicRecorder::Stalled() const
+{
+    return m_stream && (m_failed.load() || NowUs() - m_lastDataUs.load() > 2000000);
+}
+
 aaudio_data_callback_result_t MicRecorder::OnData(AAudioStream*, void* selfPtr, void* data, int32_t frames)
 {
     auto* self = static_cast<MicRecorder*>(selfPtr);
+    self->m_lastDataUs = NowUs();
     const auto* in = static_cast<const int16_t*>(data);
     uint8_t packet[sizeof(proto::AudioPacketHeader) + kMicFramesPerPacket * sizeof(int16_t)];
     uint64_t sum = 0, loud = 0;

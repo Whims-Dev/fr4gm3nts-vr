@@ -50,10 +50,18 @@ public:
     bool Start(Sender send); // needs RECORD_AUDIO permission
     void Stop();
     bool IsRunning() const { return m_stream != nullptr; }
+    // The stream reported an error, or delivered nothing for 2 s: Stop it so it's opened again.
+    // (Seen 2026-12-07: Android still listed the recording as active, but no data came, and the
+    // mic stayed silent until the app restarted.)
+    bool Stalled() const;
     void LogLevels(); // average / peak level and clipping since the last call
 
 private:
     static aaudio_data_callback_result_t OnData(AAudioStream* s, void* self, void* data, int32_t frames);
+    static void OnError(AAudioStream* s, void* self, aaudio_result_t error);
+
+    std::atomic<bool> m_failed{ false };
+    std::atomic<uint64_t> m_lastDataUs{ 0 }; // last data callback (or Start), NowUs()
 
     // Level meter (audio thread writes, LogLevels reads and resets).
     std::atomic<uint64_t> m_sumSquares{ 0 };

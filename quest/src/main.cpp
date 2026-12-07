@@ -807,6 +807,10 @@ void App::RenderFrame()
             RequestPermissions(m_app, missing);
             m_askedPermissions = true;
         }
+        if (m_mic.Stalled()) {
+            LOGW("microphone stalled (no audio for 2 s or an error): reopening");
+            m_mic.Stop();
+        }
         if (!m_mic.IsRunning() && HasPermission(m_app, kMic))
             m_mic.Start([this](const uint8_t* packet, size_t size) { m_net.SendMic(packet, size); });
         if ((m_hasEyeTracking && !m_face.EyesActive() && HasPermission(m_app, kEye)) ||
