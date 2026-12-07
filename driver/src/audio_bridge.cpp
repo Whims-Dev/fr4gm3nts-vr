@@ -81,6 +81,34 @@ std::wstring FindEndpoint(EDataFlow flow, const wchar_t* needle, std::wstring* n
     return {};
 }
 
+// Is one of the Steam endpoints we use turned off in Sound settings? (Playback side of both
+// devices, recording side of the mic; Steam's speakers have other recording endpoints we ignore.)
+bool SteamEndpointDisabled()
+{
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))))
+        return false;
+    for (const auto& [flow, needle] : { std::pair{ eRender, L"Steam Streaming" }, std::pair{ eCapture, L"Steam Streaming Microphone" } }) {
+        ComPtr<IMMDeviceCollection> list;
+        UINT count = 0;
+        if (FAILED(en->EnumAudioEndpoints(flow, DEVICE_STATE_DISABLED, &list)) || FAILED(list->GetCount(&count)))
+            continue;
+        for (UINT i = 0; i < count; ++i) {
+            ComPtr<IMMDevice> dev;
+            ComPtr<IPropertyStore> props;
+            if (FAILED(list->Item(i, &dev)) || FAILED(dev->OpenPropertyStore(STGM_READ, &props)))
+                continue;
+            PROPVARIANT name;
+            PropVariantInit(&name);
+            const bool steam = SUCCEEDED(props->GetValue(kFriendlyName, &name)) && name.vt == VT_LPWSTR && wcsstr(name.pwszVal, needle) != nullptr;
+            PropVariantClear(&name);
+            if (steam)
+                return true;
+        }
+    }
+    return false;
+}
+
 ComPtr<IMMDevice> OpenEndpoint(const std::wstring& id)
 {
     ComPtr<IMMDeviceEnumerator> en;
@@ -103,43 +131,6 @@ IPolicyConfig : public IUnknown
 };
 const CLSID kPolicyConfigClient = { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
 
-// Steam's virtual mic passes samples from its playback side ("Speakers (Steam Streaming Microphone)")
-// to its recording side as they are. If Windows gave the two sides different rates or channel
-// counts (seen on a PC where FragmentsVR's installer added the device: one side 44100 Hz), apps
-// hear the voice slowed down and deep. Give the recording side the playback side's format.
-void MatchMicFormats(const std::wstring& renderId, const std::wstring& recordingId, bool quiet)
-{
-    ComPtr<IPolicyConfig> policy;
-    if (FAILED(CoCreateInstance(kPolicyConfigClient, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&policy)))) {
-        if (!quiet)
-            Log("audio: can't check the virtual microphone's formats");
-        return;
-    }
-    WAVEFORMATEX *play = nullptr, *rec = nullptr, *playMix = nullptr;
-    if (SUCCEEDED(policy->GetDeviceFormat(renderId.c_str(), 0, &play)) &&
-        SUCCEEDED(policy->GetDeviceFormat(recordingId.c_str(), 0, &rec)) &&
-        SUCCEEDED(policy->GetMixFormat(renderId.c_str(), &playMix))) {
-        static bool s_failedOnce = false; // log a failure to match once, not every 2 s
-        if (play->nSamplesPerSec == rec->nSamplesPerSec && play->nChannels == rec->nChannels) {
-            if (!quiet)
-                Log("audio: virtual microphone sides match (%lu Hz, %u ch)", play->nSamplesPerSec, play->nChannels);
-        } else {
-            const HRESULT hr = policy->SetDeviceFormat(recordingId.c_str(), play, playMix);
-            if (SUCCEEDED(hr) || !s_failedOnce)
-                Log("audio: virtual microphone recording side was %lu Hz %u ch, playback side %lu Hz %u ch: %s (0x%08lx)",
-                rec->nSamplesPerSec, rec->nChannels, play->nSamplesPerSec, play->nChannels,
-                SUCCEEDED(hr) ? "matched them" : "COULD NOT match them, the voice will sound slowed",
-                static_cast<unsigned long>(hr));
-            s_failedOnce = FAILED(hr);
-        }
-    } else if (!quiet) {
-        Log("audio: can't read the virtual microphone's formats");
-    }
-    CoTaskMemFree(play);
-    CoTaskMemFree(rec);
-    CoTaskMemFree(playMix);
-}
-
 // The shared-mode mix format: float32 almost always, PCM16/32 handled too.
 SampleFormat Describe(const WAVEFORMATEX* f)
 {
@@ -154,6 +145,67 @@ SampleFormat Describe(const WAVEFORMATEX* f)
         s.isFloat = ext->SubFormat.Data1 == 3; // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
     }
     return s;
+}
+
+std::string FormatName(const SampleFormat& f);
+
+// An endpoint's "Default Format" in words, with the valid bits when they differ (24 in 32).
+std::string DeviceFormatName(const WAVEFORMATEX* f)
+{
+    std::string s = FormatName(Describe(f));
+    if (f->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+        const WORD valid = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(f)->Samples.wValidBitsPerSample;
+        if (valid && valid != f->wBitsPerSample)
+            s += " (" + std::to_string(valid) + " valid)";
+    }
+    return s;
+}
+
+// Steam's virtual mic passes the bytes from its playback side ("Speakers (Steam Streaming
+// Microphone)") to its recording side as they are, so the two "Default Format"s must be identical:
+// rate, channels AND bit depth. A different rate makes the voice slowed and deep; a different bit
+// depth (seen: recording side 24 bit) makes it delayed, slowed and chopped like a noise gate. Gives
+// the recording side the playback side's exact format. Logs both whenever they change.
+// Returns false when they differ and couldn't be matched.
+bool MatchMicFormats(const std::wstring& renderId, const std::wstring& recordingId, bool quiet)
+{
+    ComPtr<IPolicyConfig> policy;
+    if (FAILED(CoCreateInstance(kPolicyConfigClient, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&policy)))) {
+        if (!quiet)
+            Log("audio: can't check the virtual microphone's formats");
+        return true;
+    }
+    bool ok = true;
+    WAVEFORMATEX *play = nullptr, *rec = nullptr, *playMix = nullptr;
+    if (SUCCEEDED(policy->GetDeviceFormat(renderId.c_str(), 0, &play)) &&
+        SUCCEEDED(policy->GetDeviceFormat(recordingId.c_str(), 0, &rec)) &&
+        SUCCEEDED(policy->GetMixFormat(renderId.c_str(), &playMix))) {
+        static std::string s_lastSeen;   // both sides as last logged: log again only when it changes
+        static bool s_failedOnce = false; // log a failure to match once, not every 2 s
+        const std::string playName = DeviceFormatName(play), recName = DeviceFormatName(rec);
+        const std::string seen = "playback side " + playName + ", recording side " + recName;
+        if (playName == recName) {
+            if (!quiet || seen != s_lastSeen)
+                Log("audio: virtual microphone sides match (%s)", playName.c_str());
+            s_failedOnce = false;
+        } else {
+            const HRESULT hr = policy->SetDeviceFormat(recordingId.c_str(), play, playMix);
+            if (SUCCEEDED(hr) || !s_failedOnce)
+                Log("audio: virtual microphone %s: %s (0x%08lx)", seen.c_str(),
+                    SUCCEEDED(hr) ? "gave the recording side the playback side's format"
+                                  : "COULD NOT match them, the voice will sound slowed or choppy",
+                    static_cast<unsigned long>(hr));
+            s_failedOnce = FAILED(hr);
+            ok = SUCCEEDED(hr);
+        }
+        s_lastSeen = seen;
+    } else if (!quiet) {
+        Log("audio: can't read the virtual microphone's formats");
+    }
+    CoTaskMemFree(play);
+    CoTaskMemFree(rec);
+    CoTaskMemFree(playMix);
+    return ok;
 }
 
 float ReadSample(const BYTE* frame, const SampleFormat& f, uint32_t ch)
@@ -228,6 +280,10 @@ void AudioBridge::FindSteamDevices(bool tellHeadset)
     }
     m_playbackId = Utf8(m_gameRenderId);
     const bool changed = hadGame != !m_gameRenderId.empty() || hadMic != !m_micRenderId.empty();
+    const bool missing = m_gameRenderId.empty() || m_micRenderId.empty();
+    const bool off = missing && SteamEndpointDisabled();
+    if (off != m_steamAudioOff.exchange(off) && off)
+        Log("audio: some of Steam's audio devices are turned off in Sound settings");
     if (!tellHeadset) {
         if (m_gameRenderId.empty())
             Log("audio: 'Steam Streaming Speakers' not found - game sound from the PC's default output for now");
@@ -421,7 +477,7 @@ void AudioBridge::MicThread()
                 break;
         }
         if (!recording.empty())
-            MatchMicFormats(m_micRenderId, recording, !firstOpen);
+            m_micFormatsOk = MatchMicFormats(m_micRenderId, recording, !firstOpen);
         const bool quiet = !firstOpen;
         firstOpen = false;
         ComPtr<IMMDevice> dev = OpenEndpoint(m_micRenderId);
@@ -465,7 +521,7 @@ void AudioBridge::RunMicStream(IAudioClient* client, IAudioRenderClient* render,
         // Someone may change the recording side's format by hand while we play: match it again.
         if (!recording.empty() && std::chrono::steady_clock::now() - lastFormatLook > std::chrono::seconds(2)) {
             lastFormatLook = std::chrono::steady_clock::now();
-            MatchMicFormats(m_micRenderId, recording, true);
+            m_micFormatsOk = MatchMicFormats(m_micRenderId, recording, true);
         }
         UINT32 padding = 0;
         HRESULT hr = client->GetCurrentPadding(&padding);
@@ -552,8 +608,10 @@ std::string AudioBridge::StatsLines()
     const uint64_t game = m_packetsSent.load(), mic = m_micPackets.load();
     char b[160];
     // gameSource: 0 none, 1 Steam Streaming Speakers, 2 the PC's default output. micDevice: Steam's virtual mic exists.
-    snprintf(b, sizeof(b), "gameAudio=%d\nmic=%d\ngameSource=%d\nmicDevice=%d\n", game != m_statsGame ? 1 : 0, mic != m_statsMic ? 1 : 0,
-        m_gameSource.load(), m_micStarted.load() ? 1 : 0);
+    // steamAudioOff: some of Steam's endpoints are turned off in Sound settings. micFormats: 0 = its two sides differ.
+    snprintf(b, sizeof(b), "gameAudio=%d\nmic=%d\ngameSource=%d\nmicDevice=%d\nsteamAudioOff=%d\nmicFormats=%d\n",
+        game != m_statsGame ? 1 : 0, mic != m_statsMic ? 1 : 0, m_gameSource.load(), m_micStarted.load() ? 1 : 0,
+        m_steamAudioOff.load() ? 1 : 0, m_micFormatsOk.load() ? 1 : 0);
     m_statsGame = game;
     m_statsMic = mic;
     return b;

@@ -36,6 +36,8 @@
 #include <wintrust.h>
 #include <tlhelp32.h>
 #include <wincodec.h>
+#include <mmreg.h>
+#include <mmdeviceapi.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -510,6 +512,88 @@ int RemoveDuplicateSteamAudio()
     return removed;
 }
 
+// IPolicyConfig: the undocumented interface the Sound control panel uses (EarTrumpet and SoundSwitch
+// use it too). Only the vtable order up to SetEndpointVisibility matters.
+MIDL_INTERFACE("f8679f50-850a-41cf-9c72-430f290290c8")
+IPolicyConfig : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR, ERole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+const CLSID kPolicyConfigClient = { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
+const PROPERTYKEY kEndpointFriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+
+// IDs of the Steam endpoints the FragmentsVR driver uses that are turned off in Sound settings: the
+// playback side of both devices and the mic's recording side. Others (Steam's speakers also have
+// recording endpoints such as "Internal AUX Jack") are left as they are.
+std::vector<std::wstring> DisabledSteamEndpoints()
+{
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::vector<std::wstring> r;
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> en;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) {
+        for (const auto& [flow, needle] : { std::pair{ eRender, L"Steam Streaming" }, std::pair{ eCapture, L"Steam Streaming Microphone" } }) {
+            Microsoft::WRL::ComPtr<IMMDeviceCollection> list;
+            UINT count = 0;
+            if (FAILED(en->EnumAudioEndpoints(flow, DEVICE_STATE_DISABLED, &list)) || FAILED(list->GetCount(&count)))
+                continue;
+            for (UINT i = 0; i < count; ++i) {
+                Microsoft::WRL::ComPtr<IMMDevice> dev;
+                Microsoft::WRL::ComPtr<IPropertyStore> props;
+                if (FAILED(list->Item(i, &dev)) || FAILED(dev->OpenPropertyStore(STGM_READ, &props)))
+                    continue;
+                PROPVARIANT name;
+                PropVariantInit(&name);
+                const bool steam = SUCCEEDED(props->GetValue(kEndpointFriendlyName, &name)) && name.vt == VT_LPWSTR &&
+                                   wcsstr(name.pwszVal, needle) != nullptr;
+                PropVariantClear(&name);
+                LPWSTR id = nullptr;
+                if (steam && SUCCEEDED(dev->GetId(&id))) {
+                    r.push_back(id);
+                    CoTaskMemFree(id);
+                }
+            }
+        }
+    }
+    en.Reset(); // before CoUninitialize
+    if (SUCCEEDED(init))
+        CoUninitialize();
+    return r;
+}
+
+// Turns Steam's audio endpoints back on where someone turned them off in Sound settings. The
+// FragmentsVR driver only uses active ones, so a disabled pair means no headset sound or mic (seen
+// when a duplicate pair had been disabled by hand and an update then removed the other copy).
+// No administrator rights needed. Returns how many were turned on, -1 if one couldn't be.
+int EnableSteamAudioEndpoints()
+{
+    const std::vector<std::wstring> ids = DisabledSteamEndpoints();
+    if (ids.empty())
+        return 0;
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    int enabled = 0;
+    {
+        Microsoft::WRL::ComPtr<IPolicyConfig> policy;
+        CoCreateInstance(kPolicyConfigClient, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&policy));
+        for (const std::wstring& id : ids)
+            if (enabled >= 0)
+                enabled = policy && SUCCEEDED(policy->SetEndpointVisibility(id.c_str(), TRUE)) ? enabled + 1 : -1;
+    }
+    if (SUCCEEDED(init))
+        CoUninitialize();
+    return enabled;
+}
+
 // <Steam>\bin\drivers.exe, if Steam is installed.
 fs::path SteamDriversArchive()
 {
@@ -598,7 +682,7 @@ bool AddSteamAudioDevice(const SteamAudioDevice& d, const wchar_t* enumName, con
     return ok;
 }
 // Adds whichever of the two devices is missing. Returns what to tell the user ("" = nothing to say).
-std::string InstallSteamAudio()
+std::string AddSteamAudioDevices()
 {
     if (SteamAudioDuplicated()) {
         const int removed = RemoveDuplicateSteamAudio();
@@ -631,6 +715,27 @@ std::string InstallSteamAudio()
     }
     fs::remove_all(dir, ec);
     return result.empty() ? "Added Steam's audio devices for headset sound and mic." : result;
+}
+
+// What "Turned them back on" adds to a message.
+std::string EnabledNote(int enabled)
+{
+    return enabled > 0 ? "Turned Steam's audio devices back on (they were off in Sound settings)."
+           : enabled < 0 ? "Steam's audio devices are off in Sound settings and couldn't be turned on: no headset sound or mic."
+                         : std::string();
+}
+
+std::string JoinNotes(std::string a, const std::string& b)
+{
+    return a.empty() ? b : b.empty() ? a : a + " " + b;
+}
+
+// Adds or cleans up the devices (as administrator), then makes sure the pair that's left is on:
+// after a duplicate is removed, the copy that stays may be the one someone turned off.
+std::string InstallSteamAudio()
+{
+    std::string r = AddSteamAudioDevices();
+    return JoinNotes(std::move(r), EnabledNote(EnableSteamAudioEndpoints()));
 }
 
 // --test-steam-audio-dupes (as administrator; a test, writes the result file): adds an old-style
@@ -695,7 +800,7 @@ fs::path SelfPath();
 std::string InstallSteamAudioElevated(bool wait = true)
 {
     if (SteamAudioPresent() && !SteamAudioDuplicated())
-        return {};
+        return EnabledNote(EnableSteamAudioEndpoints()); // turning endpoints on needs no prompt
     if (Elevated())
         return InstallSteamAudio();
     std::error_code ec;
@@ -732,6 +837,8 @@ std::string CheckSteamAudio()
     for (const auto& d : kSteamAudio)
         for (const std::wstring& id : DeviceInstances(d.hardwareId))
             r += Narrow(d.hardwareId) + ": " + Narrow(id) + (IsOurOldInstance(id) ? " (old FragmentsVR copy)" : "") + "\n";
+    for (const std::wstring& id : DisabledSteamEndpoints())
+        r += "turned off in Sound settings: " + Narrow(id) + "\n";
     const fs::path archive = SteamDriversArchive();
     r += "archive: " + (archive.empty() ? std::string("not found") : Narrow(archive.wstring())) + "\n";
     if (archive.empty())
@@ -794,6 +901,8 @@ void RunChecks()
             g.checks.push_back({ "Steam's audio devices not found", "No headset mic. Make sure Steam is installed", 1 });
     } else if (SteamAudioDuplicated()) {
         g.checks.push_back({ "Headset sound and mic", "A second copy of Steam's audio devices will be removed", 0 });
+    } else if (!DisabledSteamEndpoints().empty()) {
+        g.checks.push_back({ "Headset sound and mic", "Steam's audio devices are off in Sound settings and will be turned on", 0 });
     }
     // Only worth a row when there is something to say.
     if (!OtherDrivers(g.dir / L"fragments").empty())

@@ -35,6 +35,12 @@ static void FillDemo(DriverLink& link, int step)
         link.stats["micDevice"] = "0";
         link.stats["gameSource"] = "2";
     }
+    if (getenv("FVR_SHOT_AUDIO_OFF")) { // Steam's devices turned off in Sound settings
+        link.stats["micDevice"] = "0";
+        link.stats["steamAudioOff"] = "1";
+    }
+    if (getenv("FVR_SHOT_MIC_FORMATS")) // the virtual mic's sides differ and couldn't be matched
+        link.stats["micFormats"] = "0";
     if (g_demoOldQuest) {
         link.stats["connected"] = "0";
         link.stats["streaming"] = "0";

@@ -67,6 +67,8 @@ private:
     DevicesChanged m_onDevices;
     std::atomic<bool> m_micStarted{ false }; // the mic thread runs (Steam's virtual mic exists)
     std::atomic<int> m_gameSource{ 0 }; // 0 none, 1 Steam Streaming Speakers, 2 the PC's default output
+    std::atomic<bool> m_steamAudioOff{ false }; // some of Steam's endpoints are turned off in Sound settings
+    std::atomic<bool> m_micFormatsOk{ true };   // the virtual mic's two sides have the same format
     std::atomic<bool> m_running{ false };
     std::thread m_captureThread;
     std::thread m_micThread;

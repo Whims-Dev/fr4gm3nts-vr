@@ -299,13 +299,25 @@ static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link,
         if (!other)
             return out;
     }
-    // Steam's virtual mic is missing (driver: micDevice; older drivers don't say).
-    if (link.Stat("micDevice") == "0") {
+    // Steam's devices are there but turned off in Sound settings (driver: steamAudioOff).
+    if (link.StatB("steamAudioOff")) {
+        snprintf(t, sizeof(t), "Steam's audio devices are turned off");
+        snprintf(d, sizeof(d), "Headset sound and mic go through Steam's audio devices, and some are turned off in Windows' Sound "
+                               "settings. Turn them back on.");
+        add("1audio", col::Warn, 7);
+    } else if (link.Stat("micDevice") == "0") { // Steam's virtual mic is missing (driver: micDevice; older drivers don't say)
         snprintf(t, sizeof(t), "No headset mic on this PC yet");
         snprintf(d, sizeof(d), "FragmentsVR passes your mic to games through Steam's virtual microphone, which isn't on this PC. Add it "
                                "(Windows asks for permission on the PC's screen, once).%s",
             link.Stat("gameSource") == "2" ? " Until then game sound also plays on this PC's speakers." : "");
         add("1audio", col::Warn, 6);
+    } else if (link.Stat("micFormats") == "0") {
+        // The driver gives the recording side the playback side's format; this shows when Windows refused.
+        snprintf(t, sizeof(t), "Your mic may sound slowed or choppy");
+        snprintf(d, sizeof(d), "The two sides of Steam's virtual microphone have different formats. In Windows' Sound settings, give "
+                               "'Speakers (Steam Streaming Microphone)' (Playback) and 'Microphone (Steam Streaming Microphone)' "
+                               "(Recording) the same Default Format, under Properties, Advanced.");
+        add("1micfmt", col::Warn);
     }
     if (!link.StatB("connected")) {
         snprintf(t, sizeof(t), "Headset not connected");
@@ -430,7 +442,7 @@ static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
         ImGui::Dummy(ImVec2(0, 2 * S()));
         const char* label = is.action == 1 ? "Run the connection test" : is.action == 2 ? "Turn on auto bitrate"
                           : is.action == 3 ? "Show what's using VRAM" : is.action == 4 ? "Show what's using the GPU"
-                          : is.action == 5 ? "Install on my Quest" : is.action == 6 ? "Add the audio devices" : nullptr;
+                          : is.action == 5 ? "Install on my Quest" : is.action == 6 ? "Add the audio devices" : is.action == 7 ? "Turn them on" : nullptr;
         if (is.action == 1 && static_cast<int>(link.StatF("tuneState")) == 1) {
             TuneProgress(link, inner - 20 * S()); // the test this button started (the result shows as a note at the bottom when done)
         } else if (label && current) {
@@ -443,7 +455,7 @@ static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
                     ApplyValues(link, ui, { { "autoBitrate", 1.0f } }, "Turned on auto bitrate");
                 } else if (is.action == 5) {
                     LaunchQuestInstall();
-                } else if (is.action == 6) {
+                } else if (is.action == 6 || is.action == 7) { // 7 needs no permission prompt
                     LaunchSteamAudioInstall();
                 } else {
                     ui.breakdown = is.action == 3 ? 3 : 2;
