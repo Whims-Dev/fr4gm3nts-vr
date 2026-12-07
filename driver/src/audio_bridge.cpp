@@ -488,7 +488,7 @@ void AudioBridge::RunMicStream(IAudioClient* client, IAudioRenderClient* render,
             std::lock_guard l(m_micMutex);
             const size_t cap = m_micRing.size();
             const double step = static_cast<double>(m_micRate) / fmt.rate;
-            const float gain = m_micGain.load();
+            const float gain = m_micMuted.load() ? 0.0f : m_micGain.load();
             if (!m_micPrimed && m_micFill >= static_cast<size_t>(kMicTargetSeconds * m_micRate))
                 m_micPrimed = true;
             for (UINT32 i = 0; i < frames; ++i) {

@@ -20,6 +20,8 @@ const SettingInfo kSettings[] = {
       "How loud your voice is in VRChat, Discord and other apps. Raise it if people say you are quiet." },
     { Setting::GameVolume, "gameVolume", "Audio", "Game volume", "%", SettingInfo::Int, 0.0f, 200.0f, 100.0f, true,
       "Volume of game sound in the headset, on top of SteamVR's own volume." },
+    { Setting::MicMuted, "micMuted", "Audio", "Mute microphone", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, true,
+      "Nobody hears your voice. The mic button on the watch does the same. Soundboard sounds still play." },
 
     // 200 Mbps is about the most a Quest Pro decodes at 3264x1728@90 without falling behind.
     { Setting::BitrateMbps, "bitrateMbps", "Picture", "Bitrate", "Mbps", SettingInfo::Int, 30.0f, 200.0f, 150.0f, true,

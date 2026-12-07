@@ -7,7 +7,7 @@ namespace panel {
 WristSettings LoadWrist(const std::filesystem::path& folder)
 {
     WristSettings w;
-    for (int k = kCardAddon; k < kCardCount; ++k)
+    for (int k = kCardAddon; k <= kCardMedia; ++k)
         w.cards[k].floating = true; // add-on panels and Now playing open in front of you unless sent to the wrist
     std::ifstream f(folder / "wrist.ini");
     for (std::string line; std::getline(f, line);) {
@@ -27,6 +27,11 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "batteries") w.batteries = v > 0.5f;
         else if (k == "lyrics") w.lyrics = v > 0.5f;
         else if (k == "look_to_show") w.lookToShow = v > 0.5f;
+        else if (k == "photo") w.photo = v > 0.5f;
+        else if (k == "photo_hold") w.photoHold = std::clamp(v, 0.3f, 1.5f);
+        else if (k == "photo_sound") w.photoSound = v > 0.5f;
+        else if (k == "photo_clipboard") w.photoClipboard = v > 0.5f;
+        else if (k == "photo_show") w.photoShow = v > 0.5f;
         else if (k == "stats") w.cards[0].open = v > 0.5f; // (before cards had their own keys)
         else if (k.rfind("card", 0) == 0 && k.size() > 5 && k[4] >= '0' && k[4] - '0' < kCardCount) {
             WristSettings::Card& c = w.cards[k[4] - '0'];
@@ -53,6 +58,11 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         w.cards[kCardMedia].floating = true;
         w.cards[kCardMedia].open = false;
     }
+    // The Files card only floats, and starts closed (whoever opens it says what it's for).
+    w.cards[kCardFiles].floating = true;
+    w.cards[kCardFiles].open = false;
+    w.cards[kCardKeyboard].floating = true;
+    w.cards[kCardKeyboard].open = false;
     return w;
 }
 
@@ -62,7 +72,8 @@ void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
     f << "# FragmentsVR wrist display (set on the Add-ons page)\n"
       << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
       << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries << "\nlyrics=" << w.lyrics
-      << "\nlook_to_show=" << w.lookToShow << "\n";
+      << "\nlook_to_show=" << w.lookToShow << "\nphoto=" << w.photo << "\nphoto_hold=" << w.photoHold << "\nphoto_sound=" << w.photoSound
+      << "\nphoto_clipboard=" << w.photoClipboard << "\nphoto_show=" << w.photoShow << "\n";
     for (int i = 0; i < kCardCount; ++i) {
         const WristSettings::Card& c = w.cards[i];
         f << "card" << i << "_open=" << c.open << "\ncard" << i << "_floating=" << c.floating << "\ncard" << i << "_width=" << c.width

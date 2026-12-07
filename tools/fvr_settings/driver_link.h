@@ -195,7 +195,8 @@ private:
                     error = reply;
             }
             const auto now = std::chrono::steady_clock::now();
-            if (!pending.empty() || !commands.empty() || (m_wanted && now - lastRefresh > std::chrono::milliseconds(500))) {
+            // (also while the watch is in view: its mic button shows the mic setting)
+            if (!pending.empty() || !commands.empty() || ((m_wanted || m_levelsWanted) && now - lastRefresh > std::chrono::milliseconds(500))) {
                 lastRefresh = now;
                 std::string text, statsText; // not `stats`: that member belongs to the UI thread
                 const bool ok = Request("settings", &text) && text.find('|') != std::string::npos;
@@ -218,7 +219,7 @@ private:
                 m_system = std::move(snap);
                 ++m_version;
             }
-            if (m_wanted && m_levelsWanted && now - lastLevels > std::chrono::milliseconds(50)) {
+            if (m_levelsWanted && now - lastLevels > std::chrono::milliseconds(50)) {
                 lastLevels = now;
                 std::string text;
                 Request("levels", &text);

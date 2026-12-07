@@ -280,4 +280,47 @@ void Player::Run()
     }
 }
 
+std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, int h)
+{
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (...) { // (already set up on this thread)
+    }
+    try {
+        winrt::Windows::Storage::Streams::InMemoryRandomAccessStream stream;
+        winrt::Windows::Storage::Streams::DataWriter writer(stream);
+        writer.WriteBytes(winrt::array_view<const uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()),
+            reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size()));
+        writer.StoreAsync().get();
+        writer.DetachStream();
+        stream.Seek(0);
+        const auto decoder = imaging::BitmapDecoder::CreateAsync(stream).get();
+        const uint32_t pw = decoder.PixelWidth(), ph = decoder.PixelHeight();
+        if (pw == 0 || ph == 0 || w <= 0 || h <= 0)
+            return nullptr;
+        const double scale = std::max(static_cast<double>(w) / pw, static_cast<double>(h) / ph);
+        const uint32_t sw = std::max<uint32_t>(w, static_cast<uint32_t>(std::lround(pw * scale)));
+        const uint32_t sh = std::max<uint32_t>(h, static_cast<uint32_t>(std::lround(ph * scale)));
+        imaging::BitmapTransform t;
+        t.ScaledWidth(sw);
+        t.ScaledHeight(sh);
+        t.InterpolationMode(imaging::BitmapInterpolationMode::Fant);
+        t.Bounds({ (sw - w) / 2, (sh - h) / 2, static_cast<uint32_t>(w), static_cast<uint32_t>(h) });
+        const auto data = decoder.GetPixelDataAsync(imaging::BitmapPixelFormat::Rgba8, imaging::BitmapAlphaMode::Straight, t,
+                                        imaging::ExifOrientationMode::RespectExifOrientation, imaging::ColorManagementMode::DoNotColorManage)
+                              .get();
+        const winrt::com_array<uint8_t> px = data.DetachPixelData();
+        if (px.size() < static_cast<size_t>(w) * h * 4)
+            return nullptr;
+        auto pic = std::make_shared<Picture>();
+        pic->width = w;
+        pic->height = h;
+        pic->pixels.resize(static_cast<size_t>(w) * h);
+        std::memcpy(pic->pixels.data(), px.data(), pic->pixels.size() * 4);
+        return pic;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 } // namespace media

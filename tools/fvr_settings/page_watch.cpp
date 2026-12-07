@@ -1,6 +1,8 @@
 // Watch page: the watch's switches and the wrist display's placement.
 
 #include "panel.h"
+#include "files.h"
+#include "photo.h"
 
 namespace panel {
 
@@ -71,6 +73,122 @@ static void ToggleRow(const char* id, const char* title, const char* detail, boo
     ImGui::SetCursorPos(ImVec2(left, std::max(after, ImGui::GetCursorPosY()) + 10 * S()));
     ImGui::Dummy(ImVec2(0, 0)); // (ImGui wants an item after moving the cursor)
     ImGui::EndDisabled();
+}
+
+// A row like ToggleRow with a slider on the right instead of a switch.
+static bool SliderToggleRow(const char* id, const char* title, const char* detail, float* v, float lo, float hi, float def, const char* fmt, bool enabled)
+{
+    const float inner = ImGui::GetContentRegionAvail().x, left = ImGui::GetCursorPosX(), right = left + inner;
+    const float ctrlW = std::min(inner * 0.36f, 300 * S());
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y - 8 * S()), ImVec2(p.x + inner, p.y - 8 * S()), U32(col::Line), 1.0f);
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+    }
+    ImGui::BeginDisabled(!enabled);
+    const float y = ImGui::GetCursorPosY();
+    ImGui::PushTextWrapPos(left + inner - ctrlW - 40 * S());
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S()));
+    Text(g_fonts.semibold, g_fonts.base * 1.05f, enabled ? col::Text : col::Dim, title);
+    if (detail && *detail)
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, detail);
+    ImGui::PopStyleVar();
+    ImGui::PopTextWrapPos();
+    const float after = ImGui::GetCursorPosY();
+    const float textH = after - y - 3 * S();
+    const float sliderH = g_fonts.base * 0.9f * 1.3f + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
+    ImGui::SetCursorPos(ImVec2(right - ctrlW - 4 * S(), CenteredY(y, textH, sliderH)));
+    ImGui::PushID(id);
+    const bool changed = WristSlider("", v, lo, hi, def, fmt, ctrlW);
+    ImGui::PopID();
+    ImGui::SetCursorPos(ImVec2(left, std::max(after, ImGui::GetCursorPosY()) + 10 * S()));
+    ImGui::Dummy(ImVec2(0, 0));
+    ImGui::EndDisabled();
+    return changed;
+}
+
+// The frame gesture's settings, and where its photos go (opened in the Files card, in VR).
+static void ViewfinderCard(Ui& ui, float width)
+{
+    WristSettings& w = ui.wrist;
+    const WristSettings before = w;
+    BeginCard("viewfinder", width);
+    CardLabel("VIEWFINDER");
+    ToggleRow("photo", "Frame gesture",
+        "Hold both hands up like a camera frame: grips squeezed, fingers off the triggers, thumbs off the buttons. An outline "
+        "shows the shot; hold still to take it.",
+        &w.photo, true, true);
+    SliderToggleRow("hold", "Hold still for", "How long the ring takes to fill. Longer means fewer accidental photos.", &w.photoHold, 0.3f,
+        1.5f, 0.6f, "%.1f s", w.photo);
+    w.photoHold = std::round(w.photoHold * 10.0f) / 10.0f; // (tenths)
+    ToggleRow("photosound", "Shutter sound", "A camera click, only in your ears (not sent to the mic).", &w.photoSound, w.photo, false);
+    ToggleRow("photoclip", "Copy to clipboard", "Each photo is ready to paste into Discord or anywhere else.", &w.photoClipboard, w.photo, false);
+    ToggleRow("photoshow", "Show the photo", "Pops out in front of you for a few seconds after it's taken.", &w.photoShow, w.photo, false);
+    // Saved to: the folder, and a button that opens it in the Files card
+    {
+        const float inner = ImGui::GetContentRegionAvail().x, left = ImGui::GetCursorPosX(), right = left + inner;
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y - 8 * S()), ImVec2(p.x + inner, p.y - 8 * S()), U32(col::Line), 1.0f);
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        const float y = ImGui::GetCursorPosY();
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S()));
+        Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, "Saved to");
+        static const std::string where = [] {
+            std::string f = Utf8String(photo::Folder().c_str());
+            const size_t cut = f.rfind("\\Pictures\\");
+            return cut == std::string::npos ? f : f.substr(cut + 1); // "Pictures\FragmentsVR"
+        }();
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, where.c_str());
+        ImGui::PopStyleVar();
+        const float after = ImGui::GetCursorPosY();
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        const float bw = ImGui::CalcTextSize("Open folder").x + 36 * S() + 34 * S();
+        const float bh = LineHeightOf(g_fonts.semibold, g_fonts.base) + 20 * S(); // (GhostButton: the line plus its padding)
+        ImGui::PopFont();
+        ImGui::SetCursorPos(ImVec2(right - bw - 4 * S(), CenteredY(y, after - y - 3 * S(), bh)));
+        if (GhostButton("        Open folder", ImVec2(18, 10)))
+            ui.photoFilesWanted = true;
+        {
+            const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            const ImU32 c = U32(ImGui::IsItemHovered() ? col::Good : col::Text);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float u = 24 * S() / 24.0f, cx = a.x + 34 * S(), cy = (a.y + b.y) * 0.5f;
+            auto P = [&](float x, float yy) { return ImVec2(cx + (x - 12) * u, cy + (yy - 12) * u); };
+            dl->AddRectFilled(P(2.5f, 4.5f), P(11, 9), c, 1.8f * u);
+            dl->AddRectFilled(P(2.5f, 7), P(21.5f, 19.5f), c, 2.4f * u);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Opens your photos in the Files card, in front of you");
+        }
+        ImGui::SetCursorPos(ImVec2(left, std::max(after, ImGui::GetCursorPosY()) + 10 * S()));
+        ImGui::Dummy(ImVec2(0, 0));
+    }
+    EndCard();
+    if (before.photo != w.photo || before.photoHold != w.photoHold || before.photoSound != w.photoSound ||
+        before.photoClipboard != w.photoClipboard || before.photoShow != w.photoShow) {
+        if (ui.addons)
+            SaveWrist(ui.addons->Folder(), w);
+    }
+}
+
+// The Files card on the photos: newest first is how Explorer would show them; the selected one's
+// button puts it on the clipboard.
+files::Request PhotoFilesRequest(Ui& ui)
+{
+    files::Request r;
+    const std::filesystem::path folder = photo::Folder();
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    r.title = "Your photos";
+    r.types = { L".png", L".jpg", L".jpeg" };
+    r.places.push_back({ "Photos", folder, files::Icon::Image, "" });
+    r.start = folder;
+    r.action = [](const std::filesystem::path&) -> std::string { return "Copy to clipboard"; };
+    r.pick = [&ui](const std::filesystem::path& p) {
+        const bool ok = photo::CopyFileToClipboard(p);
+        ui.files.Say(ok ? "Copied: paste it anywhere" : "Couldn't copy that photo");
+        Log("files: %s %s", ok ? "copied" : "couldn't copy", Utf8String(p.filename().c_str()).c_str());
+    };
+    return r;
 }
 
 static void WristCard(Ui& ui, float width)
@@ -167,6 +285,8 @@ void DrawWatchPage(Ui& ui, float width)
         if (ui.addons)
             SaveWrist(ui.addons->Folder(), w);
     }
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+    ViewfinderCard(ui, width);
     ImGui::Dummy(ImVec2(0, 4 * S()));
     WristCard(ui, width);
 }

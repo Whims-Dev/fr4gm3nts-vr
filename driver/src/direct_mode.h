@@ -39,6 +39,7 @@ public:
     // How each eye's view is packed into the video (see proto::EyeFoveation): a dense
     // area of `size` per axis at `density`, centered each frame where `source` says.
     void SetFoveation(float size, float density, FoveaSource source);
+    uint16_t SnapCenter(uint16_t quantized, bool xAxis) const; // lines the headset's pixels up with the video's
 
     // IVRDriverDirectModeComponent
     void CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc, SwapTextureSet_t* out) override;

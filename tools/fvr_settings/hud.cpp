@@ -164,7 +164,7 @@ static const std::vector<ImVec2>& BurstPoints()
 }
 
 // The burst centered on `c`, `scale` times its 150 x 66 size.
-static void DrawBurst(ImDrawList* dl, ImVec2 c, float scale, const ImVec4& color)
+[[maybe_unused]] static void DrawBurst(ImDrawList* dl, ImVec2 c, float scale, const ImVec4& color)
 {
     const std::vector<ImVec2>& base = BurstPoints();
     ImVec2 pts[64];
@@ -830,6 +830,31 @@ static float DrawMediaBlock(Ui& ui, ImDrawList* dl, ImVec2 p, float width, const
     return blockH;
 }
 
+// The watch's mic button icon (24-unit grid, centered on c, `s` px): a capsule mic on a stand;
+// muted, a slash across it (drawn with a `gap`-colored edge so it reads over the mic).
+static void DrawMicIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color, bool muted, ImU32 gap)
+{
+    const float u = s / 24.0f;
+    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
+    dl->AddRectFilled(P(8, 2), P(16, 15), color, 4 * u);
+    dl->PathArcTo(P(12, 11), 7.5f * u, 3.14159265f, 0.0f, 20);
+    dl->PathStroke(color, ImDrawFlags_None, 2.6f * u);
+    dl->AddLine(P(12, 18.5f), P(12, 22), color, 2.6f * u);
+    if (muted) {
+        dl->AddLine(P(3, 3), P(21, 21), gap, 5.0f * u);
+        dl->AddLine(P(3, 3), P(21, 21), color, 2.4f * u);
+    }
+}
+
+// The soundboard button icon: a 2x2 pad grid, faded, with a speaker and two sound waves over
+// the whole of it, cut out of the grid (a texture made from shapes: render.cpp MakeIcons).
+static void DrawSoundboardIcon(ImDrawList* dl, ImVec2 c, float s, const ImVec4& color)
+{
+    if (g_iconSoundboard)
+        dl->AddImage(ImTextureRef(g_iconSoundboard), ImVec2(c.x - s * 0.5f, c.y - s * 0.5f), ImVec2(c.x + s * 0.5f, c.y + s * 0.5f), ImVec2(0, 0),
+            ImVec2(1, 1), U32(color));
+}
+
 static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
 {
     const Ui::WatchState& w = ui.watch;
@@ -877,13 +902,48 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
         // Add-ons' round buttons (watch.buttons), just left of it: pressing one calls the
         // add-on's on_button(id). Up to 3, in add-on order.
         float left = c.x - r; // the left edge of everything on this row's right end
+        // The soundboard button, then mic mute, left of it (mic, soundboard, performance).
+        if (ui.board) {
+            const ImVec2 bc(left - 12 - r, c.y);
+            left = bc.x - r;
+            ui.watchButtons[kWatchSound] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
+            if (dl) {
+                const bool open = ui.wrist.cards[kCardSound].open, hover = ui.watchHover == kWatchSound, pressed = ui.watchPress == kWatchSound;
+                const ImVec4 tint = open ? col::Good : col::Text;
+                DrawRoundButton(dl, bc, r, tint, open, hover, pressed);
+                DrawSoundboardIcon(dl, bc, 28, tint);
+            }
+        }
+        if (ui.micAvailable) {
+            const ImVec2 bc(left - 12 - r, c.y);
+            left = bc.x - r;
+            ui.watchButtons[kWatchMic] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
+            if (dl) {
+                const bool hover = ui.watchHover == kWatchMic, pressed = ui.watchPress == kWatchMic;
+                if (ui.micMuted) { // solid coral, ink mic with a slash
+                    dl->AddCircleFilled(bc, r, U32(col::Warn, pressed ? 0.75f : 1.0f), 40);
+                    if (hover)
+                        dl->AddCircle(bc, r - 1.5f, U32(col::Good), 40, 3.5f);
+                    DrawMicIcon(dl, bc, 28, U32(col::Ink), true, U32(col::Warn));
+                } else { // live: lime, with a ring that swells with your voice
+                    const float v = std::clamp((ui.micLevel + 50.0f) / 35.0f, 0.0f, 1.0f);
+                    const float glow = std::floor(v * 8) / 8; // in steps, so it redraws only when it changes
+                    if (glow > 0) {
+                        dl->AddCircle(bc, r + 3 + 5 * glow, U32(col::Good, 0.15f + 0.3f * glow), 40, 3 + 4 * glow);
+                        dl->AddCircleFilled(bc, r, U32(col::Good, 0.12f * glow), 40);
+                    }
+                    DrawRoundButton(dl, bc, r, col::Good, false, hover, pressed);
+                    DrawMicIcon(dl, bc, 28, U32(col::Good), false, 0);
+                }
+            }
+        }
         if (ui.addons) {
             int slot = 0;
             for (const auto& a : ui.addons->List()) {
                 if (!a->enabled)
                     continue;
                 for (const addons::WatchButton& b : a->buttons) {
-                    if (slot >= 3)
+                    if (slot >= 3 || left - 12 - 2 * r < p.x + ts.x + 12) // no more room beside the time
                         break;
                     const ImVec2 bc(left - 12 - r, c.y);
                     left = bc.x - r;
@@ -910,21 +970,8 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                 }
             }
         }
-        // Shrinks (to 80%) when the buttons crowd it; hidden only if even that doesn't fit.
-        const float burstGap = 14, room = left - burstGap - (p.x + ts.x + 12);
-        const float bs = std::min(1.0f, room / 150.0f), burstW = 150 * bs;
-        if (dl && !w.session.empty() && bs >= 0.8f) {
-            // Time in VR this session: a spiky coral tag just left of the buttons,
-            //   IN VR
-            //   1h 23m
-            const float labelPx = 13 * bs, valuePx = 25 * bs, cxs = left - burstGap - burstW * 0.5f;
-            DrawBurst(dl, ImVec2(cxs, c.y), bs, col::Warn);
-            const float lw = SpacedTextWidth(g_fonts.semibold, labelPx, "IN VR", labelPx * 0.16f);
-            const ImVec2 vs = g_fonts.bold->CalcTextSizeA(valuePx, FLT_MAX, 0.0f, w.session.c_str());
-            const float top = c.y - (labelPx * 1.1f + vs.y * 0.85f) * 0.5f;
-            AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(cxs - lw * 0.5f, top), U32(col::Ink), "IN VR", labelPx * 0.16f);
-            dl->AddText(g_fonts.bold, valuePx, ImVec2(cxs - vs.x * 0.5f, top + labelPx * 1.1f), U32(col::Ink), w.session.c_str());
-        } else if (dl && !w.session.empty()) { // no room for the tag: after the date instead
+        // Time in VR this session, after the date: "29/11/2026 Sunday  ·  IN VR 2h 14m".
+        if (dl && !w.session.empty()) {
             const std::string s = "  \xC2\xB7  IN VR " + w.session;
             if (afterDate.x + g_fonts.semibold->CalcTextSizeA(datePx, FLT_MAX, 0.0f, s.c_str()).x < p.x + width) // (the date row is under the buttons)
                 dl->AddText(g_fonts.semibold, datePx, afterDate, U32(col::Warn), s.c_str());
@@ -1189,6 +1236,10 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         snprintf(info, sizeof(info), "%.0f Hz", ui.perf.targetFps);
     if (kind == kCardMedia)
         title = "NOW PLAYING";
+    if (kind == kCardSound)
+        title = "SOUNDBOARD";
+    if (kind == kCardFiles)
+        title = "FILES";
     if (IsAddonCard(kind)) {
         const addons::Panel* panel = ui.addons ? ui.addons->PanelAt(kind - kCardAddon).panel : nullptr;
         title = panel ? panel->title : "";
@@ -1200,7 +1251,11 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
     const float cy = p.y + r - 4;
     for (int i = 0; i < 2; ++i) {
         const ImVec2 c(p.x + width - r - (1 - i) * (2 * r + gap), cy); // [0] pop/attach, [1] close (rightmost)
-        if (i == 0 && kind == kCardMedia) { // Now playing only floats (the watch shows the same player)
+        if (i == 0 && (kind == kCardMedia || IsFreeCard(kind))) { // Now playing and Files only float
+            view.buttons[0] = ImVec4(0, 0, 0, 0);
+            continue;
+        }
+        if (i == 0 && kind == kCardSound) { // the soundboard sits on the wrist (play / pause and stop are by its progress bar)
             view.buttons[0] = ImVec4(0, 0, 0, 0);
             continue;
         }
@@ -1228,6 +1283,9 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
     }
     if (dl) {
         AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(p.x, cy - labelPx * 0.6f), U32(col::Dim), title, labelPx * 0.16f);
+        if (kind == kCardFiles && ui.files.IsOpen()) // what it's for, from whoever opened it ("Add a sound")
+            dl->AddText(g_fonts.bold, 29, ImVec2(p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 20, cy - 29 * 0.64f),
+                U32(col::Text), ui.files.Req().title.c_str());
         if (info[0]) {
             const float tw = g_fonts.semibold->CalcTextSizeA(labelPx, FLT_MAX, 0.0f, info).x;
             dl->AddText(g_fonts.semibold, labelPx, ImVec2(p.x + width - 2 * (2 * r + gap) - tw, cy - labelPx * 0.6f), U32(col::Dim), info);
@@ -1236,16 +1294,943 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
     return 2 * r + 10;
 }
 
+// The soundboard card's body: 4 x 2 pads (name, length, a colored dot; the playing one lime with
+// a progress bar along its bottom; "+" opens the sounds folder, or with more than 7 sounds the
+// last pad turns the page), then the volume bar and the "Hear it too" switch. Records its
+// targets in view.media (kSound*, card pixels). Returns its height.
+void DrawTrashIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
+{
+    const float th = std::max(1.5f, s * 0.1f);
+    dl->AddLine(ImVec2(c.x - 0.42f * s, c.y - 0.3f * s), ImVec2(c.x + 0.42f * s, c.y - 0.3f * s), color, th); // lid
+    dl->AddLine(ImVec2(c.x - 0.13f * s, c.y - 0.44f * s), ImVec2(c.x + 0.13f * s, c.y - 0.44f * s), color, th); // handle
+    const ImVec2 body[] = { { c.x - 0.31f * s, c.y - 0.18f * s }, { c.x - 0.24f * s, c.y + 0.46f * s },
+        { c.x + 0.24f * s, c.y + 0.46f * s }, { c.x + 0.31f * s, c.y - 0.18f * s } };
+    dl->AddPolyline(body, 4, color, ImDrawFlags_None, th);
+    dl->AddLine(ImVec2(c.x - 0.08f * s, c.y - 0.06f * s), ImVec2(c.x - 0.07f * s, c.y + 0.32f * s), color, th * 0.8f);
+    dl->AddLine(ImVec2(c.x + 0.08f * s, c.y - 0.06f * s), ImVec2(c.x + 0.07f * s, c.y + 0.32f * s), color, th * 0.8f);
+}
+
+void DrawScissorsIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
+{
+    const float th = std::max(1.5f, s * 0.1f), r = 0.15f * s;
+    const ImVec2 l(c.x - 0.22f * s, c.y + 0.3f * s), rr(c.x + 0.22f * s, c.y + 0.3f * s); // finger loops
+    dl->AddCircle(l, r, color, 16, th);
+    dl->AddCircle(rr, r, color, 16, th);
+    dl->AddLine(ImVec2(l.x + r * 0.6f, l.y - r * 0.8f), ImVec2(c.x + 0.24f * s, c.y - 0.48f * s), color, th); // blades, crossing
+    dl->AddLine(ImVec2(rr.x - r * 0.6f, rr.y - r * 0.8f), ImVec2(c.x - 0.24f * s, c.y - 0.48f * s), color, th);
+}
+
+static float DrawSoundBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, Ui::CardView& view, ImVec2 origin)
+{
+    static const ImVec4 kDots[] = { col::Good, col::Warn, col::Accent2, ImVec4(0.961f, 0.745f, 0.31f, 1), col::Accent, ImVec4(0.55f, 0.85f, 1.0f, 1) };
+    auto put = [&](int i, ImVec2 a, ImVec2 b) { view.media[i] = ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y); };
+    auto lit = [&](int i) { return view.mediaHover[0] == i || view.mediaHover[1] == i; };
+    const float gap = 10, padW = (width - 3 * gap) / 4, padH = 78, radius = 18;
+    const sb::PlayState& st = ui.soundState;
+    for (int i = 0; i < kSoundPads; ++i) {
+        const ImVec2 a(p.x + (i % 4) * (padW + gap), p.y + (i / 4) * (padH + gap)), b(a.x + padW, a.y + padH);
+        const int s = SoundPadIndex(ui, i);
+        if (s == kPadNone) {
+            view.media[i] = ImVec4(0, 0, 0, 0);
+            continue;
+        }
+        put(i, a, b);
+        if (!dl)
+            continue;
+        const bool hover = lit(i), pressed = view.mediaPress == i;
+        if (s == kPadAdd || s == kPadMore) { // dashed-looking outline, "+" or the page
+            dl->AddRect(a, b, U32(hover ? col::Good : col::Dim, hover ? 1.0f : 0.6f), radius, 0, hover ? 3.0f : 2.0f);
+            const char* t = s == kPadAdd ? "+" : nullptr;
+            if (t) {
+                const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(40, FLT_MAX, 0, t);
+                dl->AddText(g_fonts.semibold, 40, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), U32(col::Dim), t);
+            } else {
+                char page[16];
+                snprintf(page, sizeof(page), "%d / %d", ui.soundPage % SoundPages(ui) + 1, SoundPages(ui));
+                const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(18, FLT_MAX, 0, page);
+                const float cy = (a.y + b.y) * 0.5f - 10, cx = (a.x + b.x) * 0.5f;
+                dl->AddLine(ImVec2(cx - 14, cy), ImVec2(cx + 14, cy), U32(col::Text), 3.0f);
+                dl->AddLine(ImVec2(cx + 5, cy - 9), ImVec2(cx + 14, cy), U32(col::Text), 3.0f);
+                dl->AddLine(ImVec2(cx + 5, cy + 9), ImVec2(cx + 14, cy), U32(col::Text), 3.0f);
+                dl->AddText(g_fonts.semibold, 18, ImVec2(cx - ts.x * 0.5f, cy + 14), U32(col::Dim), page);
+            }
+            continue;
+        }
+        const sb::SoundInfo& snd = ui.sounds[s];
+        if (ui.soundEdit && snd.file == ui.soundAsk) { // removing: waiting for the second tap
+            dl->AddRectFilled(a, b, IM_COL32(58, 18, 16, 255), radius);
+            InkRect(dl, a, b, radius, U32(col::Warn), hover || pressed ? 3.6f : 3.0f, 11 + i);
+            const float t1 = 21, t2 = 16;
+            const ImVec2 s1 = g_fonts.semibold->CalcTextSizeA(t1, FLT_MAX, 0, "Remove?");
+            const ImVec2 s2 = g_fonts.regular->CalcTextSizeA(t2, FLT_MAX, 0, "tap again");
+            const float ty = (a.y + b.y - s1.y - s2.y) * 0.5f;
+            dl->AddText(g_fonts.semibold, t1, ImVec2((a.x + b.x - s1.x) * 0.5f, ty), U32(col::Warn), "Remove?");
+            dl->AddText(g_fonts.regular, t2, ImVec2((a.x + b.x - s2.x) * 0.5f, ty + s1.y), U32(col::Text), "tap again");
+            continue;
+        }
+        const bool playing = st.index == s;
+        dl->AddRectFilled(a, b, playing ? IM_COL32(43, 61, 6, 255) : U32(col::Ink, 0.92f), radius);
+        InkRect(dl, a, b, radius, U32(hover || pressed ? col::Good : col::Pale), hover || pressed ? 3.6f : 2.6f, 11 + i);
+        if (ui.soundEdit) { // a trash badge where the color dot was
+            dl->AddCircleFilled(ImVec2(b.x - 18, a.y + 18), 13, U32(col::Warn), 24);
+            DrawTrashIcon(dl, ImVec2(b.x - 18, a.y + 18), 15, U32(col::Ink));
+        } else {
+            dl->AddCircleFilled(ImVec2(b.x - 16, a.y + 16), 6, U32(snd.failed ? col::Dim : kDots[snd.color % 6]), 16);
+        }
+        // the name, up to two lines
+        const float namePx = 19, nameW = padW - 24 - (ui.soundEdit ? 30 : 14); // (Edit: clear of the trash badge)
+        dl->PushClipRect(ImVec2(a.x + 10, a.y + 6), ImVec2(b.x - (ui.soundEdit ? 40 : 22), b.y - 26), true);
+        dl->AddText(g_fonts.semibold, namePx, ImVec2(a.x + 12, a.y + 8), U32(snd.failed ? col::Dim : col::Text), snd.name.c_str(), nullptr, nameW);
+        dl->PopClipRect();
+        char len[24];
+        const int secs = static_cast<int>(std::ceil(snd.Length()));
+        if (snd.failed)
+            snprintf(len, sizeof(len), "can't play");
+        else
+            snprintf(len, sizeof(len), "%d:%02d", secs / 60, secs % 60);
+        float lx = a.x + 12;
+        const float ly = b.y - 28;
+        if (playing) { // a small play triangle before it
+            const ImVec2 t[] = { { lx, ly + 4 }, { lx + 10, ly + 10 }, { lx, ly + 16 } };
+            dl->AddTriangleFilled(t[0], t[1], t[2], U32(col::Good));
+            lx += 15;
+        }
+        dl->AddText(playing ? g_fonts.semibold : g_fonts.regular, 17, ImVec2(lx, ly), U32(playing ? col::Good : col::Dim), len);
+    }
+    float y = p.y + 2 * padH + gap;
+    if (ui.sounds.empty() && dl) {
+        const float tx = p.x + padW + gap + 4;
+        dl->AddText(g_fonts.regular, 20, ImVec2(tx, p.y + 14), U32(col::Dim), "No sounds yet. Put MP3 or WAV files in");
+        dl->AddText(g_fonts.semibold, 20, ImVec2(tx, p.y + 42), U32(col::Text), "Documents\\FragmentsVR\\Sounds");
+    }
+    // (>) [] 0:12 ====o----- 1:30   the sound playing into the mic: play / pause, stop, and its bar (drag along it to move through it)
+    {
+        y += 8;
+        const float rowH = 36, cy = y + rowH * 0.5f, clockPx = 18, btnD = 38, btnGap = 10;
+        const bool playing = st.index >= 0 && st.index < static_cast<int>(ui.sounds.size());
+        const float total = playing ? std::ceil(ui.sounds[st.index].Length()) : 0;
+        const float f = std::clamp(ui.soundScrub >= 0 && playing ? ui.soundScrub : st.progress, 0.0f, 1.0f);
+        auto clock = [](float sec) {
+            const int t = static_cast<int>(std::max(0.0f, sec));
+            char b[16];
+            snprintf(b, sizeof(b), "%d:%02d", t / 60, t % 60);
+            return std::string(b);
+        };
+        const float labelW = g_fonts.regular->CalcTextSizeA(clockPx, FLT_MAX, 0, total >= 600 ? "00:00" : "0:00").x;
+        const bool paused = playing && st.paused;
+        const ImVec2 pc(p.x + btnD * 0.5f, cy), sc(p.x + btnD * 1.5f + btnGap, cy);
+        const float clockX = p.x + 2 * btnD + btnGap + 16;
+        const float x0 = clockX + labelW + 12, x1 = p.x + width - labelW - 12;
+        if (playing) {
+            put(kSoundPause, ImVec2(pc.x - btnD * 0.5f - 4, y - 4), ImVec2(pc.x + btnD * 0.5f + btnGap * 0.5f, y + rowH + 4));
+            put(kSoundStop, ImVec2(sc.x - btnD * 0.5f - btnGap * 0.5f, y - 4), ImVec2(sc.x + btnD * 0.5f + 6, y + rowH + 4));
+            put(kSoundSeek, ImVec2(x0 - 10, y - 4), ImVec2(x1 + 10, y + rowH + 4));
+        } else {
+            view.media[kSoundPause] = view.media[kSoundStop] = view.media[kSoundSeek] = ImVec4(0, 0, 0, 0);
+        }
+        if (dl) {
+            const float a = playing ? 1.0f : 0.35f;
+            for (int b = 0; b < 2; ++b) { // play / pause, stop
+                const int target = b == 0 ? kSoundPause : kSoundStop;
+                const ImVec2 c = b == 0 ? pc : sc;
+                const bool hot = playing && (lit(target) || view.mediaPress == target);
+                const ImU32 ic = U32(hot ? col::Good : col::Text, a);
+                dl->AddCircle(c, btnD * 0.5f - 1.5f, U32(hot ? col::Good : col::Pale, a), 28, hot ? 3.2f : 2.4f);
+                if (b == 1) {
+                    dl->AddRectFilled(ImVec2(c.x - 6.5f, c.y - 6.5f), ImVec2(c.x + 6.5f, c.y + 6.5f), ic, 2);
+                } else if (playing && !paused) { // pause bars
+                    dl->AddRectFilled(ImVec2(c.x - 7, c.y - 8), ImVec2(c.x - 2, c.y + 8), ic, 1.5f);
+                    dl->AddRectFilled(ImVec2(c.x + 2, c.y - 8), ImVec2(c.x + 7, c.y + 8), ic, 1.5f);
+                } else { // play
+                    dl->AddTriangleFilled(ImVec2(c.x - 5, c.y - 9), ImVec2(c.x + 9, c.y), ImVec2(c.x - 5, c.y + 9), ic);
+                }
+            }
+            const std::string done = clock(f * total), all = clock(total);
+            const float th = g_fonts.regular->CalcTextSizeA(clockPx, FLT_MAX, 0, "0").y;
+            dl->AddText(g_fonts.regular, clockPx, ImVec2(clockX, cy - th * 0.5f), U32(col::Dim, a), playing ? done.c_str() : "0:00");
+            const float tw = g_fonts.regular->CalcTextSizeA(clockPx, FLT_MAX, 0, all.c_str()).x;
+            if (playing)
+                dl->AddText(g_fonts.regular, clockPx, ImVec2(p.x + width - tw, cy - th * 0.5f), U32(col::Dim), all.c_str());
+            const bool hover = playing && (lit(kSoundSeek) || ui.soundScrub >= 0);
+            const float bh = hover ? 10.0f : 6.0f, fx = x0 + (x1 - x0) * (playing ? f : 0.0f);
+            dl->AddRectFilled(ImVec2(x0, cy - bh * 0.5f), ImVec2(x1, cy + bh * 0.5f), U32(col::Track), bh * 0.5f);
+            if (playing) {
+                const ImVec4 fill = paused ? col::Dim : col::Good;
+                if (fx > x0 + 1)
+                    dl->AddRectFilled(ImVec2(x0, cy - bh * 0.5f), ImVec2(fx, cy + bh * 0.5f), U32(fill), bh * 0.5f);
+                dl->AddCircleFilled(ImVec2(fx, cy), hover ? 11.0f : 8.0f, U32(fill), 20);
+                if (lit(kSoundSeek) && ui.soundScrub < 0) // where a trigger pull would jump to
+                    for (int h = 0; h < 2; ++h)
+                        if (view.mediaHover[h] == kSoundSeek && view.cursorOn[h]) {
+                            const float hx = std::clamp(view.cursor[h].x + origin.x, x0, x1);
+                            dl->AddCircle(ImVec2(hx, cy), 12.0f, U32(col::Pale), 20, 2.5f);
+                        }
+            }
+        }
+        y += rowH;
+    }
+    // Volume ............ (o) Hear it too
+    y += 10;
+    const float rowH = 34, cy = y + rowH * 0.5f, labelPx = 20;
+    const float swW = 46, swH = 26;
+    // Edit / Done (removing sounds), at the right end.
+    const char* editLabel = ui.soundEdit ? "Done" : "Edit";
+    const float editPx = 19, editW = g_fonts.semibold->CalcTextSizeA(editPx, FLT_MAX, 0, "Done").x + 30;
+    const ImVec2 ea(p.x + width - editW, cy - 16), eb(p.x + width, cy + 16);
+    if (ui.sounds.empty() && !ui.soundEdit)
+        view.media[kSoundEdit] = ImVec4(0, 0, 0, 0);
+    else {
+        put(kSoundEdit, ImVec2(ea.x - 4, y), ImVec2(eb.x, y + rowH));
+        if (dl) {
+            const bool eh = lit(kSoundEdit);
+            const ImVec4 ec = ui.soundEdit || eh ? col::Good : col::Pale;
+            dl->AddRect(ea, eb, U32(ec), 16, 0, eh ? 3.0f : 2.2f);
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(editPx, FLT_MAX, 0, editLabel);
+            dl->AddText(g_fonts.semibold, editPx, ImVec2((ea.x + eb.x - ts.x) * 0.5f, cy - ts.y * 0.5f), U32(ec), editLabel);
+        }
+    }
+    const float hearW = g_fonts.regular->CalcTextSizeA(labelPx, FLT_MAX, 0, "Hear it too").x;
+    const float hearX = ea.x - 22 - hearW - 10 - swW;
+    const float volW = g_fonts.regular->CalcTextSizeA(labelPx, FLT_MAX, 0, "Volume").x;
+    const float barX0 = p.x + volW + 18, barX1 = hearX - 26;
+    const bool note = !ui.soundNote.empty() && media::SteadyNow() - ui.soundNoteAt < 4.0; // "Removed X" in place of the volume row
+    if (note) {
+        view.media[kSoundVolume] = view.media[kSoundHear] = ImVec4(0, 0, 0, 0);
+        if (dl) {
+            dl->PushClipRect(ImVec2(p.x, y), ImVec2(ea.x - 14, y + rowH), true);
+            dl->AddText(g_fonts.semibold, labelPx, ImVec2(p.x + 2, cy - labelPx * 0.62f), U32(col::Good), ui.soundNote.c_str());
+            dl->PopClipRect();
+        }
+    } else {
+        put(kSoundVolume, ImVec2(barX0 - 8, y), ImVec2(barX1 + 8, y + rowH));
+        put(kSoundHear, ImVec2(hearX - 6, y), ImVec2(hearX + swW + 10 + hearW + 6, y + rowH));
+    }
+    if (dl && ui.board && !note) {
+        const float vol = ui.soundVolumeDrag >= 0 ? ui.soundVolumeDrag : ui.board->Volume(); // (dragging: where the knob is)
+        dl->AddText(g_fonts.regular, labelPx, ImVec2(p.x + 2, cy - labelPx * 0.62f), U32(col::Dim), "Volume");
+        const bool vh = lit(kSoundVolume) || ui.soundVolumeDrag >= 0;
+        dl->AddRectFilled(ImVec2(barX0, cy - 4), ImVec2(barX1, cy + 4), U32(col::Track), 4);
+        const float kx = barX0 + (barX1 - barX0) * vol;
+        dl->AddRectFilled(ImVec2(barX0, cy - 4), ImVec2(kx, cy + 4), U32(col::Good), 4);
+        dl->AddCircleFilled(ImVec2(kx, cy), vh ? 12.0f : 10.0f, U32(col::Text), 20);
+        if (vh && ui.soundVolumeDrag < 0 && view.cursorOn[0] + view.cursorOn[1]) { // where pressing would set it
+            for (int h = 0; h < 2; ++h)
+                if (view.mediaHover[h] == kSoundVolume) {
+                    const float px = std::clamp(view.cursor[h].x + origin.x, barX0, barX1);
+                    dl->AddRectFilled(ImVec2(px - 1.5f, cy - 12), ImVec2(px + 1.5f, cy + 12), U32(col::Good, 0.8f));
+                }
+        }
+        const bool on = ui.board->HearToo(), hh = lit(kSoundHear);
+        const ImVec2 sa(hearX, cy - swH * 0.5f), sz(hearX + swW, cy + swH * 0.5f);
+        dl->AddRectFilled(sa, sz, U32(on ? col::Good : col::Track), swH * 0.5f);
+        if (hh)
+            dl->AddRect(ImVec2(sa.x - 3, sa.y - 3), ImVec2(sz.x + 3, sz.y + 3), U32(col::Good), swH * 0.5f + 3, 0, 2.5f);
+        dl->AddCircleFilled(ImVec2(on ? sz.x - swH * 0.5f : sa.x + swH * 0.5f, cy), swH * 0.5f - 4, U32(on ? col::Ink : col::Dim), 20);
+        dl->AddText(g_fonts.regular, labelPx, ImVec2(sz.x + 10, cy - labelPx * 0.62f), U32(col::Text), "Hear it too");
+    }
+    y += rowH;
+    return y - p.y;
+}
+
 // One watch card: its own window off to the side (kCardY), rendered to its own texture and
 // overlay (see RenderTo, RunOverlay). The card sits at the texture's bottom edge, so the
 // overlay can be placed with that edge just above the watch.
+// ---- The Files card (files.h): toolbar (back, forward, up, the path), Quick access and This PC
+// down the left, the folder in columns, and the selected file with its buttons along the bottom.
+// Records what can be pressed in ui.files.targets (card pixels).
+
+static const ImVec4 kFilesWell(0.063f, 0.059f, 0.118f, 1.0f);   // #100f1e, the sunken boxes
+static const ImVec4 kFilesEdge(0.204f, 0.196f, 0.353f, 1.0f);   // #34325a
+static const ImVec4 kFilesRule(0.165f, 0.157f, 0.259f, 1.0f);   // #2a2842
+static const ImVec4 kFilesSel(0.149f, 0.137f, 0.314f, 1.0f);    // #262350
+static const ImVec4 kFilesHover(0.114f, 0.102f, 0.188f, 1.0f);  // #1d1a30
+
+// The card's icons on a 24-unit grid centered on c.
+static void DrawFileIcon(ImDrawList* dl, files::Icon icon, ImVec2 c, float s, ImU32 color)
+{
+    const float u = s / 24.0f;
+    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
+    switch (icon) {
+    case files::Icon::Folder:
+        dl->AddRectFilled(P(2.5f, 4.5f), P(11, 9), color, 1.8f * u);
+        dl->AddRectFilled(P(2.5f, 7), P(21.5f, 19.5f), color, 2.4f * u);
+        break;
+    case files::Icon::Grid:
+        dl->AddRectFilled(P(2, 2), P(11, 11), color, 2.5f * u);
+        dl->AddRectFilled(P(13, 2), P(22, 11), color, 2.5f * u);
+        dl->AddRectFilled(P(2, 13), P(11, 22), color, 2.5f * u);
+        dl->AddRectFilled(P(13, 13), P(22, 22), color, 2.5f * u);
+        break;
+    case files::Icon::Music:
+    case files::Icon::Audio:
+        dl->AddLine(P(9, 17), P(9, 5), color, 2.4f * u);
+        dl->AddLine(P(9, 5.6f), P(20, 3.6f), color, 2.4f * u);
+        dl->AddLine(P(20, 3), P(20, 15), color, 2.4f * u);
+        dl->AddCircleFilled(P(6.5f, 17), 3.1f * u, color, 16);
+        dl->AddCircleFilled(P(17.5f, 15), 3.1f * u, color, 16);
+        break;
+    case files::Icon::Drive:
+        dl->AddRect(P(2.5f, 7), P(21.5f, 17), color, 2.5f * u, 0, 2.2f * u);
+        dl->AddCircleFilled(P(17, 12), 1.6f * u, color, 12);
+        break;
+    case files::Icon::Video: // a rounded screen with a play triangle
+    {
+        dl->AddRectFilled(P(2, 5), P(22, 19), color, 4.5f * u);
+        const unsigned lum = ((color >> IM_COL32_R_SHIFT) & 255) + ((color >> IM_COL32_G_SHIFT) & 255) + ((color >> IM_COL32_B_SHIFT) & 255);
+        dl->AddTriangleFilled(P(10, 9), P(15.5f, 12), P(10, 15), lum > 300 ? IM_COL32(18, 6, 11, 255) : IM_COL32(216, 219, 240, 255)); // (dark on light, light on dark)
+    }
+        break;
+    case files::Icon::Image: { // a photo: frame, sun and hills
+        dl->AddRect(P(2.5f, 4.5f), P(21.5f, 19.5f), color, 2.5f * u, 0, 2.2f * u);
+        dl->AddCircleFilled(P(8, 9.5f), 2.0f * u, color, 12);
+        const ImVec2 hills[4] = { P(4, 18), P(10, 12), P(13.5f, 15), P(16.5f, 11.5f) };
+        dl->AddPolyline(hills, 4, color, 0, 2.0f * u);
+        dl->AddLine(P(16.5f, 11.5f), P(20.5f, 16.5f), color, 2.0f * u);
+        break;
+    }
+    case files::Icon::File: {
+        const ImVec2 pts[5] = { P(5, 2.5f), P(14, 2.5f), P(19, 7.5f), P(19, 21.5f), P(5, 21.5f) };
+        dl->AddPolyline(pts, 5, color, ImDrawFlags_Closed, 2.2f * u);
+        dl->AddLine(P(14, 2.5f), P(14, 7.5f), color, 2.0f * u);
+        dl->AddLine(P(14, 7.5f), P(19, 7.5f), color, 2.0f * u);
+        break;
+    }
+    }
+}
+
+static std::string FileDate(unsigned long long time)
+{
+    static const char* months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    if (!time)
+        return "";
+    FILETIME utc{ static_cast<DWORD>(time), static_cast<DWORD>(time >> 32) }, local{};
+    SYSTEMTIME t{}, now{};
+    FileTimeToLocalFileTime(&utc, &local);
+    FileTimeToSystemTime(&local, &t);
+    GetLocalTime(&now);
+    char out[32];
+    if (t.wYear == now.wYear)
+        snprintf(out, sizeof(out), "%s %d", months[(t.wMonth + 11) % 12], t.wDay);
+    else
+        snprintf(out, sizeof(out), "%s %d, %d", months[(t.wMonth + 11) % 12], t.wDay, t.wYear);
+    return out;
+}
+
+static std::string FileSize(unsigned long long size)
+{
+    char out[32];
+    if (size < 1024ull * 1024ull)
+        snprintf(out, sizeof(out), "%llu KB", (size + 1023) / 1024);
+    else if (size < 1024ull * 1024ull * 1024ull)
+        snprintf(out, sizeof(out), "%.1f MB", size / (1024.0 * 1024.0));
+    else
+        snprintf(out, sizeof(out), "%.1f GB", size / (1024.0 * 1024.0 * 1024.0));
+    return out;
+}
+
+static float DrawFilesBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float height, Ui::CardView& view, ImVec2 origin)
+{
+    if (!dl)
+        return height;
+    files::Browser& fb = ui.files;
+    fb.targets.clear();
+    if (!fb.IsOpen())
+        return height;
+    auto add = [&](ImVec2 a, ImVec2 b, files::Spot kind, int index) {
+        fb.targets.push_back({ ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y), kind, index });
+        return static_cast<int>(fb.targets.size()) - 1;
+    };
+    auto hot = [&](int t) { return t >= 0 && (view.mediaHover[0] == t || view.mediaHover[1] == t); };
+    auto pressed = [&](int t) { return t >= 0 && view.mediaPress == t; };
+    const float x0 = p.x, x1 = p.x + width, bottom = p.y + height;
+
+    // ---- toolbar: back, forward, up, then the path (each part pressable) and refresh; for an
+    // online source, back and its search box
+    const float barY = p.y + 6, barH = 50, r = 25;
+    const files::Source* source = fb.SourceShown() >= 0 ? &fb.Req().online[fb.SourceShown()] : nullptr;
+    if (source) {
+        const ImVec2 c(x0 + r, barY + r);
+        const int t = add(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), files::Spot::Back, 0);
+        dl->AddCircleFilled(c, r, U32(kFilesWell), 32);
+        DrawRoundButton(dl, c, r, col::Pale, false, hot(t), pressed(t));
+        const ImU32 ic = U32(hot(t) ? col::Good : col::Text);
+        dl->AddLine(ImVec2(c.x + 9, c.y), ImVec2(c.x - 9, c.y), ic, 2.8f);
+        dl->AddLine(ImVec2(c.x - 2, c.y - 7), ImVec2(c.x - 9, c.y), ic, 2.8f);
+        dl->AddLine(ImVec2(c.x - 2, c.y + 7), ImVec2(c.x - 9, c.y), ic, 2.8f);
+        const ImVec2 a(x0 + 2 * r + 12, barY), b(x1, barY + barH);
+        const bool ready = !(source->setupButton && !source->setupButton().empty());
+        // the Search pill at the right end, then the box (pressing it brings the keyboard)
+        const float px = 19;
+        const ImVec2 gs = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, "Search");
+        const ImVec2 ga(b.x - 8 - gs.x - 36, barY + 7), gb(b.x - 8, barY + barH - 7);
+        const int box = add(a, ImVec2(ga.x - 4, b.y), files::Spot::SearchBox, 0);
+        dl->AddRectFilled(a, b, U32(kFilesWell), barH * 0.5f);
+        dl->AddRect(a, b, U32(fb.typing ? col::Accent2 : hot(box) ? col::Pale : kFilesEdge), barH * 0.5f, 0, fb.typing ? 2.5f : 2.0f);
+        const ImVec2 mc(a.x + 30, barY + barH * 0.5f); // magnifier
+        dl->AddCircle(ImVec2(mc.x - 2, mc.y - 2), 7.5f, U32(col::Accent2), 20, 2.6f);
+        dl->AddLine(ImVec2(mc.x + 3.5f, mc.y + 3.5f), ImVec2(mc.x + 9, mc.y + 9), U32(col::Accent2), 2.6f);
+        const bool blink = std::fmod(ImGui::GetTime(), 1.0) < 0.6;
+        keys::DrawField(dl, g_fonts.regular, 21, ImVec2(a.x + 52, barY), ImVec2(ga.x - 12 - (a.x + 52), barH), fb.query, fb.typing && blink,
+            U32(col::Text), U32(col::Accent2), U32(col::Accent2, 0.35f), source->hint.c_str(), U32(col::Dim, 0.7f));
+        if (ready && !fb.query.Text().empty()) {
+            const int g = add(ga, gb, files::Spot::SearchGo, 0);
+            dl->AddRectFilled(ga, gb, U32(col::Accent, pressed(g) ? 0.7f : 1.0f), (gb.y - ga.y) * 0.5f);
+            if (hot(g))
+                dl->AddRect(ImVec2(ga.x - 3, ga.y - 3), ImVec2(gb.x + 3, gb.y + 3), U32(col::Good), (gb.y - ga.y) * 0.5f + 3, 0, 2.5f);
+            dl->AddText(g_fonts.bold, px, ImVec2(ga.x + 18, barY + (barH - px * 1.25f) * 0.5f), U32(col::Ink), "Search");
+        }
+    } else {
+        const bool can[3] = { fb.CanBack(), fb.CanForward(), fb.CanUp() };
+        const files::Spot kinds[3] = { files::Spot::Back, files::Spot::Forward, files::Spot::Up };
+        for (int i = 0; i < 3; ++i) {
+            const ImVec2 c(x0 + r + i * (2 * r + 10), barY + r);
+            const int t = can[i] ? add(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), kinds[i], 0) : -1;
+            const float fade = can[i] ? 1.0f : 0.3f;
+            dl->AddCircleFilled(c, r, U32(kFilesWell), 32);
+            DrawRoundButton(dl, c, r, col::Pale, false, hot(t), pressed(t), fade);
+            const ImU32 ic = U32(hot(t) ? col::Good : col::Text, fade);
+            const float s = 9;
+            // an arrow pointing left (back), right (forward) or up
+            const ImVec2 dir = i == 0 ? ImVec2(-1, 0) : i == 1 ? ImVec2(1, 0) : ImVec2(0, -1);
+            const ImVec2 side(-dir.y, dir.x);
+            const ImVec2 tip(c.x + dir.x * s, c.y + dir.y * s), tail(c.x - dir.x * s, c.y - dir.y * s);
+            dl->AddLine(tail, tip, ic, 2.8f);
+            dl->AddLine(ImVec2(tip.x - dir.x * 7 + side.x * 7, tip.y - dir.y * 7 + side.y * 7), tip, ic, 2.8f);
+            dl->AddLine(ImVec2(tip.x - dir.x * 7 - side.x * 7, tip.y - dir.y * 7 - side.y * 7), tip, ic, 2.8f);
+        }
+        const float ax = x0 + 3 * (2 * r) + 2 * 10 + 12;
+        const ImVec2 a(ax, barY), b(x1, barY + barH);
+        dl->AddRectFilled(a, b, U32(kFilesWell), barH * 0.5f);
+        dl->AddRect(a, b, U32(kFilesEdge), barH * 0.5f, 0, 2.0f);
+        // refresh, at the right end
+        const ImVec2 rc(b.x - 30, barY + barH * 0.5f);
+        const int rt = add(ImVec2(rc.x - 22, rc.y - 22), ImVec2(rc.x + 22, rc.y + 22), files::Spot::Refresh, 0);
+        {
+            const ImU32 ic = U32(hot(rt) ? col::Good : col::Dim);
+            if (hot(rt) || pressed(rt))
+                dl->AddCircleFilled(rc, 20, U32(col::Text, pressed(rt) ? 0.25f : 0.1f), 24);
+            dl->PathArcTo(rc, 9, 0.3f, 5.6f, 20);
+            dl->PathStroke(ic, ImDrawFlags_None, 2.4f);
+            const ImVec2 e(rc.x + 9 * std::cos(5.6f), rc.y + 9 * std::sin(5.6f));
+            dl->AddLine(e, ImVec2(e.x + 1, e.y - 6), ic, 2.4f);
+            dl->AddLine(e, ImVec2(e.x - 6, e.y - 1), ic, 2.4f);
+        }
+        // the path: "This PC > Happy (C:) > Users > ..."; when it doesn't fit, the middle goes ("...")
+        const std::vector<files::Browser::Crumb> crumbs = fb.Crumbs();
+        const float px = 21, sepW = 24, padX = 10;
+        std::vector<float> w(crumbs.size());
+        for (size_t i = 0; i < crumbs.size(); ++i)
+            w[i] = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0, crumbs[i].label.c_str()).x + 2 * padX;
+        const float room = (rc.x - 30) - (a.x + 12);
+        size_t firstShown = 1; // crumbs[0] (This PC) always shows; then from firstShown on
+        auto total = [&](size_t from) {
+            float t = w[0] + (from > 1 ? sepW + 30 : 0);
+            for (size_t i = from; i < crumbs.size(); ++i)
+                t += sepW + w[i];
+            return t;
+        };
+        while (firstShown + 1 < crumbs.size() && total(firstShown) > room)
+            ++firstShown;
+        float x = a.x + 12;
+        const float cy = barY + barH * 0.5f;
+        dl->PushClipRect(ImVec2(a.x, a.y), ImVec2(rc.x - 26, b.y), true);
+        auto chevron = [&](float at) {
+            dl->AddLine(ImVec2(at + sepW * 0.5f - 3, cy - 5), ImVec2(at + sepW * 0.5f + 2, cy), U32(col::Dim, 0.6f), 2.0f);
+            dl->AddLine(ImVec2(at + sepW * 0.5f - 3, cy + 5), ImVec2(at + sepW * 0.5f + 2, cy), U32(col::Dim, 0.6f), 2.0f);
+        };
+        for (size_t i = 0; i < crumbs.size(); ++i) {
+            if (i > 0 && i < firstShown)
+                continue;
+            if (i > 0) {
+                chevron(x);
+                x += sepW;
+            }
+            if (i == firstShown && firstShown > 1) { // "..." for the parts left out
+                dl->AddText(g_fonts.semibold, px, ImVec2(x + 4, cy - px * 0.62f), U32(col::Dim), "\xE2\x80\xA6");
+                x += 30;
+                chevron(x - sepW);
+            }
+            const bool last = i + 1 == crumbs.size();
+            const int t = add(ImVec2(x, cy - 18), ImVec2(x + w[i], cy + 18), files::Spot::Crumb, static_cast<int>(i));
+            if (hot(t) || pressed(t))
+                dl->AddRectFilled(ImVec2(x, cy - 18), ImVec2(x + w[i], cy + 18), U32(col::Text, pressed(t) ? 0.22f : 0.1f), 18);
+            dl->AddText(g_fonts.semibold, px, ImVec2(x + padX, cy - px * 0.62f), U32(last ? col::Text : hot(t) ? col::Good : col::Dim),
+                crumbs[i].label.c_str());
+            x += w[i];
+        }
+        dl->PopClipRect();
+    }
+
+    // ---- the boxes: places (left), the folder (right), the selected file (bottom)
+    const float footH = 78, boxTop = barY + barH + 14, boxBottom = bottom - footH - 12;
+    const float sideW = 236, mainX = x0 + sideW + 14;
+    auto well = [&](ImVec2 a, ImVec2 b) {
+        dl->AddRectFilled(a, b, U32(kFilesWell), 26);
+        dl->AddRect(a, b, U32(kFilesEdge), 26, 0, 2.0f);
+    };
+    well(ImVec2(x0, boxTop), ImVec2(x0 + sideW, boxBottom));
+    well(ImVec2(mainX, boxTop), ImVec2(x1, boxBottom));
+
+    // places
+    {
+        const std::vector<files::Place> quick = fb.QuickPlaces(), drives = fb.Drives();
+        const int current = fb.CurrentPlace();
+        float y = boxTop + 12;
+        const float rowH = 42, lx = x0 + 8, rx = x0 + sideW - 8;
+        dl->PushClipRect(ImVec2(x0, boxTop), ImVec2(x0 + sideW, boxBottom - 6), true);
+        auto heading = [&](const char* text) {
+            AddSpacedText(dl, g_fonts.semibold, 15, ImVec2(lx + 12, y), U32(col::Accent), text, 15 * 0.14f);
+            y += 25;
+        };
+        auto place = [&](const files::Place& pl, int index) {
+            const ImVec2 a(lx, y), b(rx, y + rowH);
+            const bool isSource = index < 0; // (online sources: -1 - their index)
+            const bool sel = isSource ? fb.SourceShown() == -1 - index : index == current;
+            const int t = y + rowH <= boxBottom - 6 ? add(a, b, isSource ? files::Spot::Source : files::Spot::Place, isSource ? -1 - index : index) : -1;
+            if (sel)
+                dl->AddRectFilled(a, b, U32(col::Pale), rowH * 0.5f);
+            else if (hot(t) || pressed(t))
+                dl->AddRectFilled(a, b, U32(col::Text, pressed(t) ? 0.2f : 0.08f), rowH * 0.5f);
+            const ImU32 tc = U32(sel ? col::Ink : col::Text);
+            const ImU32 iconColor = sel ? U32(col::Ink) : pl.icon == files::Icon::Grid || pl.icon == files::Icon::Video ? U32(col::Accent) : pl.icon == files::Icon::Drive ? U32(col::Dim) : U32(col::Accent2);
+            DrawFileIcon(dl, pl.icon, ImVec2(a.x + 24, y + rowH * 0.5f), 26, iconColor);
+            const float labelX = a.x + 48;
+            float labelRight = b.x - 12;
+            if (!pl.badge.empty()) {
+                const ImVec2 bs = g_fonts.bold->CalcTextSizeA(17, FLT_MAX, 0, pl.badge.c_str());
+                dl->AddText(g_fonts.bold, 17, ImVec2(b.x - 14 - bs.x, y + (rowH - bs.y) * 0.5f), U32(sel ? col::Ink : col::Good), pl.badge.c_str());
+                labelRight -= bs.x + 10;
+            }
+            dl->PushClipRect(ImVec2(labelX, y), ImVec2(labelRight, y + rowH), true);
+            dl->AddText(sel ? g_fonts.semibold : g_fonts.regular, 21, ImVec2(labelX, y + (rowH - 21 * 1.25f) * 0.5f), tc, pl.label.c_str());
+            dl->PopClipRect();
+            y += rowH;
+        };
+        heading("QUICK ACCESS");
+        for (size_t i = 0; i < quick.size(); ++i)
+            place(quick[i], static_cast<int>(i));
+        const std::vector<files::Source>& online = fb.Req().online;
+        if (!online.empty()) {
+            y += 8;
+            heading("ONLINE");
+            for (size_t i = 0; i < online.size(); ++i)
+                place({ online[i].label, {}, online[i].icon, "" }, -1 - static_cast<int>(i));
+        }
+        y += 8;
+        heading("THIS PC");
+        for (size_t i = 0; i < drives.size(); ++i)
+            place(drives[i], static_cast<int>(quick.size() + i));
+        dl->PopClipRect();
+    }
+
+    // an online source: its results (thumbnail, title, channel, length), or what it needs first
+    if (source) {
+        const float lx = mainX + 10, rx = x1 - 10;
+        const float colLen = 84, colChan = 210, gap = 14;
+        const float lenX = rx - 12 - colLen, chanX = lenX - gap - colChan;
+        const float headY = boxTop + 6, headH = 38, hp = 17;
+        const float listTop = headY + headH + 2, listBottom = boxBottom - 8, listH = listBottom - listTop, rowH = 76;
+        const std::string setupLabel = source->setupButton ? source->setupButton() : std::string();
+        auto centered = [&](const std::string& text, float y, ImFont* font, float px, const ImVec4& color) { // wrapped, in the middle
+            const float wrap = rx - lx - 80;
+            const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, wrap, text.c_str());
+            dl->AddText(font, px, ImVec2((lx + rx - ts.x) * 0.5f, y), U32(color), text.c_str(), nullptr, wrap);
+            return ts.y;
+        };
+        if (!setupLabel.empty()) {
+            const std::string note = source->setupNote ? source->setupNote() : std::string();
+            const float busy = source->setupBusy ? source->setupBusy() : -1.0f;
+            float y = boxTop + 70;
+            DrawFileIcon(dl, source->icon, ImVec2((lx + rx) * 0.5f, y + 20), 64, U32(col::Accent));
+            y += 80;
+            y += centered(note, y, g_fonts.regular, 21, col::Text) + 30;
+            const float px = 23;
+            const std::string shown = busy >= 0 ? "Downloading\xE2\x80\xA6 " + std::to_string(static_cast<int>(busy * 100)) + "%" : setupLabel;
+            const ImVec2 ts = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, shown.c_str());
+            const float bw = ts.x + 56, bh = 56, cx = (lx + rx) * 0.5f;
+            const ImVec2 a(cx - bw * 0.5f, y), b(cx + bw * 0.5f, y + bh);
+            const int t = busy < 0 ? add(a, b, files::Spot::Setup, 0) : -1;
+            if (!pressed(t))
+                dl->AddRectFilled(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x + 4, b.y + 4), U32(col::Accent2, busy >= 0 ? 0.4f : 1.0f), bh * 0.5f);
+            dl->AddRectFilled(a, b, U32(col::Accent, busy >= 0 ? 0.5f : 1.0f), bh * 0.5f);
+            if (busy >= 0)
+                dl->AddRectFilled(a, ImVec2(a.x + bw * busy, b.y), U32(col::Accent), bh * 0.5f);
+            if (hot(t))
+                dl->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(b.x + 3, b.y + 3), U32(col::Good), bh * 0.5f + 3, 0, 3.0f);
+            dl->AddText(g_fonts.bold, px, ImVec2(a.x + 28, y + (bh - px * 1.25f) * 0.5f), U32(col::Ink), shown.c_str());
+            fb.scrollMax = 0;
+        } else {
+            dl->AddText(g_fonts.semibold, hp, ImVec2(lx + 12, headY + (headH - hp * 1.25f) * 0.5f), U32(col::Text), "Video");
+            dl->AddText(g_fonts.regular, hp, ImVec2(chanX, headY + (headH - hp * 1.25f) * 0.5f), U32(col::Dim), "Channel");
+            dl->AddText(g_fonts.regular, hp, ImVec2(lenX, headY + (headH - hp * 1.25f) * 0.5f), U32(col::Dim), "Length");
+            dl->AddLine(ImVec2(lx, headY + headH), ImVec2(rx, headY + headH), U32(kFilesRule), 2.0f);
+            const std::vector<files::Result>& results = fb.Results();
+            const bool busy = source->busy && source->busy();
+            fb.scrollMax = std::max(0.0f, results.size() * rowH - listH);
+            fb.scroll = std::clamp(fb.scroll, 0.0f, fb.scrollMax);
+            if (results.empty()) {
+                const std::string note = source->note ? source->note() : std::string();
+                const char* text = busy ? "Searching\xE2\x80\xA6" : !note.empty() ? note.c_str() : "Point at the search box above and type what you're looking for.";
+                dl->AddText(g_fonts.regular, 20, ImVec2(lx + 12, listTop + 18), U32(col::Dim), text);
+                if (busy) {
+                    const float a0 = static_cast<float>(ImGui::GetTime()) * 6.0f;
+                    const ImVec2 c(lx + 12 + g_fonts.regular->CalcTextSizeA(20, FLT_MAX, 0, text).x + 22, listTop + 30);
+                    dl->PathArcTo(c, 9, a0, a0 + 4.2f, 20);
+                    dl->PathStroke(U32(col::Accent2), ImDrawFlags_None, 3.0f);
+                }
+            }
+            dl->PushClipRect(ImVec2(lx, listTop), ImVec2(rx, listBottom), true);
+            const int first = static_cast<int>(fb.scroll / rowH);
+            for (int i = std::max(0, first); i < static_cast<int>(results.size()); ++i) {
+                const float y = listTop + i * rowH - fb.scroll;
+                if (y > listBottom)
+                    break;
+                const files::Result& res = results[i];
+                const ImVec2 a(lx, y), b(rx, y + rowH);
+                const int t = add(ImVec2(a.x, std::max(a.y, listTop)), ImVec2(b.x, std::min(b.y, listBottom)), files::Spot::Result, i);
+                const bool sel = i == fb.SelectedResult();
+                if (sel) {
+                    dl->AddRectFilled(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(kFilesSel), 14);
+                    dl->AddRect(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(col::Accent2), 14, 0, 2.5f);
+                } else {
+                    if (hot(t) || pressed(t))
+                        dl->AddRectFilled(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(pressed(t) ? kFilesSel : kFilesHover), 14);
+                    if (i + 1 != fb.SelectedResult())
+                        dl->AddLine(ImVec2(a.x + 4, b.y), ImVec2(b.x - 4, b.y), U32(kFilesRule), 1.5f);
+                }
+                const float cy = y + rowH * 0.5f;
+                // thumbnail with its length in the corner
+                const float tw = 100, th = 56;
+                const ImVec2 ta(a.x + 12, cy - th * 0.5f), tb(ta.x + tw, ta.y + th);
+                if (const ImTextureID tex = ThumbTexture(res.thumb))
+                    dl->AddImageRounded(tex, ta, tb, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 10);
+                else
+                    dl->AddRectFilled(ta, tb, U32(kFilesHover), 10);
+                char len[24] = "";
+                if (res.seconds > 0) {
+                    const int sec = static_cast<int>(res.seconds + 0.5f);
+                    if (sec >= 3600)
+                        snprintf(len, sizeof(len), "%d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60);
+                    else
+                        snprintf(len, sizeof(len), "%d:%02d", sec / 60, sec % 60);
+                    const ImVec2 ls = g_fonts.semibold->CalcTextSizeA(13, FLT_MAX, 0, len);
+                    dl->AddRectFilled(ImVec2(tb.x - ls.x - 10, tb.y - ls.y - 5), ImVec2(tb.x - 3, tb.y - 3), IM_COL32(0, 0, 0, 200), 5);
+                    dl->AddText(g_fonts.semibold, 13, ImVec2(tb.x - ls.x - 6, tb.y - ls.y - 4), U32(col::Text), len);
+                }
+                const float nx = tb.x + 16;
+                const std::string status = source->status ? source->status(res) : std::string();
+                dl->PushClipRect(ImVec2(nx, y), ImVec2(chanX - 16, y + rowH), true);
+                dl->AddText(g_fonts.regular, 21, ImVec2(nx, status.empty() ? cy - 21 * 0.63f : cy - 27), U32(col::Text), res.title.c_str());
+                if (!status.empty())
+                    dl->AddText(g_fonts.regular, 16, ImVec2(nx, cy + 2), U32(col::Good), status.c_str());
+                dl->PopClipRect();
+                dl->PushClipRect(ImVec2(chanX, y), ImVec2(lenX - 8, y + rowH), true);
+                dl->AddText(g_fonts.regular, 18, ImVec2(chanX, cy - 18 * 0.63f), U32(col::Dim), res.channel.c_str());
+                dl->PopClipRect();
+                dl->AddText(g_fonts.regular, 18, ImVec2(lenX, cy - 18 * 0.63f), U32(col::Dim), len);
+            }
+            dl->PopClipRect();
+            if (fb.scrollMax > 0) {
+                const float trackX = x1 - 7, full = listH + fb.scrollMax;
+                const float thumb = std::max(30.0f, listH * listH / full);
+                const float thumbY = listTop + (listH - thumb) * (fb.scroll / fb.scrollMax);
+                dl->AddRectFilled(ImVec2(trackX - 3, thumbY), ImVec2(trackX + 3, thumbY + thumb), U32(col::Accent2, 0.55f), 3.0f);
+            }
+        }
+    }
+    // the folder, in columns
+    if (!source) {
+        const float lx = mainX + 10, rx = x1 - 10;
+        const float colSize = 104, colType = 180, colDate = 140, gap = 14;
+        const float sizeX = rx - 12 - colSize, typeX = sizeX - gap - colType, dateX = typeX - gap - colDate;
+        const float headY = boxTop + 6, headH = 38;
+        const float hp = 17;
+        dl->AddText(g_fonts.semibold, hp, ImVec2(lx + 12, headY + (headH - hp * 1.25f) * 0.5f), U32(col::Text), "Name");
+        dl->AddText(g_fonts.regular, hp, ImVec2(dateX, headY + (headH - hp * 1.25f) * 0.5f), U32(col::Dim), "Date modified");
+        dl->AddText(g_fonts.regular, hp, ImVec2(typeX, headY + (headH - hp * 1.25f) * 0.5f), U32(col::Dim), "Type");
+        dl->AddText(g_fonts.regular, hp, ImVec2(sizeX, headY + (headH - hp * 1.25f) * 0.5f), U32(col::Dim), "Size");
+        dl->AddLine(ImVec2(lx, headY + headH), ImVec2(rx, headY + headH), U32(kFilesRule), 2.0f);
+        const float listTop = headY + headH + 2, listBottom = boxBottom - 8, listH = listBottom - listTop, rowH = 54;
+        const std::vector<files::Item>& items = fb.Items();
+        fb.scrollMax = std::max(0.0f, items.size() * rowH - listH);
+        fb.scroll = std::clamp(fb.scroll, 0.0f, fb.scrollMax);
+        if (items.empty()) {
+            const char* empty = fb.Dir().empty() ? "No drives found" : fb.Req().types.empty() ? "This folder is empty." : "Nothing here you can pick: no folders and no files of the right kind.";
+            dl->AddText(g_fonts.regular, 20, ImVec2(lx + 12, listTop + 18), U32(col::Dim), empty);
+        }
+        dl->PushClipRect(ImVec2(lx, listTop), ImVec2(rx, listBottom), true);
+        const int first = static_cast<int>(fb.scroll / rowH);
+        for (int i = std::max(0, first); i < static_cast<int>(items.size()); ++i) {
+            const float y = listTop + i * rowH - fb.scroll;
+            if (y > listBottom)
+                break;
+            const files::Item& it = items[i];
+            const ImVec2 a(lx, y), b(rx, y + rowH);
+            const int t = add(ImVec2(a.x, std::max(a.y, listTop)), ImVec2(b.x, std::min(b.y, listBottom)), files::Spot::Row, i);
+            const bool sel = i == fb.Selected();
+            if (sel) {
+                dl->AddRectFilled(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(kFilesSel), 14);
+                dl->AddRect(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(col::Accent2), 14, 0, 2.5f);
+            } else {
+                if (hot(t) || pressed(t))
+                    dl->AddRectFilled(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(pressed(t) ? kFilesSel : kFilesHover), 14);
+                if (i + 1 != fb.Selected())
+                    dl->AddLine(ImVec2(a.x + 4, b.y), ImVec2(b.x - 4, b.y), U32(kFilesRule), 1.5f);
+            }
+            const float cy = y + rowH * 0.5f;
+            const ImU32 iconColor = it.folder ? U32(it.icon == files::Icon::Drive ? col::Dim : col::Accent2) : sel ? U32(col::Good) : U32(col::Pale);
+            DrawFileIcon(dl, it.icon, ImVec2(a.x + 26, cy), 28, iconColor);
+            const float nx = a.x + 54;
+            // (like Explorer: no extension, the Type column says what it is)
+            const std::string shownName = it.folder ? it.name : it.path.stem().u8string().empty() ? it.name : std::string(reinterpret_cast<const char*>(it.path.stem().u8string().c_str()));
+            const std::string tag = !it.folder && fb.Req().tag ? fb.Req().tag(it.path) : std::string();
+            dl->PushClipRect(ImVec2(nx, y), ImVec2(dateX - 16, y + rowH), true);
+            dl->AddText(g_fonts.regular, 21, ImVec2(nx, cy - 21 * 0.63f), U32(col::Text), shownName.c_str());
+            if (!tag.empty()) {
+                const float tx = nx + g_fonts.regular->CalcTextSizeA(21, FLT_MAX, 0, shownName.c_str()).x + 14;
+                const ImVec2 t0(tx, cy);
+                const ImVec2 tick[3] = { ImVec2(t0.x, t0.y), ImVec2(t0.x + 5, t0.y + 5), ImVec2(t0.x + 13, t0.y - 6) };
+                dl->AddPolyline(tick, 3, U32(col::Good), ImDrawFlags_None, 2.6f);
+                dl->AddText(g_fonts.bold, 17, ImVec2(tx + 19, cy - 17 * 0.65f), U32(col::Good), tag.c_str());
+            }
+            dl->PopClipRect();
+            const std::string date = FileDate(it.time), size = it.folder ? std::string() : FileSize(it.size);
+            dl->AddText(g_fonts.regular, 18, ImVec2(dateX, cy - 18 * 0.63f), U32(col::Dim), date.c_str());
+            dl->PushClipRect(ImVec2(typeX, y), ImVec2(sizeX - 8, y + rowH), true);
+            dl->AddText(g_fonts.regular, 18, ImVec2(typeX, cy - 18 * 0.63f), U32(col::Dim), it.type.c_str());
+            dl->PopClipRect();
+            dl->AddText(g_fonts.regular, 18, ImVec2(sizeX, cy - 18 * 0.63f), U32(col::Dim), size.c_str());
+        }
+        dl->PopClipRect();
+        if (fb.scrollMax > 0) { // a thin scroll bar down the right edge
+            const float trackX = x1 - 7, full = listH + fb.scrollMax;
+            const float thumb = std::max(30.0f, listH * listH / full);
+            const float thumbY = listTop + (listH - thumb) * (fb.scroll / fb.scrollMax);
+            dl->AddRectFilled(ImVec2(trackX - 3, thumbY), ImVec2(trackX + 3, thumbY + thumb), U32(col::Accent2, 0.55f), 3.0f);
+        }
+    }
+
+    // ---- the selected file (or result): play / stop, its name, and the main button
+    {
+        const float fy = boxBottom + 12, cy = fy + footH * 0.5f;
+        const files::Item* sel = source ? nullptr : fb.SelectedItem();
+        const files::Result* res = source ? fb.SelectedResultItem() : nullptr;
+        const files::Request& req = fb.Req();
+        const bool any = sel || res;
+        const bool canPreview = sel ? static_cast<bool>(req.preview) : res ? static_cast<bool>(source->preview) : false;
+        const float state = sel && req.previewState ? req.previewState(sel->path) : res && source->previewState ? source->previewState(*res) : -1.0f;
+        float textX = x0;
+        if (any && canPreview) {
+            const float pr = 28;
+            const ImVec2 c(x0 + pr, cy);
+            const int t = add(ImVec2(c.x - pr, c.y - pr), ImVec2(c.x + pr, c.y + pr), files::Spot::Preview, 0);
+            DrawRoundButton(dl, c, pr, state >= 0 || state == -2 ? col::Good : col::Pale, false, hot(t), pressed(t));
+            if (state == -2) { // getting it ready: a turning arc
+                const float a0 = static_cast<float>(ImGui::GetTime()) * 6.0f;
+                dl->PathArcTo(c, pr + 5, a0, a0 + 1.6f, 16);
+                dl->PathStroke(U32(col::Good), ImDrawFlags_None, 3.0f);
+            }
+            if (state >= 0 || state == -2) {
+                dl->AddRectFilled(ImVec2(c.x - 8, c.y - 8), ImVec2(c.x + 8, c.y + 8), U32(col::Good), 3);
+                if (state >= 0) {
+                    dl->PathArcTo(c, pr + 5, -1.5708f, -1.5708f + 6.2832f * state, 40);
+                    dl->PathStroke(U32(col::Good), ImDrawFlags_None, 3.0f);
+                }
+            } else {
+                dl->AddTriangleFilled(ImVec2(c.x - 6, c.y - 10), ImVec2(c.x + 11, c.y), ImVec2(c.x - 6, c.y + 10), U32(col::Text));
+            }
+            textX = c.x + pr + 18;
+        }
+        // the main button, at the right
+        float textRight = x1;
+        const std::string label = sel && req.action ? req.action(sel->path) : res && source->action ? source->action(*res) : std::string();
+        if (!label.empty()) {
+            const bool armed = sel && fb.Armed(sel->path), danger = sel && req.confirm && req.confirm(sel->path);
+            const bool busyLabel = label.size() > 3 && label.compare(label.size() - 3, 3, "\xE2\x80\xA6") == 0; // "Saving..." can't be pressed
+            const std::string shown = armed ? "Press again: " + label : label;
+            const float px = 23;
+            const ImVec2 ts = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, shown.c_str());
+            const float bw = ts.x + 52, bh = 54;
+            const ImVec2 a(x1 - 6 - bw, cy - bh * 0.5f), b(x1 - 6, cy + bh * 0.5f);
+            const int t = busyLabel ? -1 : add(a, b, files::Spot::Action, 0);
+            const bool h = hot(t), pr = pressed(t);
+            const ImVec2 off = pr ? ImVec2(2, 2) : ImVec2(0, 0);
+            if (danger && !armed) {
+                dl->AddRect(ImVec2(a.x + off.x, a.y + off.y), ImVec2(b.x + off.x, b.y + off.y), U32(col::Warn), bh * 0.5f, 0, h ? 3.5f : 2.5f);
+                dl->AddText(g_fonts.bold, px, ImVec2(a.x + 26 + off.x, cy - px * 0.63f + off.y), U32(col::Warn), shown.c_str());
+            } else {
+                const ImVec4 fill = armed ? col::Warn : col::Accent;
+                const float fade = busyLabel ? 0.55f : 1.0f;
+                if (!pr)
+                    dl->AddRectFilled(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x + 4, b.y + 4), U32(col::Accent2, fade), bh * 0.5f);
+                dl->AddRectFilled(ImVec2(a.x + off.x, a.y + off.y), ImVec2(b.x + off.x, b.y + off.y), U32(fill, fade), bh * 0.5f);
+                if (h)
+                    dl->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(b.x + 3, b.y + 3), U32(col::Good), bh * 0.5f + 3, 0, 3.0f);
+                dl->AddText(g_fonts.bold, px, ImVec2(a.x + 26 + off.x, cy - px * 0.63f + off.y), U32(col::Ink), shown.c_str());
+            }
+            textRight = a.x - 20;
+        }
+        // the name and details, or a hint / note
+        const std::string message = fb.Message();
+        dl->PushClipRect(ImVec2(textX, fy), ImVec2(textRight, fy + footH), true);
+        if (any) {
+            std::string name, line;
+            if (sel) {
+                name = sel->name;
+                line = FileSize(sel->size) + "  \xC2\xB7  " + sel->type;
+            } else {
+                name = res->title;
+                if (res->seconds > 0) {
+                    const int sec = static_cast<int>(res->seconds + 0.5f);
+                    char len[24];
+                    snprintf(len, sizeof(len), sec >= 3600 ? "%d:%02d:%02d" : "%d:%02d", sec >= 3600 ? sec / 3600 : sec / 60, sec >= 3600 ? sec / 60 % 60 : sec % 60, sec % 60);
+                    line = std::string(len) + "  \xC2\xB7  ";
+                }
+                line += res->channel;
+            }
+            if (state >= 0)
+                line += "  \xC2\xB7  playing for you";
+            else if (state == -2)
+                line += "  \xC2\xB7  getting it ready\xE2\x80\xA6";
+            dl->AddText(g_fonts.bold, 23, ImVec2(textX, cy - 29), U32(col::Text), name.c_str());
+            dl->AddText(g_fonts.regular, 18, ImVec2(textX, cy + 3), U32(message.empty() ? col::Dim : col::Good), message.empty() ? line.c_str() : message.c_str());
+        } else if (source) {
+            char count[64] = "";
+            if (!fb.Results().empty())
+                snprintf(count, sizeof(count), "%d result%s", static_cast<int>(fb.Results().size()), fb.Results().size() == 1 ? "" : "s");
+            dl->AddText(g_fonts.semibold, 21, ImVec2(textX, cy - 27), U32(col::Text), count[0] ? count : source->label.c_str());
+            dl->AddText(g_fonts.regular, 18, ImVec2(textX, cy + 3), U32(message.empty() ? col::Dim : col::Good),
+                !message.empty() ? message.c_str() : source->setupButton && !source->setupButton().empty() ? "Needs a one-time download first"
+                    : fb.Results().empty() ? "Point at the search box to type" : "Point at a result and pull the trigger to choose it");
+        } else {
+            int folders = 0, filesN = 0;
+            for (const files::Item& it : fb.Items())
+                (it.folder ? folders : filesN) += 1;
+            char count[96];
+            snprintf(count, sizeof(count), "%d folder%s  \xC2\xB7  %d file%s", folders, folders == 1 ? "" : "s", filesN, filesN == 1 ? "" : "s");
+            dl->AddText(g_fonts.semibold, 21, ImVec2(textX, cy - 27), U32(col::Text), count);
+            dl->AddText(g_fonts.regular, 18, ImVec2(textX, cy + 3), U32(message.empty() ? col::Dim : col::Good),
+                message.empty() ? "Point at a file and pull the trigger to choose it" : message.c_str());
+        }
+        dl->PopClipRect();
+    }
+    return height;
+}
+
+// The keyboard card's body: the shortcut row (select all, cut, copy, paste, undo, redo, and its
+// close button), then the keys (keys::Layout, the 65% ANSI layout). Records its targets in
+// ui.keyboard.targets (card pixels). Latched Shift / Ctrl / Alt / Win and Caps Lock show lit.
+// Where to draw a one-line label so its capital letters sit in the middle of a box (the line's
+// own height includes room under the baseline, which leaves text looking off center).
+static float PillTextY(float px, float boxY, float boxH, float lineH)
+{
+    if (ImFontBaked* baked = g_fonts.semibold->GetFontBaked(px))
+        if (const ImFontGlyph* cap = baked->FindGlyph('H'))
+            return boxY + boxH * 0.5f - (cap->Y0 + cap->Y1) * 0.5f;
+    return boxY + (boxH - lineH) * 0.5f;
+}
+
+static float DrawKeysBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float height, Ui::CardView& view, ImVec2 origin)
+{
+    if (!dl)
+        return height;
+    keys::Keyboard& kb = ui.keyboard;
+    kb.targets.clear();
+    auto add = [&](ImVec2 a, ImVec2 b, int row, int col) {
+        kb.targets.push_back({ ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y), row, col });
+        return static_cast<int>(kb.targets.size()) - 1;
+    };
+    auto hot = [&](int t) { return t >= 0 && (view.mediaHover[0] == t || view.mediaHover[1] == t); };
+    auto pressed = [&](int t) { return t >= 0 && view.mediaPress == t; };
+
+    // ---- shortcuts, then the close button at the right
+    const float rowY = p.y, pillH = 50;
+    float x = p.x;
+    for (int i = 0; i < keys::kShortcuts - 1; ++i) {
+        const char* label = keys::ShortcutLabel(static_cast<keys::Shortcut>(i));
+        const float px = 21;
+        const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0, label);
+        const ImVec2 a(x, rowY), b(x + ts.x + 36, rowY + pillH);
+        const int t = add(a, b, -1, i);
+        if (pressed(t) || hot(t))
+            dl->AddRectFilled(a, b, U32(col::Text, pressed(t) ? 0.25f : 0.1f), pillH * 0.5f);
+        dl->AddRect(a, b, U32(hot(t) ? col::Good : col::Pale), pillH * 0.5f, 0, 2.0f);
+        dl->AddText(g_fonts.semibold, px, ImVec2(a.x + 18, PillTextY(px, rowY, pillH, ts.y)), U32(hot(t) ? col::Good : col::Text), label); // (centered on the text's own height, like the keys)
+        x = b.x + 10;
+    }
+    {
+        const float r = pillH * 0.5f;
+        const ImVec2 c(p.x + width - r, rowY + r);
+        const int t = add(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), -1, static_cast<int>(keys::Shortcut::Close));
+        DrawRoundButton(dl, c, r, col::Pale, false, hot(t), pressed(t));
+        const ImU32 ic = U32(hot(t) ? col::Good : col::Text);
+        dl->AddLine(ImVec2(c.x - 7, c.y - 7), ImVec2(c.x + 7, c.y + 7), ic, 2.8f);
+        dl->AddLine(ImVec2(c.x - 7, c.y + 7), ImVec2(c.x + 7, c.y - 7), ic, 2.8f);
+    }
+
+    // ---- the keys
+    const auto& rows = keys::Layout();
+    const float keyH = 66, gap = 8, top = rowY + pillH + 14;
+    const bool upper = kb.shift != kb.caps;
+    static const ImVec4 kKeyFill(0.071f, 0.063f, 0.122f, 1.0f), kFnFill(0.094f, 0.086f, 0.161f, 1.0f); // #12101f, #181629
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        float units = 0;
+        for (const keys::Key& k : rows[r])
+            units += k.units;
+        const float unit = (width - gap * (rows[r].size() - 1)) / units;
+        float kx = p.x;
+        const float ky = top + r * (keyH + gap);
+        for (int c = 0; c < static_cast<int>(rows[r].size()); ++c) {
+            const keys::Key& k = rows[r][c];
+            const float kw = unit * k.units;
+            const ImVec2 a(kx, ky), b(kx + kw, ky + keyH);
+            kx += kw + gap;
+            const int t = add(a, b, r, c);
+            const bool isChar = k.kind == keys::Kind::Char;
+            const bool lit = (k.kind == keys::Kind::Shift && kb.shift) || (k.kind == keys::Kind::Ctrl && kb.ctrl) || (k.kind == keys::Kind::Alt && kb.alt) ||
+                (k.kind == keys::Kind::Win && kb.win) || (k.kind == keys::Kind::Caps && kb.caps);
+            const bool enter = k.kind == keys::Kind::Enter;
+            const bool down = pressed(t);
+            ImVec4 fill = enter ? col::Accent : lit || down ? col::Pale : isChar || k.kind == keys::Kind::Space ? kKeyFill : kFnFill;
+            ImVec4 edge = enter ? col::Accent : lit || down ? col::Pale : kFilesEdge;
+            if (hot(t) && !lit && !down)
+                edge = col::Accent2;
+            dl->AddRectFilled(a, b, U32(fill, enter && down ? 0.75f : 1.0f), 16);
+            dl->AddRect(a, b, U32(edge), 16, 0, hot(t) ? 2.8f : 2.0f);
+            const ImU32 ink = U32(enter || lit || down ? col::Ink : isChar ? col::Text : col::Pale);
+            std::string label = k.label;
+            if (isChar && upper && label.size() == 1 && label[0] >= 'a' && label[0] <= 'z')
+                label[0] = static_cast<char>(label[0] - 'a' + 'A');
+            const float px = isChar ? 27.0f : k.label[0] && static_cast<unsigned char>(k.label[0]) >= 0x80 ? 30.0f : enter ? 26.0f : 24.0f;
+            ImFont* font = isChar || enter ? g_fonts.semibold : g_fonts.semibold;
+            const bool arrow = k.kind == keys::Kind::Up || k.kind == keys::Kind::Down || k.kind == keys::Kind::Left || k.kind == keys::Kind::Right;
+            if (arrow) { // drawn, bold (the font's arrows are thin)
+                const ImVec2 mid((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+                const ImVec2 dir = k.kind == keys::Kind::Up ? ImVec2(0, -1) : k.kind == keys::Kind::Down ? ImVec2(0, 1) : k.kind == keys::Kind::Left ? ImVec2(-1, 0) : ImVec2(1, 0);
+                const ImVec2 side(-dir.y, dir.x);
+                const float len = 12, head = 8;
+                const ImVec2 tip(mid.x + dir.x * len, mid.y + dir.y * len), tail(mid.x - dir.x * len, mid.y - dir.y * len);
+                dl->AddLine(tail, tip, ink, 3.2f);
+                dl->AddLine(ImVec2(tip.x - dir.x * head + side.x * head, tip.y - dir.y * head + side.y * head), tip, ink, 3.2f);
+                dl->AddLine(ImVec2(tip.x - dir.x * head - side.x * head, tip.y - dir.y * head - side.y * head), tip, ink, 3.2f);
+            } else {
+                const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0, label.c_str());
+                dl->AddText(font, px, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f + (k.shifted[0] ? 3.0f : 0.0f)), ink, label.c_str());
+            }
+            if (k.shifted[0]) // the Shift character, in the corner (bright while Shift is on)
+                dl->AddText(g_fonts.semibold, 16, ImVec2(a.x + 10, a.y + 5), U32(down ? col::Ink : kb.shift ? col::Good : col::Dim), k.shifted);
+        }
+    }
+    return height;
+}
+
 void DrawCardWindow(Ui& ui, int kind)
 {
     Ui::CardView& view = ui.cards[kind];
     view.list = nullptr;
     view.rect = ImVec4(0, 0, 0, 0);
     static double openAt[kCardCount]; // when each card appeared (0: not open)
-    if (!ui.wrist.watch || (!ui.wrist.cards[kind].open && !CardClosing(kind))) { // (closing: drawn until its turn-off has played)
+    if ((!ui.wrist.watch && !IsFreeCard(kind)) || (!ui.wrist.cards[kind].open && !CardClosing(kind))) { // (closing: drawn until its turn-off has played)
         openAt[kind] = 0;
         g_cardAppearing[kind] = false;
         return;
@@ -1260,13 +2245,13 @@ void DrawCardWindow(Ui& ui, int kind)
     g_cardAppearing[kind] = fxT < kAppearTime; // the overlay loop redraws the card every frame while this is set
     const ImVec2 origin(kCardX[kind], kCardY[kind]);
     ImGui::SetNextWindowPos(origin);
-    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kStatsWidth), static_cast<float>(kStatsHeight)));
-    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(CardW(kind)), static_cast<float>(CardH(kind))));
+    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     view.list = dl;
-    const float pad = 26, inner = 26, W = static_cast<float>(kStatsWidth), H = static_cast<float>(kStatsHeight);
+    const float pad = 26, inner = 26, W = static_cast<float>(CardW(kind)), H = static_cast<float>(CardH(kind));
     const float contentW = W - 2 * (pad + inner);
     const addons::Host::SlotPanel slotPanel = IsAddonCard(kind) && ui.addons ? ui.addons->PanelAt(kind - kCardAddon) : addons::Host::SlotPanel{};
     addons::Addon* addon = slotPanel.addon;
@@ -1274,6 +2259,12 @@ void DrawCardWindow(Ui& ui, int kind)
     auto body = [&](ImDrawList* d, ImVec2 at) {
         if (kind == kCardStats)
             return DrawStats(ui, d, at, contentW);
+        if (kind == kCardSound)
+            return DrawSoundBody(ui, d, at, contentW, view, origin);
+        if (kind == kCardFiles) // fills the card (header: 2r + 10 = 44)
+            return DrawFilesBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
+        if (kind == kCardKeyboard) // fills the card (no header)
+            return DrawKeysBody(ui, d, at, contentW, H - 2 * pad - 2 * inner, view, origin);
         if (kind == kCardMedia) {
             if (!ui.watch.media.available) {
                 std::fill(std::begin(view.media), std::end(view.media), ImVec4(0, 0, 0, 0));
@@ -1302,7 +2293,7 @@ void DrawCardWindow(Ui& ui, int kind)
         g_buttonSink = ButtonSink();
         return h;
     };
-    const float headH = DrawCardHeader(ui, kind, nullptr, ImVec2(0, 0), contentW, ImVec2(0, 0));
+    const float headH = kind == kCardKeyboard ? 0.0f : DrawCardHeader(ui, kind, nullptr, ImVec2(0, 0), contentW, ImVec2(0, 0));
     // The card can't be taller than its texture: an add-on panel with more lines than fit
     // scrolls (the stick, while you point at it).
     float bodyH = body(nullptr, ImVec2(0, 0)), scroll = 0;
@@ -1377,7 +2368,10 @@ void DrawCardWindow(Ui& ui, int kind)
     }
     DrawHudCard(dl, ImVec2(origin.x + pad, top), ImVec2(origin.x + W - pad, bottom), ui);
     const int splitVertex = dl->VtxBuffer.Size, splitIndex = dl->IdxBuffer.Size; // the RGB split copies what is drawn from here on
-    DrawCardHeader(ui, kind, dl, ImVec2(origin.x + pad + inner, top + inner), contentW, origin);
+    if (kind != kCardKeyboard)
+        DrawCardHeader(ui, kind, dl, ImVec2(origin.x + pad + inner, top + inner), contentW, origin);
+    else
+        view.buttons[0] = view.buttons[1] = ImVec4(0, 0, 0, 0);
     const ImVec2 bodyAt(origin.x + pad + inner, top + inner + headH);
     if (IsAddonCard(kind) && ui.addonScrollMax[slot] > 0) {
         dl->PushClipRect(bodyAt, ImVec2(bodyAt.x + contentW, bodyAt.y + bodyH), true);

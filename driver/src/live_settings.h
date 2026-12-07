@@ -18,6 +18,7 @@ enum class Setting : int
     // Audio (live)
     MicGainDb,
     GameVolume,
+    MicMuted,        // live: the watch's mic button (sounds from the soundboard still play)
     // Picture
     BitrateMbps,     // live; the maximum when AutoBitrate is on
     AutoBitrate,     // live: lower the bitrate while Wi-Fi is losing frames

@@ -170,6 +170,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         g_shotLyrics = a.find(L"--lyrics") != std::wstring::npos;
         g_shotNoArt = a.find(L"--no-art") != std::wstring::npos;
         g_shotMediaCard = a.find(L"--media-card") != std::wstring::npos;
+        g_shotSoundCard = a.find(L"--sound-card") != std::wstring::npos;
         if (const size_t wb = a.find(L"--watch-buttons "); wb != std::wstring::npos)
             g_shotWatchButtons = _wtoi(a.c_str() + wb + 16);
         g_shotStats = a.find(L"--stats") != std::wstring::npos;

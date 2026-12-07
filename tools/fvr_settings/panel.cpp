@@ -68,7 +68,7 @@ static void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float conte
         ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, barH * 0.5f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::BeginChild(id, ImVec2(w, barH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginChild(id, ImVec2(w, barH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     };
     auto endBar = [] {
         ImGui::EndChild();
@@ -150,6 +150,70 @@ static void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float conte
     ImGui::End();
 }
 
+// Page icons for the top bar, drawn on a 24-unit grid (same shapes as the docs/mockups SVGs).
+static const ImVec4 kAmber(0.961f, 0.745f, 0.310f, 1.0f); // #f5be4f, waiting / connecting
+
+void DrawPageIcon(ImDrawList* dl, const char* page, ImVec2 c, float size, ImU32 color)
+{
+    const float u = size / 24.0f, th = 2.4f * u;
+    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
+    constexpr float kPi = 3.14159265f;
+    auto line = [&](std::initializer_list<ImVec2> pts) {
+        for (const ImVec2& q : pts)
+            dl->PathLineTo(q);
+        dl->PathStroke(color, ImDrawFlags_None, th);
+    };
+    auto arc = [&](float cx, float cy, float r, float a0, float a1) {
+        dl->PathArcTo(P(cx, cy), r * u, a0, a1, 24);
+        dl->PathStroke(color, ImDrawFlags_None, th);
+    };
+    auto dot = [&](float x, float y, float r) { dl->AddCircleFilled(P(x, y), r * u, color, 16); };
+    const std::string n = page;
+    if (n == "Overview") { // gauge
+        arc(12, 16, 8, kPi, 2 * kPi);
+        line({ P(12, 16), P(16.5f, 11) });
+        dot(12, 16, 1.9f);
+    } else if (n == "Picture") { // image
+        dl->AddRect(P(3, 5), P(21, 19), color, 3 * u, 0, th);
+        line({ P(4, 16), P(8, 12), P(12, 16), P(15, 13), P(20, 18) });
+        dot(16, 9, 1.7f);
+    } else if (n == "Display") { // headset
+        dl->PathArcTo(P(6, 9.5f), 3.5f * u, kPi, 1.5f * kPi, 8);
+        dl->PathArcTo(P(18, 9.5f), 3.5f * u, 1.5f * kPi, 2 * kPi, 8);
+        dl->PathArcTo(P(18, 12.5f), 3.5f * u, 0, 0.5f * kPi, 8);
+        dl->PathLineTo(P(15, 16));
+        dl->PathLineTo(P(13, 13.5f));
+        dl->PathLineTo(P(11, 13.5f));
+        dl->PathLineTo(P(9, 16));
+        dl->PathArcTo(P(6, 12.5f), 3.5f * u, 0.5f * kPi, kPi, 8);
+        dl->PathStroke(color, ImDrawFlags_Closed, th);
+    } else if (n == "Audio") { // speaker
+        const ImVec2 body[] = { P(4, 9.5f), P(7.5f, 9.5f), P(12, 5.5f), P(12, 18.5f), P(7.5f, 14.5f), P(4, 14.5f) };
+        dl->AddConvexPolyFilled(body, 6, color);
+        dl->AddPolyline(body, 6, color, ImDrawFlags_Closed, th * 0.6f);
+        arc(12.15f, 12, 4.5f, -0.73f, 0.73f);
+        arc(12.7f, 12, 8, -0.76f, 0.76f);
+    } else if (n == "Controllers" && g_iconControllers) { // gamepad (a texture: see render.cpp MakeIcons)
+        dl->AddImage(ImTextureRef(g_iconControllers), P(0, 0), P(24, 24), ImVec2(0, 0), ImVec2(1, 1), color);
+    } else if (n == "Play space") { // floor ellipse with an up arrow
+        dl->AddEllipse(P(12, 16), ImVec2(9 * u, 4 * u), color, 0, 32, th);
+        line({ P(12, 4), P(12, 13) });
+        line({ P(9, 7), P(12, 4), P(15, 7) });
+    } else if (n == "Face & eyes") { // smiley
+        dl->AddCircle(P(12, 12), 9 * u, color, 32, th);
+        dot(8.8f, 10, 1.5f);
+        dot(15.2f, 10, 1.5f);
+        arc(12, 12.17f, 4.5f, 2.46f, 0.68f);
+    } else if (n == "Watch") { // watch
+        dl->AddRect(P(6, 6.5f), P(18, 17.5f), color, 3 * u, 0, th);
+        line({ P(9, 6.5f), P(9.5f, 3), P(14.5f, 3), P(15, 6.5f) });
+        line({ P(9, 17.5f), P(9.5f, 21), P(14.5f, 21), P(15, 17.5f) });
+        line({ P(12, 9.5f), P(12, 12), P(14, 13.2f) });
+    } else if (n == "Add-ons" && g_iconAddons) { // puzzle piece (a texture: see render.cpp MakeIcons)
+        dl->AddImage(ImTextureRef(g_iconAddons), P(0, 0), P(24, 24), ImVec2(0, 0), ImVec2(1, 1), color);
+    }
+}
+
 void DrawPanel(DriverLink& link, Ui& ui)
 {
     if (!g_updaterStarted) {
@@ -160,7 +224,7 @@ void DrawPanel(DriverLink& link, Ui& ui)
     ui.Record(link);
     ui.sys = &link.system;
     ApplyTuneResult(link, ui); // whichever page started the test
-    link.SetLevelsWanted(std::strcmp(kPages[ui.page], "Audio") == 0); // meters poll fast; only when looked at
+    link.SetLevelsWanted(std::strcmp(kPages[ui.page], "Audio") == 0 || ui.levelsForWatch); // meters poll fast; only when looked at
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(io.DisplaySize);
@@ -175,49 +239,15 @@ void DrawPanel(DriverLink& link, Ui& ui)
     // ---- backdrop: flat near-black (no glows or effects: they cost frame time in VR)
     bg->AddRectFilled(ImVec2(0, 0), D, U32(col::Bg));
 
-    // ---- top bar: logo, tabs, connection state
-    const float barH = 72 * k;
+    // ---- top bar: logo (with the connection dot), icon tabs with their names
+    const float barH = 80 * k;
     bg->AddLine(ImVec2(0, barH), ImVec2(D.x, barH), U32(col::Line), 1.0f);
+    const float logoS = 46 * k;
+    const ImVec2 logoP(24 * k, (barH - logoS) * 0.5f);
     if (ui.logo) {
-        ImGui::SetCursorPos(ImVec2(24 * k, (barH - 46 * k) * 0.5f));
-        ImGui::Image(ImTextureRef(ui.logo), ImVec2(46 * k, 46 * k));
+        ImGui::SetCursorPos(logoP);
+        ImGui::Image(ImTextureRef(ui.logo), ImVec2(logoS, logoS));
     }
-    const bool faceEyes = HasFaceEyes(link);
-    {
-        float x = 24 * k + 46 * k + 22 * k;
-        const float tabH = 46 * k, tabY = (barH - tabH) * 0.5f, padX = 15 * k, gap = 4 * k;
-        for (int i = 0; i < IM_ARRAYSIZE(kPages); ++i) {
-            if (!faceEyes && std::strcmp(kPages[i], "Face & eyes") == 0) {
-                if (ui.page == i)
-                    ui.page = 0; // was open when the headset changed
-                continue;
-            }
-            const bool selected = ui.page == i;
-            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.92f);
-            const ImVec2 ts = ImGui::CalcTextSize(kPages[i]);
-            ImGui::PopFont();
-            const ImVec2 size(ts.x + padX * 2, tabH);
-            ImGui::SetCursorPos(ImVec2(x, tabY));
-            const ImVec2 p = ImGui::GetCursorScreenPos();
-            ImGui::PushID(i);
-            if (ImGui::InvisibleButton("nav", size))
-                ui.page = i;
-            const bool hovered = ImGui::IsItemHovered();
-            ImGui::PopID();
-            if (selected) {
-                bg->AddRectFilled(ImVec2(p.x + 2.5f * k, p.y + 2.5f * k), ImVec2(p.x + size.x + 2.5f * k, p.y + size.y + 2.5f * k), U32(col::Accent2), size.y * 0.5f);
-                bg->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Accent), size.y * 0.5f);
-                bg->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Ink), size.y * 0.5f, 0, 1.5f * k);
-            } else if (hovered) {
-                bg->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Line), size.y * 0.5f, 0, 1.5f * k);
-            }
-            bg->AddText(g_fonts.semibold, g_fonts.base * 0.92f, ImVec2(p.x + padX, p.y + (size.y - ts.y) * 0.5f),
-                selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim), kPages[i]);
-            x += size.x + gap;
-        }
-    }
-    const float contentX = 40 * k;
-    const float contentW = D.x - contentX * 2;
     {
         const char* state;
         ImVec4 c;
@@ -229,17 +259,68 @@ void DrawPanel(DriverLink& link, Ui& ui)
             c = col::Good;
         } else if (link.StatB("connected")) {
             state = "Connecting";
-            c = col::Warn;
+            c = kAmber;
         } else {
             state = "Waiting for headset";
-            c = col::Warn;
+            c = kAmber;
         }
-        ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.9f);
-        const float pillW = ImGui::CalcTextSize(state).x + 50 * k;
-        ImGui::PopFont();
-        ImGui::SetCursorPos(ImVec2(D.x - 24 * k - pillW, (barH - 38 * k) * 0.5f));
-        Pill(state, c);
+        // Status dot on the logo's lower-right corner; pointing at the logo says it in words.
+        ImGui::SetCursorPos(logoP);
+        ImGui::InvisibleButton("##logo", ImVec2(logoS, logoS));
+        const bool hovered = ImGui::IsItemHovered();
+        const ImVec2 lp = ImGui::GetItemRectMin();
+        const ImVec2 dc(lp.x + logoS - 2 * k, lp.y + logoS - 2 * k);
+        const float r = 8 * k;
+        bg->AddCircleFilled(dc, r + 3 * k, U32(col::Bg), 24);
+        bg->AddCircleFilled(dc, r, U32(c), 24);
+        if (hovered) {
+            ImDrawList* fg = ImGui::GetForegroundDrawList();
+            const float fs = g_fonts.base * 0.8f;
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(fs, FLT_MAX, 0, state);
+            const ImVec2 tp(lp.x, lp.y + logoS + 12 * k);
+            const ImVec2 pad(14 * k, 7 * k);
+            fg->AddRectFilled(tp, ImVec2(tp.x + ts.x + pad.x * 2 + 18 * k, tp.y + ts.y + pad.y * 2), U32(col::Tile), 10 * k);
+            fg->AddRect(tp, ImVec2(tp.x + ts.x + pad.x * 2 + 18 * k, tp.y + ts.y + pad.y * 2), U32(c, 0.6f), 10 * k, 0, 1.5f * k);
+            fg->AddCircleFilled(ImVec2(tp.x + pad.x + 5 * k, tp.y + pad.y + ts.y * 0.5f), 5 * k, U32(c), 16);
+            fg->AddText(g_fonts.semibold, fs, ImVec2(tp.x + pad.x + 18 * k, tp.y + pad.y), U32(col::Text), state);
+        }
     }
+    const bool faceEyes = HasFaceEyes(link);
+    {
+        float x = logoP.x + logoS + 26 * k;
+        const float tabH = 64 * k, tabY = (barH - tabH) * 0.5f, padX = 12 * k, gap = 4 * k;
+        const float fs = g_fonts.base * 0.66f, iconS = 30 * k;
+        for (int i = 0; i < IM_ARRAYSIZE(kPages); ++i) {
+            if (!faceEyes && std::strcmp(kPages[i], "Face & eyes") == 0) {
+                if (ui.page == i)
+                    ui.page = 0; // was open when the headset changed
+                continue;
+            }
+            const bool selected = ui.page == i;
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(fs, FLT_MAX, 0, kPages[i]);
+            const ImVec2 size(std::max(ts.x, iconS) + padX * 2, tabH);
+            ImGui::SetCursorPos(ImVec2(x, tabY));
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::PushID(i);
+            if (ImGui::InvisibleButton("nav", size))
+                ui.page = i;
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PopID();
+            const float round = 18 * k;
+            if (selected) {
+                bg->AddRectFilled(ImVec2(p.x + 3 * k, p.y + 3 * k), ImVec2(p.x + size.x + 3 * k, p.y + size.y + 3 * k), U32(col::Accent2), round);
+                bg->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Accent), round);
+            } else if (hovered) {
+                bg->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Line), round, 0, 1.5f * k);
+            }
+            const ImU32 ink = selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim);
+            DrawPageIcon(bg, kPages[i], ImVec2(p.x + size.x * 0.5f, p.y + 6 * k + iconS * 0.5f), iconS, ink);
+            bg->AddText(g_fonts.semibold, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + 6 * k + iconS + 2 * k), ink, kPages[i]);
+            x += size.x + gap;
+        }
+    }
+    const float contentX = 40 * k;
+    const float contentW = D.x - contentX * 2;
 
     // ---- page content
     const float top = barH + 18 * k;

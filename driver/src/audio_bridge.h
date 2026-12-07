@@ -47,6 +47,7 @@ public:
 
     // Linear multipliers (1 = unchanged), applied live.
     void SetMicGain(float gain) { m_micGain = gain; }
+    void SetMicMuted(bool muted) { m_micMuted = muted; } // silence the voice; the level meter still moves
 
     // Loudness since the last call, for the panel's meters: "micRms=..\nmicPeak=..\n..." in
     // dBFS (-100 = silence). Mic is measured after gain (what others hear), game after volume.
@@ -102,6 +103,7 @@ private:
     LevelMeter m_gameLevel;
 
     std::atomic<float> m_micGain{ 1.0f };
+    std::atomic<bool> m_micMuted{ false };
     std::atomic<float> m_gameVolume{ 1.0f };
 
     // Stats.

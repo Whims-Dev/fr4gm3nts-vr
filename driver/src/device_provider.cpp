@@ -229,6 +229,10 @@ void DeviceProvider::ApplySetting(Setting s, float v)
         if (m_audio)
             m_audio->SetMicGain(std::pow(10.0f, v / 20.0f));
         break;
+    case Setting::MicMuted:
+        if (m_audio)
+            m_audio->SetMicMuted(v >= 0.5f);
+        break;
     case Setting::GameVolume:
         if (m_audio)
             m_audio->SetGameVolume(v / 100.0f);

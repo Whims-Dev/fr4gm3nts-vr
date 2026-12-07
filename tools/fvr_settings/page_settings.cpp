@@ -432,6 +432,415 @@ static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
     EndCard();
 }
 
+// The level icon (sliders): three faders with caps, on a 24-unit grid centered on c.
+static void DrawLevelIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
+{
+    const float u = s / 24.0f, th = 2.4f * u;
+    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
+    dl->AddLine(P(3, 8), P(7, 8), color, th);
+    dl->AddLine(P(3, 16), P(7, 16), color, th);
+    dl->AddLine(P(17, 8), P(21, 8), color, th);
+    dl->AddLine(P(17, 16), P(21, 16), color, th);
+    dl->AddLine(P(8, 5), P(8, 19), color, th);
+    dl->AddLine(P(12, 8), P(12, 16), color, th);
+    dl->AddLine(P(16, 5), P(16, 19), color, th);
+}
+
+// Audio page: the soundboard's sounds, each with a preview button, how loud it is (a gain
+// slider in dB) and a level button; "Level all" and auto-leveling for new sounds.
+static void SoundboardCard(Ui& ui, float width)
+{
+    sb::Board* board = ui.board;
+    if (!board)
+        return;
+    const float k = S();
+    BeginCard("soundboard", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    const float left = ImGui::GetCursorPosX();
+    CardLabel("SOUNDBOARD");
+    ImGui::PushTextWrapPos(left + inner);
+    Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim,
+        "Sounds play into your mic from the watch. Add them from your PC's folders here; each one's slider sets how loud it is.");
+    ImGui::PopTextWrapPos();
+    if (board->Running() && !board->MicFound())
+        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Warn, "Steam's virtual microphone wasn't found, so sounds only play for you.");
+    if (!ui.soundNote.empty() && media::SteadyNow() - ui.soundNoteAt < 4.0) // "Removed X (it's in the Recycle Bin)"
+        Text(g_fonts.semibold, g_fonts.base * 0.88f, col::Good, ui.soundNote.c_str());
+    ImGui::Dummy(ImVec2(0, 8 * k));
+
+    // Level all   [o] Level new sounds automatically          Open sounds folder
+    const float barTop = ImGui::GetCursorPosY(), barH = 52 * k;
+    ImGui::SetCursorPos(ImVec2(left, barTop + (barH - (LineHeightOf(g_fonts.semibold, g_fonts.base) + 20 * k)) * 0.5f));
+    if (PrimaryButton("        Level all", ImVec2(20, 10)))
+        board->LevelAll();
+    {
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        DrawLevelIcon(ImGui::GetWindowDrawList(), ImVec2(a.x + 36 * k, (a.y + b.y) * 0.5f), 24 * k, U32(col::Ink));
+    }
+    ImGui::SameLine(0, 14 * k);
+    if (GhostButton("        Trim all", ImVec2(20, 10)))
+        board->TrimAll();
+    {
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        DrawScissorsIcon(ImGui::GetWindowDrawList(), ImVec2(a.x + 36 * k, (a.y + b.y) * 0.5f), 24 * k, U32(ImGui::IsItemHovered() ? col::Good : col::Text));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Leave out the silence at the start and end of every sound (the files aren't changed)");
+    }
+    ImGui::SameLine(0, 30 * k);
+    {
+        ImGui::SetCursorPosY(CenteredY(barTop, barH, 28 * k));
+        bool on = board->AutoLevel();
+        if (Switch("##autolevel", &on))
+            board->SetAutoLevel(on);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 sw = ImGui::GetItemRectMin();
+        const float tx = sw.x + 62 * k;
+        const float t1 = g_fonts.base * 0.92f, t2 = g_fonts.base * 0.75f;
+        const float h = LineHeightOf(g_fonts.regular, t1) + LineHeightOf(g_fonts.regular, t2);
+        const float ty = sw.y + 14 * k - h * 0.5f;
+        dl->AddText(g_fonts.regular, t1, ImVec2(tx, ty), U32(col::Text), "Level new sounds automatically");
+        dl->AddText(g_fonts.regular, t2, ImVec2(tx, ty + LineHeightOf(g_fonts.regular, t1)), U32(col::Dim),
+            "Evens out each sound's loudness when you add it, like Soundpad");
+    }
+    {
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        const float bw = ImGui::CalcTextSize("+  Add sounds").x + 36 * k;
+        ImGui::PopFont();
+        ImGui::SetCursorPos(ImVec2(left + inner - bw - 4 * k, barTop + (barH - (LineHeightOf(g_fonts.semibold, g_fonts.base) + 16 * k)) * 0.5f));
+        if (GhostButton("+  Add sounds", ImVec2(18, 8)))
+            ui.soundFilesWanted = true; // the Files card, in front of you
+    }
+    ImGui::SetCursorPos(ImVec2(left, barTop + barH + 14 * k));
+
+    // The sounds.
+    if (ui.sounds.empty()) {
+        ImGui::GetWindowDrawList()->AddLine(ImGui::GetCursorScreenPos(), ImVec2(ImGui::GetCursorScreenPos().x + inner, ImGui::GetCursorScreenPos().y), U32(col::Line), 1.5f * k);
+        ImGui::Dummy(ImVec2(0, 14 * k));
+        Text(g_fonts.regular, g_fonts.base * 0.92f, col::Dim, "No sounds yet. Press Add sounds to pick MP3, WAV, M4A or FLAC files from your PC; they show up here and on the watch.");
+        ImGui::Dummy(ImVec2(0, 4 * k));
+        EndCard();
+        return;
+    }
+    // "much louder than the rest": against the middle of the others, as they'll be heard.
+    std::vector<float> heard;
+    for (const sb::SoundInfo& s : ui.sounds)
+        if (!s.failed && !s.measuring && s.loudnessDb > -99)
+            heard.push_back(s.loudnessDb + s.gainDb);
+    std::sort(heard.begin(), heard.end());
+    const float middle = heard.empty() ? -20.0f : heard[heard.size() / 2];
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float rowH = 70 * k, playD = 46 * k, nameW = 250 * k, dbW = 92 * k, lvW = 58 * k, gap = 18 * k;
+    // Removing: a row's trash button turns into a red "Remove" for a second press (for 4 s).
+    static const char* shotAsk = std::getenv("FVR_SHOT_SOUND_ASK"); // (screenshots: that file asking)
+    static std::string askFile = shotAsk ? shotAsk : "";
+    static double askAt = shotAsk ? 1e30 : 0;
+    if (!askFile.empty() && ImGui::GetTime() - askAt > 4.0)
+        askFile.clear();
+    const float removePx = g_fonts.base * 0.9f;
+    const float removeW = g_fonts.semibold->CalcTextSizeA(removePx, FLT_MAX, 0, "Remove").x + 32 * k;
+    for (int i = 0; i < static_cast<int>(ui.sounds.size()); ++i) {
+        sb::SoundInfo& s = ui.sounds[i];
+        ImGui::PushID(i);
+        const bool asking = askFile == s.file;
+        const float binW = asking ? removeW : lvW, tail = binW + gap; // (everything right of the slider moves over for it)
+        const float trimSlot = lvW + gap; // the trim button, left of the trash
+        const float top = ImGui::GetCursorPosY();
+        const ImVec2 row = ImGui::GetCursorScreenPos();
+        dl->AddLine(row, ImVec2(row.x + inner, row.y), U32(col::Line), 1.5f * k);
+        const float cy = row.y + rowH * 0.5f;
+        // preview (for you only)
+        ImGui::SetCursorPos(ImVec2(left, top + (rowH - playD) * 0.5f));
+        const bool previewing = ui.soundState.previewIndex == i;
+        if (ImGui::InvisibleButton("##play", ImVec2(playD, playD)) && !s.failed)
+            board->Preview(i);
+        {
+            const bool hot = ImGui::IsItemHovered();
+            const ImVec2 c(row.x + playD * 0.5f, cy);
+            dl->AddCircle(c, playD * 0.5f - 1.5f * k, U32(previewing || hot ? col::Good : col::Pale, s.failed ? 0.3f : 1.0f), 32, 2.5f * k);
+            if (previewing) {
+                dl->AddRectFilled(ImVec2(c.x - 7 * k, c.y - 7 * k), ImVec2(c.x + 7 * k, c.y + 7 * k), U32(col::Good), 2 * k);
+                dl->PathArcTo(c, playD * 0.5f + 4 * k, -1.5708f, -1.5708f + 6.2832f * ui.soundState.previewProgress, 32);
+                dl->PathStroke(U32(col::Good), ImDrawFlags_None, 3 * k);
+            } else {
+                dl->AddTriangleFilled(ImVec2(c.x - 5 * k, c.y - 9 * k), ImVec2(c.x + 9 * k, c.y), ImVec2(c.x - 5 * k, c.y + 9 * k), U32(col::Text, s.failed ? 0.3f : 0.9f));
+            }
+            if (hot)
+                ImGui::SetTooltip("Play it for you only (not into the mic)");
+        }
+        // name and status
+        {
+            const float nx = row.x + playD + gap;
+            const float n1 = g_fonts.base * 1.0f, n2 = g_fonts.base * 0.78f;
+            const float h = LineHeightOf(g_fonts.semibold, n1) + LineHeightOf(g_fonts.regular, n2);
+            const float ny = cy - h * 0.5f;
+            dl->PushClipRect(ImVec2(nx, row.y), ImVec2(nx + nameW, row.y + rowH), true);
+            dl->AddText(g_fonts.semibold, n1, ImVec2(nx, ny), U32(col::Text), s.name.c_str());
+            dl->PopClipRect();
+            char status[96];
+            const int secs = static_cast<int>(std::ceil(s.Length()));
+            const float heardDb = s.loudnessDb + s.gainDb;
+            const char* what = "";
+            ImVec4 sc = col::Dim;
+            if (s.failed) {
+                what = "can't read this file";
+                sc = col::Warn;
+            } else if (s.measuring) {
+                what = "measuring loudness\xE2\x80\xA6";
+            } else if (heard.size() > 1 && heardDb > middle + 6) {
+                what = "much louder than the rest";
+                sc = col::Warn;
+            } else if (heard.size() > 1 && heardDb < middle - 8) {
+                what = "much quieter than the rest";
+                sc = col::Warn;
+            } else if (s.level == sb::SoundInfo::Leveled) {
+                what = "leveled";
+            } else if (s.level == sb::SoundInfo::ByHand) {
+                what = "set by hand";
+            }
+            if (s.failed || s.measuring)
+                snprintf(status, sizeof(status), "%s", what);
+            else
+                snprintf(status, sizeof(status), *what ? "%d:%02d  \xC2\xB7  %s" : "%d:%02d", secs / 60, secs % 60, what);
+            const ImVec2 sp(nx, ny + LineHeightOf(g_fonts.semibold, n1));
+            dl->AddText(g_fonts.regular, n2, sp, U32(sc), status);
+            // then the silence: "trimmed 0.9 s" (green) or "1.4 s of silence"
+            char silence[48] = "";
+            if (!s.failed && !s.measuring && s.trimming)
+                snprintf(silence, sizeof(silence), "finding the silence\xE2\x80\xA6");
+            else if (!s.failed && !s.measuring && s.headSec >= 0 && s.headSec + s.tailSec >= sb::SoundInfo::kMinTrim)
+                snprintf(silence, sizeof(silence), s.trimmed ? "trimmed %.1f s" : "%.1f s of silence", s.headSec + s.tailSec);
+            if (*silence) {
+                const char* dot = "  \xC2\xB7  ";
+                const float sx = sp.x + g_fonts.regular->CalcTextSizeA(n2, FLT_MAX, 0, status).x;
+                dl->AddText(g_fonts.regular, n2, ImVec2(sx, sp.y), U32(col::Dim), dot);
+                dl->AddText(g_fonts.regular, n2, ImVec2(sx + g_fonts.regular->CalcTextSizeA(n2, FLT_MAX, 0, dot).x, sp.y),
+                    U32(s.trimmed ? col::Good : col::Dim), silence);
+            }
+        }
+        // gain slider, then its dB
+        const float sx0 = left + playD + gap + nameW + gap, sx1 = left + inner - tail - trimSlot - lvW - gap - dbW - gap;
+        ImGui::SetCursorPos(ImVec2(sx0, top + (rowH - 38 * k) * 0.5f));
+        ImGui::SetNextItemWidth(sx1 - sx0);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12 * k, (38 * k - ImGui::GetFontSize()) * 0.5f));
+        float g = s.gainDb;
+        if (ImGui::SliderFloat("##gain", &g, sb::Board::kMinDb, sb::Board::kMaxDb, "")) {
+            g = std::round(g * 2) / 2;
+            if (std::fabs(g) < 0.75f)
+                g = 0; // easy to land on 0 dB
+            s.gainDb = g;
+            s.level = sb::SoundInfo::ByHand;
+            board->SetGainDb(i, g);
+        }
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(5);
+        {
+            const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            const float knob = 12 * k, y = (a.y + b.y) * 0.5f, x0 = a.x + knob, x1 = b.x - knob, th = 4 * k;
+            const float span = sb::Board::kMaxDb - sb::Board::kMinDb;
+            const float t = std::clamp((s.gainDb - sb::Board::kMinDb) / span, 0.0f, 1.0f), zx = x0 + (x1 - x0) * (-sb::Board::kMinDb / span);
+            const float kx = x0 + (x1 - x0) * t;
+            dl->AddRectFilled(ImVec2(x0 - th, y - th), ImVec2(x1 + th, y + th), U32(col::Track), th);
+            dl->AddRectFilled(ImVec2(x0 - th, y - th), ImVec2(kx + th, y + th), U32(col::Good), th);
+            dl->AddRectFilled(ImVec2(zx - 1.5f * k, y - 10 * k), ImVec2(zx + 1.5f * k, y + 10 * k), U32(col::Dim, 0.8f), 2 * k); // 0 dB
+            const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+            dl->AddCircleFilled(ImVec2(kx, y), knob + (hot ? 3.0f : 0.0f) * k, U32(col::Text), 32);
+            char db[24];
+            if (std::fabs(s.gainDb) < 0.05f)
+                snprintf(db, sizeof(db), "0 dB");
+            else
+                snprintf(db, sizeof(db), "%s%.1f dB", s.gainDb > 0 ? "+" : "\xE2\x88\x92", std::fabs(s.gainDb));
+            const float px = g_fonts.base * 0.95f;
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0, db);
+            const float dbRight = row.x + inner - tail - trimSlot - lvW - gap;
+            dl->AddText(g_fonts.semibold, px, ImVec2(dbRight - ts.x, cy - ts.y * 0.5f), U32(s.gainDb < -0.05f ? col::Warn : col::Good), db);
+        }
+        // level this one
+        ImGui::SetCursorPos(ImVec2(left + inner - tail - trimSlot - lvW, top + (rowH - 42 * k) * 0.5f));
+        if (ImGui::InvisibleButton("##level", ImVec2(lvW, 42 * k)) && !s.failed && !s.measuring)
+            board->Level(i);
+        {
+            const bool hot = ImGui::IsItemHovered();
+            const bool done = s.level == sb::SoundInfo::Leveled;
+            const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            const ImVec4 c = hot ? col::Good : done ? ImVec4(0.43f, 0.42f, 0.55f, 1) : col::Accent2;
+            dl->AddRect(a, b, U32(c), (b.y - a.y) * 0.5f, 0, 2.5f * k);
+            DrawLevelIcon(dl, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), 26 * k, U32(c));
+            if (hot)
+                ImGui::SetTooltip(done ? "Already leveled" : "Level this sound (even out its loudness)");
+        }
+        // trim: leave out the silence at the start and end (pressed again: put it back)
+        ImGui::SetCursorPos(ImVec2(left + inner - tail - lvW, top + (rowH - 42 * k) * 0.5f));
+        if (ImGui::InvisibleButton("##trim", ImVec2(lvW, 42 * k)) && !s.failed && !s.trimming && (s.trimmed || s.Trimmable()))
+            board->SetTrimmed(i, !s.trimmed);
+        {
+            const bool hot = ImGui::IsItemHovered();
+            const bool none = !s.trimmed && !s.Trimmable(); // measured: nothing worth trimming
+            const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            const ImVec4 c = none ? ImVec4(0.29f, 0.27f, 0.38f, 1) : hot || s.trimmed ? col::Good : col::Accent2;
+            dl->AddRect(a, b, U32(c), (b.y - a.y) * 0.5f, 0, 2.5f * k);
+            DrawScissorsIcon(dl, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), 24 * k, U32(c));
+            if (hot)
+                ImGui::SetTooltip(s.trimming ? "Finding the silence\xE2\x80\xA6" : s.trimmed ? "Trimmed: press to play the whole file again"
+                    : none ? "No silence to trim" : "Trim the silence at the start and end (the file isn't changed)");
+        }
+        // remove: first press asks, the second sends the file to the Recycle Bin
+        ImGui::SetCursorPos(ImVec2(left + inner - binW, top + (rowH - 42 * k) * 0.5f));
+        if (ImGui::InvisibleButton("##remove", ImVec2(binW, 42 * k))) {
+            if (asking) {
+                board->RemoveFile(board->Folder() / std::filesystem::path(reinterpret_cast<const char8_t*>(s.file.c_str())));
+                askFile.clear();
+            } else {
+                askFile = s.file;
+                askAt = ImGui::GetTime();
+            }
+        }
+        {
+            const bool hot = ImGui::IsItemHovered();
+            const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            if (asking) {
+                dl->AddRectFilled(a, b, U32(col::Warn), (b.y - a.y) * 0.5f);
+                if (hot)
+                    dl->AddRect(ImVec2(a.x - 3 * k, a.y - 3 * k), ImVec2(b.x + 3 * k, b.y + 3 * k), U32(col::Warn), (b.y - a.y) * 0.5f + 3 * k, 0, 2 * k);
+                const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(removePx, FLT_MAX, 0, "Remove");
+                dl->AddText(g_fonts.semibold, removePx, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), U32(col::Ink), "Remove");
+                if (hot)
+                    ImGui::SetTooltip("Press again to remove it (it goes to the Recycle Bin)");
+            } else {
+                const ImVec4 c = hot ? col::Warn : col::Dim;
+                dl->AddRect(a, b, U32(c), (b.y - a.y) * 0.5f, 0, 2.5f * k);
+                DrawTrashIcon(dl, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), 22 * k, U32(c));
+                if (hot)
+                    ImGui::SetTooltip("Remove from the soundboard");
+            }
+        }
+        ImGui::SetCursorPos(ImVec2(left, top + rowH));
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::PopID();
+    }
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        dl->AddLine(p, ImVec2(p.x + inner, p.y), U32(col::Line), 1.5f * k);
+    }
+    ImGui::Dummy(ImVec2(0, 6 * k));
+    EndCard();
+}
+
+files::Request SoundFilesRequest(Ui& ui)
+{
+    files::Request r;
+    sb::Board* board = ui.board;
+    if (!board)
+        return r;
+    const std::filesystem::path folder = board->Folder();
+    auto inBoard = [folder](const std::filesystem::path& p) { return !folder.empty() && p.parent_path() == folder; };
+    r.title = "Add a sound";
+    r.types = { L".mp3", L".wav", L".m4a", L".aac", L".flac", L".wma" };
+    r.places.push_back({ "Your sounds", folder, files::Icon::Grid, std::to_string(ui.sounds.size()) });
+    r.action = [board, inBoard](const std::filesystem::path& p) -> std::string {
+        if (inBoard(p))
+            return "Remove from soundboard";
+        return board->HasFile(p) ? "" : "+  Add to soundboard";
+    };
+    r.confirm = inBoard; // removing: a second press first
+    r.pick = [board, inBoard](const std::filesystem::path& p) {
+        if (inBoard(p))
+            board->RemoveFile(p);
+        else
+            board->AddFile(p);
+    };
+    r.tag = [board, inBoard](const std::filesystem::path& p) { return !inBoard(p) && board->HasFile(p) ? std::string("on board") : std::string(); };
+    r.preview = [board](const std::filesystem::path& p) { board->PreviewFile(p); };
+    r.previewState = [&ui](const std::filesystem::path& p) {
+        if (ui.soundState.file != p)
+            return -1.0f;
+        return ui.soundState.fileLoading ? -2.0f : ui.soundState.fileProgress;
+    };
+    r.closed = [board, &ui] {
+        ui.youtubePreview.clear();
+        if (!ui.soundState.file.empty())
+            board->PreviewFile(ui.soundState.file); // the same file again = stop
+    };
+    if (yt::Client* y = ui.youtube) { // YouTube, under ONLINE: search, listen first, save the sound
+        files::Source s;
+        s.label = "YouTube";
+        s.icon = files::Icon::Video;
+        s.hint = "Search YouTube";
+        s.setupNote = [y]() -> std::string {
+            std::string note = "YouTube search uses yt-dlp, a free, open-source tool (about 18 MB, from github.com/yt-dlp). "
+                               "It's downloaded once, checked, and keeps itself up to date.";
+            if (y->ToolState() == yt::Client::Tool::Failed)
+                note += "\n\nThe last try didn't work: " + y->ToolError();
+            return note;
+        };
+        s.setupButton = [y]() -> std::string {
+            const yt::Client::Tool t = y->ToolState();
+            return t == yt::Client::Tool::Ready ? "" : t == yt::Client::Tool::Failed ? "Try again" : "Download yt-dlp";
+        };
+        s.setupBusy = [y] { return y->ToolState() == yt::Client::Tool::Getting ? y->ToolProgress() : -1.0f; };
+        s.setup = [y] { y->GetTool(); };
+        s.search = [y](const std::string& q) { y->Search(q); };
+        s.version = [y] { return y->Version(); };
+        s.busy = [y] { return y->Searching(); };
+        s.results = [y] {
+            std::vector<files::Result> out;
+            for (const yt::Video& v : y->Results())
+                out.push_back({ v.id, v.title, v.channel, v.seconds, v.thumb });
+            return out;
+        };
+        s.note = [y] { return y->SearchError(); };
+        s.action = [y](const files::Result& r) -> std::string {
+            const yt::SaveState st = y->Saving(r.id);
+            if (st.active)
+                return "Saving\xE2\x80\xA6"; // (ends in "...": not pressable)
+            if (st.done)
+                return "";
+            return st.failed ? "Try again" : "+  Add to soundboard";
+        };
+        s.pick = [y, board](const files::Result& r) {
+            yt::Video v;
+            v.id = r.id;
+            v.title = r.title;
+            y->Save(v, board->Folder());
+        };
+        s.status = [y](const files::Result& r) -> std::string {
+            const yt::SaveState st = y->Saving(r.id);
+            if (st.active)
+                return "Saving to your sounds\xE2\x80\xA6 " + std::to_string(static_cast<int>(st.progress * 100)) + "%";
+            if (st.done)
+                return "\xE2\x9C\x93 On the soundboard";
+            return st.failed ? st.error : std::string();
+        };
+        s.preview = [y, board, &ui](const files::Result& r) {
+            const std::string url = y->StreamUrl(r.id);
+            if (ui.youtubePreview == r.id) { // still fetching its link: never mind
+                ui.youtubePreview.clear();
+            } else if (!url.empty() && ui.soundState.file == std::filesystem::path(url)) { // playing: stop
+                board->PreviewFile(url);
+            } else {
+                if (!ui.soundState.file.empty())
+                    board->PreviewFile(ui.soundState.file); // (stop what's playing)
+                ui.youtubePreview = r.id; // RunOverlay plays it once the link is there
+                y->WantStream(r.id);
+            }
+        };
+        s.previewState = [y, &ui](const files::Result& r) {
+            if (ui.youtubePreview == r.id)
+                return -2.0f;
+            const std::string url = y->StreamUrl(r.id);
+            if (url.empty() || ui.soundState.file != std::filesystem::path(url))
+                return -1.0f;
+            return ui.soundState.fileLoading ? -2.0f : ui.soundState.fileProgress;
+        };
+        r.online.push_back(std::move(s));
+    }
+    return r;
+}
+
 void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
 {
     // Title row: page name, how many settings differ from the defaults, and Reset page.
@@ -466,6 +875,10 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
     for (SettingRow& r : link.settings) {
         if (r.group == group)
             DrawSettingCard(link, ui, r, width);
+    }
+    if (std::strcmp(group, "Audio") == 0) {
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        SoundboardCard(ui, width);
     }
     ImGui::Dummy(ImVec2(0, 10 * S()));
 }

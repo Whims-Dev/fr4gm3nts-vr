@@ -27,6 +27,10 @@ set(FVR_SETTINGS_SOURCES # see fvr_settings/panel.h for what each file holds
     fvr_settings/panel.cpp
     fvr_settings/page_overview.cpp
     fvr_settings/page_settings.cpp
+    fvr_settings/files.cpp
+    fvr_settings/keys.cpp
+    fvr_settings/thumbs.cpp
+    fvr_settings/youtube.cpp
     fvr_settings/page_playspace.cpp
     fvr_settings/page_watch.cpp
     fvr_settings/page_addons.cpp
@@ -46,7 +50,9 @@ set(FVR_SETTINGS_SOURCES # see fvr_settings/panel.h for what each file holds
     fvr_settings/netutil.cpp
     fvr_settings/notify.cpp
     fvr_settings/store.cpp
-    fvr_settings/playspace.cpp)
+    fvr_settings/playspace.cpp
+    fvr_settings/soundboard.cpp
+    fvr_settings/photo.cpp)
 add_executable(fvr_settings WIN32
     ${FVR_SETTINGS_SOURCES}
     ${IMGUI_DIR}/imgui.cpp
@@ -62,7 +68,7 @@ target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_
 if(MSVC) # our own files only: ImGui keeps its default warning level
     set_source_files_properties(${FVR_SETTINGS_SOURCES} PROPERTIES COMPILE_OPTIONS "/W4")
 endif()
-target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh shell32 windowsapp winhttp bcrypt
+target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh shell32 windowsapp winhttp bcrypt mfplat mfreadwrite mfuuid winmm
     ${FRAGMENTS_THIRD_PARTY}/openvr/lib/win64/openvr_api.lib)
 set(FVR_SETTINGS_DIR ${FRAGMENTS_DRIVER_PACKAGE}/bin/win64)
 set_target_properties(fvr_settings PROPERTIES

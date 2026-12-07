@@ -2,4 +2,4 @@
 // A GitHub release is tagged "v" + this ("v0.1.1-beta") and carries FragmentsVR-Setup-<this>.exe
 // plus FragmentsVR-Setup-<this>.exe.sha256.
 #pragma once
-#define FVR_VERSION "0.1.7-beta"
+#define FVR_VERSION "0.1.8-beta"

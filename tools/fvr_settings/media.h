@@ -22,6 +22,15 @@ struct Art
     std::vector<uint32_t> pixels; // kArtSize * kArtSize
 };
 
+// Any picture (JPEG, PNG...) from its file's bytes, scaled to fill w x h with the middle kept,
+// RGBA (0xAABBGGRR). Null when it won't decode. (Any thread.)
+struct Picture
+{
+    int width = 0, height = 0;
+    std::vector<uint32_t> pixels;
+};
+std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, int h);
+
 // Seconds on a steady clock (what NowPlaying::positionAt is measured in).
 double SteadyNow();
 

@@ -23,6 +23,9 @@
 #include "playspace.h"
 #include "updater.h"
 #include "store.h"
+#include "files.h"
+#include "youtube.h"
+#include "soundboard.h"
 
 #include <openvr.h>
 
@@ -88,18 +91,33 @@ constexpr char kStatsKey[] = "fragmentsvr.stats";
 // Cards 1.. are the add-on panel slots (up to kPanelSlots panels open at once); kCardMedia is
 // Now playing (the watch's media block as its own card, with the lyrics).
 constexpr int kPanelSlots = addons::Host::kPanelSlots;
-enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardCount = 2 + kPanelSlots };
+// kCardSound is the soundboard, kCardFiles the Files card, kCardKeyboard the keyboard (added last: wrist.ini
+// keys are card<index>_...).
+enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound = 2 + kPanelSlots, kCardFiles = 3 + kPanelSlots, kCardKeyboard = 4 + kPanelSlots, kCardCount = 5 + kPanelSlots };
+// Each card's texture size: all kStatsWidth x kStatsHeight, but the Files card, twice that each way
+// (an Explorer with a side pane and columns; it only floats, never on the wrist).
+// The keyboard is as wide as the Files card and as tall as its keys need.
+constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard ? 2 * kStatsWidth : kStatsWidth; }
+constexpr int CardH(int k) { return k == kCardFiles ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : kStatsHeight; }
+// Cards that only float in front of you (never on the wrist) and show even with the watch off.
+constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
 // The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
-// 5 the Now playing card's button. The Now playing card uses the same numbers for its own.
-enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchButtons = 6 };
+// 5 the Now playing card's button, 6 mic mute, 7 the soundboard card. The Now playing card uses the
+// same numbers for its own.
+enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchButtons = 8 };
+// The soundboard card's pointer targets (CardView::media): 0-7 pads, then stop, the volume bar,
+// the "Hear it too" switch, the Edit / Done pill (removing sounds) and the playing sound's
+// progress bar (drag along it to move through the sound). kCardTargets sizes CardView::media
+// for both cards.
+enum { kSoundPads = 8, kSoundStop = 8, kSoundVolume = 9, kSoundHear = 10, kSoundEdit = 11, kSoundSeek = 12, kSoundPause = 13, kCardTargets = 14 };
 constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make way for the next
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
-constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f };
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f };
 constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
-    "fragmentsvr.mediacard" };
+    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard" };
 constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
@@ -164,6 +182,10 @@ struct WristSettings
     bool batteries = true;
     bool lyrics = false;    // timed lyrics under the song, from lrclib.net (sends it the song: off until asked)
     bool lookToShow = true; // fade in only while you look at it
+    // The frame gesture (photo.cpp), on the Watch page's Viewfinder card.
+    bool photo = false; // off until turned on (it could go off by accident in games where you hold both grips)
+    float photoHold = 0.6f; // seconds of holding still
+    bool photoSound = true, photoClipboard = true, photoShow = true;
     // The watch's cards (kCardStats, kCardAddon): open above the watch, or popped out to
     // float in the room (world pose, standing space; width in meters).
     struct Card
@@ -189,6 +211,7 @@ struct Issue
 
 struct Ui
 {
+    float wheel = 0; // thumbstick scrolling since the panel was last drawn (RenderTo scrolls with it)
     ImTextureID logo = 0;
     ImVec2 logoSize{};
     ImTextureID texDots = 0;  // 12 px halftone tile, drawn tiled behind wrist cards (see DrawTiled)
@@ -274,6 +297,32 @@ struct Ui
         std::vector<Battery> batteries;
     } watch;
     media::Player* player = nullptr;
+    // Mic mute (the driver's micMuted setting) and the mic's level for the button's glow;
+    // the soundboard (null where it doesn't run) and which page of pads its card shows.
+    bool micAvailable = false, micMuted = false;
+    float micLevel = -100; // dBFS, as displayed (falls slowly)
+    bool levelsForWatch = false; // the watch's mic button wants the meters
+    sb::Board* board = nullptr;
+    yt::Client* youtube = nullptr;   // YouTube search for the soundboard (RunOverlay's)
+    std::string youtubePreview;      // a result whose sound link is being fetched, to play when it comes
+    std::vector<sb::SoundInfo> sounds; // board->List(), refreshed by RunOverlay
+    sb::PlayState soundState;
+    int soundPage = 0;
+    // Removing sounds. The watch card: Edit mode (each pad gets a trash badge; a pad's first tap
+    // asks, the second removes); it ends by itself after a while untouched. Times: SteadyNow().
+    bool soundEdit = false;
+    double soundEditAt = 0;
+    std::string soundAsk; // the sound file waiting for its second tap, "" = none
+    double soundAskAt = 0;
+    std::string soundNote; // "Removed X (it's in the Recycle Bin)", shown for a few seconds
+    double soundNoteAt = -100;
+    float soundScrub = -1; // the playing sound's bar being dragged: where to (0..1), -1 = not
+    float soundVolumeDrag = -1; // the soundboard's volume bar being dragged: the volume shown (0..1), -1 = not
+    // The Files card (files.h): what it shows and does is up to whoever opened it.
+    files::Browser files;
+    keys::Keyboard keyboard; // the keyboard card (whoever needs text opens it; RunOverlay shows it)
+    bool photoFilesWanted = false; // the Viewfinder card's "Open folder": RunOverlay opens the Files card on the photos
+    bool soundFilesWanted = false; // the Audio page's "Add sounds": RunOverlay opens the Files card for the soundboard
     // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
     // stats, the song's progress bar); zero-size when not shown. watchHover/watchPress: which one
     // the pointer is on.
@@ -294,7 +343,7 @@ struct Ui
         int hover = -1, press = -1; // a header button either hand is on (lit) / just pressed
         // The Now playing card's media targets (kWatch* numbers; card pixels) and which one a
         // hand is on / was just pressed.
-        ImVec4 media[kWatchButtons]{};
+        ImVec4 media[kCardTargets]{}; // (the soundboard card: its pads etc., kSound*)
         int mediaHover[2] = { -1, -1 }, mediaPress = -1;
         // How far below the texture's middle the card's middle sits when it's on the wrist (px),
         // so a card flying back can end exactly where it will be drawn.
@@ -354,6 +403,34 @@ struct Ui
     }
 };
 
+// The soundboard card's pads: 7 sounds a page; the 8th pad opens the sounds folder ("+"), or,
+// with more than 7 sounds, turns the page. SoundPadIndex: the sound on pad `pad`, or kPadAdd /
+// kPadMore / kPadNone.
+enum { kPadNone = -1, kPadAdd = -2, kPadMore = -3 };
+inline int SoundPages(const Ui& ui)
+{
+    const int n = static_cast<int>(ui.sounds.size());
+    return n <= kSoundPads - 1 ? 1 : (n + kSoundPads - 2) / (kSoundPads - 1);
+}
+// Where on the soundboard card's progress bar / volume bar (its pointer target `r`) the pointer
+// at u is, 0..1: the targets reach a little past the bar's ends (10 / 8 px).
+inline float SoundBarValue(const ImVec4& r, int target, float u)
+{
+    const float m = target == kSoundSeek ? 10.0f : 8.0f;
+    const float f = (u - (r.x + m)) / std::max(1.0f, r.z - r.x - 2 * m);
+    return f < 0 ? 0 : f > 1 ? 1 : f;
+}
+inline int SoundPadIndex(const Ui& ui, int pad)
+{
+    const int n = static_cast<int>(ui.sounds.size()), per = kSoundPads - 1;
+    if (n <= per)
+        return pad < n ? pad : pad == n ? kPadAdd : kPadNone;
+    if (pad == per)
+        return kPadMore;
+    const int s = (ui.soundPage % SoundPages(ui)) * per + pad;
+    return s < n ? s : kPadNone;
+}
+
 inline constexpr const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Add-ons" };
 
 // ---------------------------------------------------------------- shared types
@@ -402,6 +479,9 @@ float CenteredY(float rowTop, float rowH, float h);
 bool LabeledSwitch(const char* id, bool* on, const char* label, float rowH);
 bool Segmented(const std::vector<std::string>& options, float* value, float right);
 void Pill(const char* text, const ImVec4& color);
+void DrawPageIcon(ImDrawList* dl, const char* page, ImVec2 c, float size, ImU32 color); // top-bar tab icons
+void DrawTrashIcon(ImDrawList* dl, ImVec2 c, float size, ImU32 color); // a bin with its lid, `size` tall (hud.cpp)
+void DrawScissorsIcon(ImDrawList* dl, ImVec2 c, float size, ImU32 color); // open scissors, `size` tall (hud.cpp)
 void Tag(const char* text, const ImVec4& color);
 bool GhostButton(const char* label, ImVec2 padding = ImVec2(18, 10));
 bool PrimaryButton(const char* label, ImVec2 padding = ImVec2(22, 12));
@@ -435,6 +515,10 @@ SettingRow* FindSetting(DriverLink& link, const char* key);
 void ApplyValues(DriverLink& link, Ui& ui, const std::vector<std::pair<const char*, float>>& values, std::string what);
 void ApplyTuneResult(DriverLink& link, Ui& ui);   // page_settings.cpp: applies a finished connection test once
 void TuneProgress(DriverLink& link, float width); // page_settings.cpp: the running test's step and progress bar
+// The Files card set up for the soundboard: add sounds from the PC, or remove them from
+// "Your sounds" (page_settings.cpp).
+files::Request SoundFilesRequest(Ui& ui);
+files::Request PhotoFilesRequest(Ui& ui);
 void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width);
 
 // page_playspace.cpp
@@ -469,8 +553,11 @@ void DrawAddonsPage(Ui& ui, float width);
 bool CreateDevice(ComPtr<ID3D11Device>* device, ComPtr<ID3D11DeviceContext>* context);
 bool InitVr(vr::EVRApplicationType type, int attempts);
 void LoadLogo(ID3D11Device* device, Ui& ui);
+extern ImTextureID g_iconSoundboard, g_iconControllers, g_iconAddons; // render.cpp: icons drawn from shapes, white, tinted when drawn
 // The media card's cover: a texture for `art` in ui.texArt (null clears it).
 void SetMediaArt(ID3D11Device* device, Ui& ui, const std::shared_ptr<const media::Art>& art);
+// A web picture (thumbs.h) as a texture, 0 until it has arrived.
+ImTextureID ThumbTexture(const std::string& url);
 // Tiled images (halftone, static): ImGui's DX11 backend clamps textures, so a draw callback
 // switches to a wrapping sampler for just those quads. TilingReady() is false until RenderTo
 // has run once (then DrawTiled draws nothing rather than a stretched streak).
@@ -548,6 +635,7 @@ extern bool g_demoNoMic;    // screenshot.cpp: --no-mic, Steam's virtual microph
 extern bool g_shotNoWatch, g_shotNoMedia, g_shotStats, g_shotLyrics, g_shotNoArt; // screenshot.cpp
 extern int g_shotWatchButtons;
 extern bool g_shotMediaCard;
+extern bool g_shotSoundCard;
 extern bool g_shotFloating; // screenshot.cpp
 extern std::string g_shotPress; // screenshot.cpp
 extern int g_shotHover; // screenshot.cpp

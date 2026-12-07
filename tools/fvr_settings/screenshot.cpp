@@ -1,6 +1,7 @@
 // --screenshot: renders a page (optionally with demo data) to PNG, for checking the design.
 
 #include "panel.h"
+#include "thumbs.h"
 
 namespace panel {
 
@@ -75,6 +76,7 @@ static void FillDemo(DriverLink& link, int step)
 bool g_shotNoWatch = false, g_shotNoMedia = false, g_shotStats = false; // --no-watch, --no-media, --stats
 int g_shotWatchButtons = 0; // --watch-buttons N: add-on round buttons beside the performance button
 bool g_shotMediaCard = false; // --media-card
+bool g_shotSoundCard = false; // --sound-card
 bool g_shotLyrics = false, g_shotNoArt = false; // --lyrics: the Lyrics switch on with sample lines; --no-art: no cover
 bool g_shotFloating = false; // --floating: cards as popped out
 std::string g_shotPress;     // --press <id>: press add-ons' button <id> (after --wrist-replay)
@@ -240,7 +242,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     // --floating: cards as popped out.
     Offscreen cardTextures[kCardCount];
     for (Offscreen& t : cardTextures)
-        t.Create(device.Get(), kStatsWidth, kStatsHeight);
+        t.Create(device.Get(), CardW(static_cast<int>(&t - cardTextures)), CardH(static_cast<int>(&t - cardTextures)));
     for (size_t from = 0; !g_shotPress.empty() && from <= g_shotPress.size();) { // --press a,b: several buttons, in order
         const size_t comma = g_shotPress.find(',', from);
         const std::string id = g_shotPress.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
@@ -252,6 +254,105 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     }
     ui.wrist.cards[kCardStats].open = g_shotStats;
     ui.wrist.cards[kCardMedia].open = g_shotMediaCard; // --media-card: Now playing open (out_media.png)
+    // --sound-card: the soundboard open with sample sounds, one playing (out_sound.png).
+    // The mic button: live and talking; FVR_SHOT_MUTED=1 muted.
+    static sb::Board shotBoard; // never started: only its volume / "Hear it too" are read
+    ui.board = &shotBoard;
+    ui.micAvailable = true;
+    ui.micMuted = std::getenv("FVR_SHOT_MUTED") != nullptr;
+    ui.micLevel = -24.0f;
+    ui.wrist.cards[kCardSound].open = g_shotSoundCard;
+    ui.wrist.cards[kCardSound].floating = false;
+    {
+        // name, seconds, dot color, loudness, gain, level (0 new, 1 leveled, 2 by hand)
+        const struct { const char* name; float s; int color; float loud, gain; int level; } samples[] = {
+            { "Airhorn", 2.6f, 1, -7, 0, 0 }, { "Bruh", 0.8f, 2, -23, 3, 1 }, { "Crowd cheer", 5.2f, 5, -14, -8, 2 },
+            { "Metal pipe", 1.6f, 0, -17, -3, 1 }, { "Rizz", 1.4f, 4, -19, -1, 1 }, { "Sad trombone", 3.7f, 3, -19, -1, 1 },
+            { "Vine boom", 0.9f, 0, -14, -6, 1 } };
+        ui.sounds.clear();
+        for (const auto& d : samples) {
+            sb::SoundInfo s;
+            s.name = d.name;
+            s.file = std::string(d.name) + ".mp3";
+            s.seconds = d.s;
+            s.color = d.color;
+            s.loudnessDb = d.loud;
+            s.gainDb = d.gain;
+            s.level = static_cast<sb::SoundInfo::Level>(d.level);
+            // silence: Airhorn trimmed, Crowd cheer worth trimming, Vine boom nothing to trim, the rest measured before
+            if (s.name == "Airhorn")
+                s.headSec = 0.3f, s.tailSec = 0.6f, s.trimmed = true;
+            else if (s.name == "Crowd cheer")
+                s.headSec = 0.5f, s.tailSec = 0.9f;
+            else if (s.name == "Vine boom")
+                s.headSec = 0.0f, s.tailSec = 0.05f;
+            ui.sounds.push_back(s);
+        }
+        ui.soundState.index = 6;
+        ui.soundState.progress = 0.58f;
+        if (const char* m = std::getenv("FVR_SHOT_SOUND_LONG")) { // the playing sound N seconds long
+            ui.sounds[6].seconds = static_cast<float>(std::atof(m));
+            ui.soundState.progress = 0.31f;
+        }
+        ui.soundState.paused = std::getenv("FVR_SHOT_SOUND_PAUSED") != nullptr;
+        if (const char* h = std::getenv("FVR_SHOT_SOUND_HOVER")) // the pointer on that target
+            ui.cards[kCardSound].mediaHover[1] = std::atoi(h);
+        if (std::getenv("FVR_SHOT_SOUND_EDIT")) { // Edit mode, the 2nd sound asking (FVR_SHOT_SOUND_EDIT=1)
+            ui.soundEdit = true;
+            ui.soundEditAt = 1e30;
+            ui.soundAsk = ui.sounds[1].file;
+            ui.soundAskAt = 1e30;
+        }
+        if (const char* n = std::getenv("FVR_SHOT_SOUND_NOTE")) { // the note line
+            ui.soundNote = n;
+            ui.soundNoteAt = 1e30;
+        }
+    }
+    // FVR_SHOT_YT=<query>: the Files card's YouTube place searching for that for real (needs yt-dlp;
+    // "" = the empty search, "setup" = as before yt-dlp is downloaded); FVR_SHOT_YT_GET=1 downloads
+    // yt-dlp first. FVR_SHOT_KEYS=1: the keyboard open under it (out_keys.png), FVR_SHOT_KEYS_HOVER=<target>.
+    static yt::Client shotYt;
+    const char* shotYtQuery = std::getenv("FVR_SHOT_YT");
+    if (shotYtQuery) {
+        ui.youtube = &shotYt;
+        if (std::getenv("FVR_SHOT_YT_GET") && shotYt.ToolState() != yt::Client::Tool::Ready) {
+            shotYt.GetTool();
+            for (int i = 0; i < 1200 && shotYt.ToolState() == yt::Client::Tool::Getting; ++i)
+                Sleep(100);
+        }
+        if (!std::getenv("FVR_SHOT_FILES"))
+            _putenv_s("FVR_SHOT_FILES", "C:\\");
+    }
+    if (const char* dir = std::getenv("FVR_SHOT_FILES")) { // the Files card (set up for the soundboard) on that folder (out_files.png)
+        files::Request r = std::getenv("FVR_SHOT_PHOTOS") ? PhotoFilesRequest(ui) : SoundFilesRequest(ui); // (FVR_SHOT_PHOTOS: set up for the photos)
+        r.start = dir;
+        ui.files.Open(std::move(r));
+        ui.wrist.cards[kCardFiles].open = true;
+        if (const char* sel = std::getenv("FVR_SHOT_FILES_SEL")) { // ...that file selected and playing
+            const std::filesystem::path p = std::filesystem::path(dir) / std::filesystem::path(reinterpret_cast<const char8_t*>(sel));
+            ui.files.Select(p);
+            ui.soundState.file = p;
+            ui.soundState.fileProgress = 0.4f;
+        }
+        if (const char* hover = std::getenv("FVR_SHOT_FILES_HOVER")) // the pointer on that target
+            ui.cards[kCardFiles].mediaHover[1] = std::atoi(hover);
+        if (shotYtQuery) {
+            ui.files.ShowSource(0);
+            if (*shotYtQuery && std::string(shotYtQuery) != "setup") {
+                ui.files.query.Set(shotYtQuery);
+                ui.files.Search();
+            }
+        }
+        if (std::getenv("FVR_SHOT_KEYS")) {
+            keys::Request kr;
+            kr.field = &ui.files.query;
+            ui.keyboard.Open(std::move(kr));
+            ui.files.typing = true;
+            ui.wrist.cards[kCardKeyboard].open = true;
+            if (const char* hover = std::getenv("FVR_SHOT_KEYS_HOVER"))
+                ui.cards[kCardKeyboard].mediaHover[1] = std::atoi(hover);
+        }
+    }
     if (const char* pop = std::getenv("FVR_SHOT_POP")) // caught that many seconds into popping off the watch
         for (double& at : g_cardPopAt)
             at = media::SteadyNow() - std::atof(pop);
@@ -265,6 +366,8 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         ui.wrist.cards[kCardAddon + s].open = addonHost.PanelAt(s).panel != nullptr;
     for (WristSettings::Card& c : ui.wrist.cards)
         c.floating = g_shotFloating;
+    ui.wrist.cards[kCardFiles].floating = true;
+    ui.wrist.cards[kCardKeyboard].floating = true;
     if (g_shotStats) {
         perf::Stats& s = ui.perf;
         s.valid = true;
@@ -311,6 +414,24 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             Sleep(20);
         }
     }
+    if (shotYtQuery && shotYt.Searching()) { // the search's results, then their thumbnails
+        ID3D11RenderTargetView* rtvs[kCardCount] = {};
+        for (int k = 0; k < kCardCount; ++k)
+            rtvs[k] = cardTextures[k].rtv.Get();
+        for (int i = 0; i < 600; ++i) {
+            ui.files.Update();
+            io.DeltaTime = 1.0f / 60.0f;
+            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, rtvs);
+            bool all = !shotYt.Searching();
+            for (const files::Result& r : ui.files.Results())
+                all = all && thumbs::Get(r.thumb) != nullptr;
+            if (all && i > 5)
+                break;
+            Sleep(100);
+        }
+        if (const char* sel = std::getenv("FVR_SHOT_YT_SEL"))
+            ui.files.SelectResult(std::atoi(sel));
+    }
     for (int i = 0; i < 8; ++i) { // a few frames so layout settles (auto-sized cards take a couple)
         io.DeltaTime = 1.0f / 60.0f;
         if (g_shotHover >= 0 && g_shotHover < 3 && ui.watchButtons[g_shotHover].z > 0) { // --hover: the pointer dot on it too
@@ -335,7 +456,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (!ui.wrist.cards[k].open)
             continue;
         std::filesystem::path cardOut = out;
-        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
         ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
     }
     link.Stop();

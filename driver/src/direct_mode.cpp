@@ -8,6 +8,7 @@
 #include <dxgi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 
@@ -23,7 +24,7 @@ SamplerState linearSampler : register(s0);
 cbuffer Constants : register(b0)
 {
     float4 uvRect;   // xy = top-left uv, zw = size
-    float4 options;  // x = 1 to re-encode linear samples as sRGB
+    float4 options;  // x = 1 to re-encode linear samples as sRGB; zw = the layer texture's size in pixels
     float4 fovX;     // foveation, x axis: srcStart, srcEnd, encStart, encEnd
     float4 fovY;     // same for y
 };
@@ -52,7 +53,34 @@ float4 PS(VSOut i) : SV_Target
     // Each output pixel is a spot in the (foveated) video; find which part of the
     // eye's real view belongs there, then sample the layer at that spot.
     float2 view = float2(Unfoveate(i.enc.x, fovX), Unfoveate(i.enc.y, fovY));
-    float4 c = layerTexture.Sample(linearSampler, uvRect.xy + view * uvRect.zw);
+    float2 uv = uvRect.xy + view * uvRect.zw;
+    // Catmull-Rom (bicubic) instead of one bilinear read: in the sharp area the video is
+    // about as dense as SteamVR's picture, and bilinear at a fractional offset blends each
+    // pixel half into its neighbor there, softening text. 9 bilinear reads (the weights of
+    // the middle two taps per axis folded into one read).
+    float2 size = options.zw;
+    float2 lo = uvRect.xy + 0.5 / size, hi = uvRect.xy + uvRect.zw - 0.5 / size; // this eye's part
+    float2 sp = uv * size;
+    float2 t1 = floor(sp - 0.5) + 0.5;
+    float2 f = sp - t1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 p0 = clamp((t1 - 1.0) / size, lo, hi);
+    float2 p12 = clamp((t1 + w2 / w12) / size, lo, hi);
+    float2 p3 = clamp((t1 + 2.0) / size, lo, hi);
+    float4 c = layerTexture.SampleLevel(linearSampler, float2(p0.x, p0.y), 0) * (w0.x * w0.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p12.x, p0.y), 0) * (w12.x * w0.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p3.x, p0.y), 0) * (w3.x * w0.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p0.x, p12.y), 0) * (w0.x * w12.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p12.x, p12.y), 0) * (w12.x * w12.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p3.x, p12.y), 0) * (w3.x * w12.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p0.x, p3.y), 0) * (w0.x * w3.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p12.x, p3.y), 0) * (w12.x * w3.y)
+             + layerTexture.SampleLevel(linearSampler, float2(p3.x, p3.y), 0) * (w3.x * w3.y);
+    c = saturate(c); // (its small overshoot at hard edges)
     if (options.x > 0.5)
     {
         float3 lo = c.rgb * 12.92;
@@ -286,7 +314,11 @@ void DirectModeCompositor::DrawLayerEye(const SwapTexture& tex, const vr::VRText
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (SUCCEEDED(m_context->Map(m_constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         const proto::EyeFoveation& f = m_foveation[eye == 0 ? 0 : 1];
-        Constants c{ { b.uMin, b.vMin, b.uMax - b.uMin, b.vMax - b.vMin }, { tex.encodeToSrgb ? 1.0f : 0.0f, 0, 0, 0 },
+        D3D11_TEXTURE2D_DESC td{};
+        if (tex.texture)
+            tex.texture->GetDesc(&td);
+        Constants c{ { b.uMin, b.vMin, b.uMax - b.uMin, b.vMax - b.vMin },
+            { tex.encodeToSrgb ? 1.0f : 0.0f, 0, static_cast<float>(std::max(1u, td.Width)), static_cast<float>(std::max(1u, td.Height)) },
             { f.srcStartX, f.srcEndX, f.encStartX, f.encEndX }, { f.srcStartY, f.srcEndY, f.encStartY, f.encEndY } };
         std::memcpy(mapped.pData, &c, sizeof(c));
         m_context->Unmap(m_constants.Get(), 0);
@@ -369,6 +401,36 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
     }
 }
 
+// The headset draws its eye picture (eyeDisplay pixels across) from the video (eyeW pixels
+// across) with bilinear filtering. In the sharp area the two are 1:1, so if the headset's
+// pixel centers land on the video's pixel centers that copy is lossless; half a pixel off,
+// it blurs every pixel into its neighbor. Moves the center by up to ~1/1000 (under a pixel
+// of the headset's picture) to the quantized value that lines them up where the eye looks.
+uint16_t DirectModeCompositor::SnapCenter(uint16_t q, bool xAxis) const
+{
+    if (m_fovDensity <= 1.0f)
+        return q;
+    const float enc = static_cast<float>(xAxis ? m_width / 2 : m_height);
+    const float disp = static_cast<float>((static_cast<uint32_t>(enc * m_fovDensity) + 1) & ~1u); // as BuildStreamConfig
+    const float gaze = std::floor(proto::DequantizeCenter(q) * disp) + 0.5f; // the headset pixel looked at
+    uint16_t best = q;
+    float bestErr = 1.0f;
+    for (int d = -90; d <= 90; ++d) {
+        const int cand = static_cast<int>(q) + d;
+        if (cand < 0 || cand > 65535)
+            continue;
+        float s0, s1, e0, e1;
+        proto::MakeFoveationAxis(proto::DequantizeCenter(static_cast<uint16_t>(cand)), m_fovSize, m_fovDensity, &s0, &s1, &e0, &e1);
+        const float x = proto::FoveateAxis(gaze / disp, s0, s1, e0, e1) * enc - 0.5f; // in video pixels, 0 = a pixel center
+        const float err = std::abs(x - std::round(x));
+        if (err < bestErr - 1e-4f) {
+            bestErr = err;
+            best = static_cast<uint16_t>(cand);
+        }
+    }
+    return best;
+}
+
 ID3D11Texture2D* DirectModeCompositor::BeginPacking(int* slot, uint16_t centers[4])
 {
     // Where this frame's sharp area goes. Quantized first: the headset rebuilds the exact
@@ -377,7 +439,7 @@ ID3D11Texture2D* DirectModeCompositor::BeginPacking(int* slot, uint16_t centers[
         float c[4];
         m_foveaSource(c);
         for (int i = 0; i < 4; ++i)
-            centers[i] = proto::QuantizeCenter(c[i]);
+            centers[i] = SnapCenter(proto::QuantizeCenter(c[i]), i % 2 == 0);
         for (int eye = 0; eye < 2; ++eye)
             m_foveation[eye] = proto::MakeEyeFoveation(proto::DequantizeCenter(centers[eye * 2]),
                 proto::DequantizeCenter(centers[eye * 2 + 1]), m_fovSize, m_fovDensity);
