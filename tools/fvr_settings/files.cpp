@@ -117,6 +117,9 @@ void Browser::Open(Request request)
     m_results.clear();
     m_resultSel = -1;
     typing = false;
+    m_marked.clear();
+    m_dragging = false;
+    m_menuOpen = false;
     Bump();
 }
 
@@ -205,6 +208,9 @@ void Browser::Go(const fs::path& p, bool remember)
         m_back.push_back(m_dir);
         m_forward.clear();
     }
+    m_marked.clear();
+    m_dragging = false;
+    m_menuOpen = false;
     m_dir = p;
     m_relist = true;
     Bump();
@@ -277,10 +283,13 @@ void Browser::List()
             } while (FindNextFileW(h, &fd));
             FindClose(h);
         }
-        // Like Explorer: folders first, then files, each by name.
-        std::sort(m_items.begin(), m_items.end(), [](const Item& a, const Item& b) {
+        // Like Explorer: folders first, then files, each by name (pictures: newest first).
+        const bool newest = m_req.gallery;
+        std::sort(m_items.begin(), m_items.end(), [newest](const Item& a, const Item& b) {
             if (a.folder != b.folder)
                 return a.folder;
+            if (newest && !a.folder && a.time != b.time)
+                return a.time > b.time;
             return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS, a.path.filename().c_str(), -1,
                        b.path.filename().c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
         });
@@ -294,6 +303,8 @@ void Browser::List()
         scroll = 0;
         m_armed.clear();
     }
+    for (auto it = m_marked.begin(); it != m_marked.end();) // (marked files that are gone)
+        it = std::any_of(m_items.begin(), m_items.end(), [&](const Item& x) { return x.path == *it; }) ? std::next(it) : m_marked.erase(it);
     Bump();
 }
 
@@ -378,6 +389,10 @@ void Browser::Press(int target)
     if (target < 0 || target >= static_cast<int>(targets.size()))
         return;
     const Target t = targets[target];
+    if (m_menuOpen && t.kind != Spot::Menu) {
+        CloseMenu();
+        return;
+    }
     switch (t.kind) {
     case Spot::Back:
         if (m_source >= 0) {
@@ -429,6 +444,9 @@ void Browser::Press(int target)
             } else {
                 m_selected = t.index;
                 m_armed.clear();
+                m_marked = { m_items[t.index].path };
+                if (m_req.gallery && m_req.pick)
+                    m_req.pick(m_items[t.index].path);
                 Bump();
             }
         }
@@ -448,6 +466,12 @@ void Browser::Press(int target)
             src->setup();
         Bump();
         break;
+    case Spot::Menu: {
+        const std::vector<MenuItem> items = MenuItems();
+        if (t.index >= 0 && t.index < static_cast<int>(items.size()))
+            RunMenu(items[t.index].cmd);
+        break;
+    }
     case Spot::Result:
         if (t.index >= 0 && t.index < static_cast<int>(m_results.size())) {
             m_resultSel = t.index;
@@ -480,6 +504,254 @@ void Browser::Press(int target)
         Bump();
         break;
     }
+}
+
+void Browser::ClearMarks()
+{
+    m_marked.clear();
+    m_selected = -1;
+    m_armed.clear();
+    Bump();
+}
+
+void Browser::DragStart(ImVec2 at)
+{
+    m_menuOpen = false;
+    m_dragging = true;
+    m_dragFrom = m_dragTo = ImVec2(at.x, at.y + scroll);
+    m_marked.clear();
+    m_selected = -1;
+    m_armed.clear();
+    Bump();
+}
+
+void Browser::DragMove(ImVec2 at)
+{
+    if (!m_dragging)
+        return;
+    // (kept inside the list: past its top or bottom edge counts as the edge, scrolled to)
+    at.y = std::clamp(at.y, listRect.y, listRect.w);
+    m_dragTo = ImVec2(at.x, at.y + scroll);
+    const float x0 = std::min(m_dragFrom.x, m_dragTo.x), x1 = std::max(m_dragFrom.x, m_dragTo.x);
+    const float y0 = std::min(m_dragFrom.y, m_dragTo.y), y1 = std::max(m_dragFrom.y, m_dragTo.y);
+    std::set<fs::path> marked;
+    int last = -1;
+    for (int i = 0; i < static_cast<int>(m_items.size()) && i < static_cast<int>(itemRects.size()); ++i) {
+        const ImVec4& r = itemRects[i];
+        if (m_items[i].folder || r.z < x0 || r.x > x1 || r.w < y0 || r.y > y1)
+            continue;
+        marked.insert(m_items[i].path);
+        last = i;
+    }
+    if (marked != m_marked) {
+        m_marked = std::move(marked);
+        m_selected = m_marked.size() == 1 ? last : -1;
+        Bump();
+    } else {
+        Bump(); // (the rectangle itself moved)
+    }
+}
+
+void Browser::DragEnd()
+{
+    if (!m_dragging)
+        return;
+    m_dragging = false;
+    Bump();
+}
+
+ImVec4 Browser::DragRect() const
+{
+    const float x0 = std::min(m_dragFrom.x, m_dragTo.x), x1 = std::max(m_dragFrom.x, m_dragTo.x);
+    const float y0 = std::min(m_dragFrom.y, m_dragTo.y) - scroll, y1 = std::max(m_dragFrom.y, m_dragTo.y) - scroll;
+    return ImVec4(std::max(x0, listRect.x), std::max(y0, listRect.y), std::min(x1, listRect.z), std::min(y1, listRect.w));
+}
+
+std::vector<fs::path> Browser::Chosen() const
+{
+    std::vector<fs::path> out;
+    for (const Item& it : m_items) // (in the list's order)
+        if (!it.folder && m_marked.count(it.path))
+            out.push_back(it.path);
+    if (out.empty())
+        if (const Item* it = SelectedItem(); it && !it->folder)
+            out.push_back(it->path);
+    return out;
+}
+
+void Browser::OpenMenu(ImVec2 at, int item)
+{
+    if (m_source >= 0) // (online results have nothing to copy or delete)
+        return;
+    m_dragging = false;
+    m_menuFolder.clear();
+    m_deleteArmedUntil = 0;
+    if (item >= 0 && item < static_cast<int>(m_items.size())) {
+        if (m_items[item].folder) {
+            m_menuFolder = m_items[item].path;
+        } else if (!m_marked.count(m_items[item].path)) {
+            m_marked = { m_items[item].path };
+            m_selected = item;
+            m_armed.clear();
+        }
+    }
+    m_menuOpen = true;
+    m_menuAt = at;
+    Bump();
+}
+
+std::vector<MenuItem> Browser::MenuItems() const
+{
+    std::vector<MenuItem> out;
+    if (!m_menuFolder.empty()) {
+        out.push_back({ MenuCmd::Open, "Open" });
+        out.push_back({ MenuCmd::Refresh, "Refresh" });
+        return out;
+    }
+    const std::vector<fs::path> chosen = Chosen();
+    const int n = static_cast<int>(chosen.size());
+    const bool anyFiles = std::any_of(m_items.begin(), m_items.end(), [](const Item& it) { return !it.folder; });
+    if (n == 1 && m_req.action) {
+        const std::string label = m_req.action(chosen[0]);
+        if (!label.empty() && !(label.size() > 3 && label.compare(label.size() - 3, 3, "\xE2\x80\xA6") == 0))
+            out.push_back({ MenuCmd::Open, label });
+    }
+    if (n > 0) {
+        const std::string many = n == 1 ? std::string() : " " + std::to_string(n) + " files";
+        out.push_back({ MenuCmd::Copy, "Copy" + many });
+        const bool armed = Now() < m_deleteArmedUntil;
+        out.push_back({ MenuCmd::Delete, armed ? "Press again to delete" + many : "Delete" + many, true });
+    }
+    if (anyFiles && n < static_cast<int>(std::count_if(m_items.begin(), m_items.end(), [](const Item& it) { return !it.folder; })))
+        out.push_back({ MenuCmd::SelectAll, "Select all" });
+    if (n > 0)
+        out.push_back({ MenuCmd::ClearSelection, "Clear selection" });
+    out.push_back({ MenuCmd::Refresh, "Refresh" });
+    return out;
+}
+
+void Browser::RunMenu(MenuCmd cmd)
+{
+    const std::vector<fs::path> chosen = Chosen();
+    const int n = static_cast<int>(chosen.size());
+    const std::string what = n == 1 ? Utf8(chosen[0].filename().wstring()) : std::to_string(n) + " files";
+    switch (cmd) {
+    case MenuCmd::Open:
+        if (!m_menuFolder.empty()) {
+            const fs::path p = m_menuFolder;
+            m_menuOpen = false;
+            Go(p);
+            return;
+        }
+        if (n == 1 && m_req.pick) {
+            const fs::path p = chosen[0];
+            if (m_req.confirm && m_req.confirm(p) && !Armed(p)) { // (its own second press, on the main button)
+                m_armed = p;
+                m_armedUntil = Now() + 3.0;
+            } else {
+                m_armed.clear();
+                m_req.pick(p);
+            }
+        }
+        break;
+    case MenuCmd::Copy:
+        Say(n > 0 && CopyToClipboard(chosen) ? "Copied " + what + ": paste it anywhere on the PC" : "Couldn't copy to the clipboard");
+        break;
+    case MenuCmd::Delete:
+        if (Now() >= m_deleteArmedUntil) { // the first press only asks (the menu stays open)
+            m_deleteArmedUntil = Now() + 3.0;
+            Bump();
+            return;
+        }
+        m_deleteArmedUntil = 0;
+        if (n > 0 && Recycle(chosen)) {
+            Say("Moved " + what + " to the Recycle Bin");
+            m_marked.clear();
+            m_selected = -1;
+            m_armed.clear();
+        } else {
+            Say("Couldn't delete " + what);
+        }
+        m_relist = true;
+        break;
+    case MenuCmd::SelectAll:
+        m_marked.clear();
+        for (const Item& it : m_items)
+            if (!it.folder)
+                m_marked.insert(it.path);
+        m_selected = -1;
+        break;
+    case MenuCmd::ClearSelection:
+        m_marked.clear();
+        m_selected = -1;
+        m_armed.clear();
+        break;
+    case MenuCmd::Refresh:
+        m_placesAt = -100;
+        m_relist = true;
+        break;
+    }
+    m_menuOpen = false;
+    Bump();
+}
+
+bool CopyToClipboard(const std::vector<fs::path>& paths)
+{
+    if (paths.empty())
+        return false;
+    // CF_HDROP: a DROPFILES header, then the paths, each ending in a 0, and one more 0 at the end.
+    size_t chars = 1;
+    for (const fs::path& p : paths)
+        chars += p.wstring().size() + 1;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + chars * sizeof(wchar_t));
+    if (!mem)
+        return false;
+    auto* drop = static_cast<DROPFILES*>(GlobalLock(mem));
+    drop->pFiles = sizeof(DROPFILES);
+    drop->fWide = TRUE;
+    wchar_t* at = reinterpret_cast<wchar_t*>(drop + 1);
+    for (const fs::path& p : paths) {
+        const std::wstring w = p.wstring();
+        std::copy(w.begin(), w.end(), at);
+        at += w.size() + 1;
+    }
+    GlobalUnlock(mem);
+    bool open = false;
+    for (int i = 0; i < 10 && !(open = OpenClipboard(nullptr)); ++i)
+        Sleep(20); // (someone else may have it for a moment)
+    if (!open) {
+        GlobalFree(mem);
+        return false;
+    }
+    EmptyClipboard();
+    const bool ok = SetClipboardData(CF_HDROP, mem) != nullptr;
+    if (!ok)
+        GlobalFree(mem);
+    if (HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD))) { // (pasting copies, it doesn't move them)
+        *static_cast<DWORD*>(GlobalLock(effect)) = DROPEFFECT_COPY;
+        GlobalUnlock(effect);
+        if (!SetClipboardData(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT), effect))
+            GlobalFree(effect);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+bool Recycle(const std::vector<fs::path>& paths)
+{
+    if (paths.empty())
+        return false;
+    std::wstring from;
+    for (const fs::path& p : paths) {
+        from += p.wstring();
+        from.push_back(L'\0');
+    }
+    from.push_back(L'\0'); // (the list ends with an extra 0)
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
 }
 
 } // namespace files

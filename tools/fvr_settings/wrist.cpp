@@ -63,6 +63,8 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
     w.cards[kCardFiles].open = false;
     w.cards[kCardKeyboard].floating = true;
     w.cards[kCardKeyboard].open = false;
+    w.cards[kCardPhoto].floating = true;
+    w.cards[kCardPhoto].open = false;
     return w;
 }
 

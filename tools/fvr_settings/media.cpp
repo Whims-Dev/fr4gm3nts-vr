@@ -280,7 +280,7 @@ void Player::Run()
     }
 }
 
-std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, int h)
+std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, int h, bool fit)
 {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -298,6 +298,11 @@ std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, in
         const uint32_t pw = decoder.PixelWidth(), ph = decoder.PixelHeight();
         if (pw == 0 || ph == 0 || w <= 0 || h <= 0)
             return nullptr;
+        if (fit) {
+            const double s = std::min({ 1.0, static_cast<double>(w) / pw, static_cast<double>(h) / ph });
+            w = std::max(1, static_cast<int>(std::lround(pw * s)));
+            h = std::max(1, static_cast<int>(std::lround(ph * s)));
+        }
         const double scale = std::max(static_cast<double>(w) / pw, static_cast<double>(h) / ph);
         const uint32_t sw = std::max<uint32_t>(w, static_cast<uint32_t>(std::lround(pw * scale)));
         const uint32_t sh = std::max<uint32_t>(h, static_cast<uint32_t>(std::lround(ph * scale)));
@@ -315,6 +320,8 @@ std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, in
         auto pic = std::make_shared<Picture>();
         pic->width = w;
         pic->height = h;
+        pic->sourceWidth = static_cast<int>(pw);
+        pic->sourceHeight = static_cast<int>(ph);
         pic->pixels.resize(static_cast<size_t>(w) * h);
         std::memcpy(pic->pixels.data(), px.data(), pic->pixels.size() * 4);
         return pic;

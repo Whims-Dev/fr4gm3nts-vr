@@ -11,6 +11,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -48,9 +51,18 @@ void Worker()
             g_queue.pop_back();
         }
         std::string body, error;
-        const bool ok = net::HttpGet(url, [&](const char* d, size_t n, uint64_t) { body.append(d, n); return body.size() < 2 * 1024 * 1024; },
-            error, L"FragmentsVR", L"Accept: image/*\r\n");
-        std::shared_ptr<const media::Picture> pic = ok ? media::DecodePicture(body, kWidth, kHeight) : nullptr;
+        std::shared_ptr<const media::Picture> pic;
+        const bool file = url.rfind("file:", 0) == 0, big = url.rfind("big:", 0) == 0;
+        if (file || big) { // a picture on this PC
+            std::ifstream in(std::filesystem::path(net::Widen(url.substr(file ? 5 : 4))), std::ios::binary);
+            body.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (!body.empty() && body.size() < 64u * 1024 * 1024)
+                pic = big ? media::DecodePicture(body, kBigWidth, kBigHeight, true) : media::DecodePicture(body, kFileWidth, kFileHeight);
+        } else {
+            const bool ok = net::HttpGet(url, [&](const char* d, size_t n, uint64_t) { body.append(d, n); return body.size() < 2 * 1024 * 1024; },
+                error, L"FragmentsVR", L"Accept: image/*\r\n");
+            pic = ok ? media::DecodePicture(body, kWidth, kHeight) : nullptr;
+        }
         {
             std::lock_guard l(g_mutex);
             auto it = g_cache.find(url);
@@ -77,8 +89,11 @@ std::shared_ptr<const media::Picture> Get(const std::string& url)
     if (!e.asked) {
         e.asked = true;
         g_queue.push_back(url);
-        if (g_queue.size() > 40)
+        if (g_queue.size() > 40) { // dropped: forget it, so it's asked for again if it's still wanted
+            if (g_queue.front() != url)
+                g_cache.erase(g_queue.front());
             g_queue.pop_front();
+        }
         if (!g_started) {
             g_started = true;
             std::thread(Worker).detach();
@@ -88,6 +103,12 @@ std::shared_ptr<const media::Picture> Get(const std::string& url)
     if (g_cache.size() > 200) // forget ones not shown for a while
         for (auto it = g_cache.begin(); it != g_cache.end();)
             it = now - it->second.used > std::chrono::minutes(2) && it->first != url ? g_cache.erase(it) : std::next(it);
+    for (auto it = g_cache.begin(); it != g_cache.end();) // whole pictures are big: kept only while shown
+        it = it->first.rfind("big:", 0) == 0 && it->second.picture && now - it->second.used > std::chrono::seconds(10) && it->first != url
+            ? g_cache.erase(it) : std::next(it);
+    for (auto it = g_cache.begin(); it != g_cache.end();) // whole pictures are big: only while shown
+        it = it->first.rfind("big:", 0) == 0 && it->second.picture && now - it->second.used > std::chrono::seconds(10) && it->first != url
+            ? g_cache.erase(it) : std::next(it);
     return e.picture;
 }
 

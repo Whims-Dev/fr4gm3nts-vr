@@ -1053,6 +1053,15 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     return y - p.y;
 }
 
+// The pointers are drawn in texture pixels, so on a card made bigger they'd grow with it: this
+// shrinks one (ring, dot and line together) so its ring is never wider than kPointerMaxRing in the
+// room. metersPerPx: the surface's width in meters over its texture's width.
+static float PointerFit(float ringPx, float metersPerPx)
+{
+    constexpr float kPointerMaxRing = 0.009f; // meters (radius)
+    return std::min(1.0f, kPointerMaxRing / std::max(1e-6f, ringPx * metersPerPx));
+}
+
 // The wrist display: its own window, rendered to its own texture (see RenderTo). The
 // watch card (when on) is centered on kHudAnchorY, the point placed on your wrist; the
 // add-ons' card goes under it (or there itself without the watch).
@@ -1114,10 +1123,11 @@ void DrawHudWindow(Ui& ui)
             if (!(r.z > r.x && ui.cursor.x > r.x && ui.cursor.x < r.z && ui.cursor.y > r.y && ui.cursor.y < r.w))
                 continue;
             dl->PushClipRect(ImVec2(kHudX + r.x, r.y), ImVec2(kHudX + r.z, r.w), true);
-            const float ring = 24 - 14 * closeness;
+            const float fit = PointerFit(24, ui.wrist.size / 100.0f / kHudWidth);
+            const float ring = (24 - 14 * closeness) * fit;
             dl->AddCircleFilled(c, ring, U32(color, 0.10f + 0.15f * closeness), 32);
-            dl->AddCircle(c, ring, U32(color, 0.45f + 0.5f * closeness), 32, 3.0f);
-            dl->AddCircleFilled(c, touching ? 8.0f : 5.0f, U32(touching ? color : col::Text, 0.95f), 20);
+            dl->AddCircle(c, ring, U32(color, 0.45f + 0.5f * closeness), 32, std::max(1.5f, 3.0f * fit));
+            dl->AddCircleFilled(c, (touching ? 8.0f : 5.0f) * std::max(0.6f, fit), U32(touching ? color : col::Text, 0.95f), 20);
             dl->PopClipRect();
             break;
         }
@@ -1240,6 +1250,8 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         title = "SOUNDBOARD";
     if (kind == kCardFiles)
         title = "FILES";
+    if (kind == kCardPhoto)
+        title = "PHOTO";
     if (IsAddonCard(kind)) {
         const addons::Panel* panel = ui.addons ? ui.addons->PanelAt(kind - kCardAddon).panel : nullptr;
         title = panel ? panel->title : "";
@@ -1286,6 +1298,11 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         if (kind == kCardFiles && ui.files.IsOpen()) // what it's for, from whoever opened it ("Add a sound")
             dl->AddText(g_fonts.bold, 29, ImVec2(p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 20, cy - 29 * 0.64f),
                 U32(col::Text), ui.files.Req().title.c_str());
+        if (kind == kCardPhoto && ui.photoView.list.size() > 1) { // "3 of 12"
+            char of[32];
+            snprintf(of, sizeof(of), "%d of %d", ui.photoView.index + 1, static_cast<int>(ui.photoView.list.size()));
+            dl->AddText(g_fonts.bold, 29, ImVec2(p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 20, cy - 29 * 0.64f), U32(col::Text), of);
+        }
         if (info[0]) {
             const float tw = g_fonts.semibold->CalcTextSizeA(labelPx, FLT_MAX, 0.0f, info).x;
             dl->AddText(g_fonts.semibold, labelPx, ImVec2(p.x + width - 2 * (2 * r + gap) - tw, cy - labelPx * 0.6f), U32(col::Dim), info);
@@ -1616,6 +1633,25 @@ static std::string FileDate(unsigned long long time)
     return out;
 }
 
+// "Today, 3:42 PM", "Dec 7, 3:42 PM", "Dec 7, 2025".
+static std::string FileDateTime(unsigned long long time)
+{
+    if (!time)
+        return "";
+    FILETIME utc{ static_cast<DWORD>(time), static_cast<DWORD>(time >> 32) }, local{};
+    SYSTEMTIME t{}, now{};
+    FileTimeToLocalFileTime(&utc, &local);
+    FileTimeToSystemTime(&local, &t);
+    GetLocalTime(&now);
+    if (t.wYear != now.wYear)
+        return FileDate(time);
+    char clock[16];
+    snprintf(clock, sizeof(clock), "%d:%02d %s", (t.wHour + 11) % 12 + 1, t.wMinute, t.wHour < 12 ? "AM" : "PM");
+    if (t.wMonth == now.wMonth && t.wDay == now.wDay)
+        return std::string("Today, ") + clock;
+    return FileDate(time) + ", " + clock;
+}
+
 static std::string FileSize(unsigned long long size)
 {
     char out[32];
@@ -1938,8 +1974,64 @@ static float DrawFilesBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
             }
         }
     }
+    // pictures: a grid of thumbnails, newest first (pressing one opens it)
+    const bool gallery = !source && fb.Req().gallery;
+    if (gallery) {
+        const float lx = mainX + 12, rx = x1 - 18, top = boxTop + 12, listBottom = boxBottom - 8, listH = listBottom - top;
+        const int cols = 4;
+        const float gap = 14, tileW = (rx - lx - gap * (cols - 1)) / cols, picH = tileW * 9.0f / 16.0f, labelH = 34, tileH = picH + labelH;
+        const float stepY = tileH + gap;
+        const std::vector<files::Item>& items = fb.Items();
+        const int rows = (static_cast<int>(items.size()) + cols - 1) / cols;
+        fb.scrollMax = std::max(0.0f, rows * stepY - gap - listH);
+        fb.scroll = std::clamp(fb.scroll, 0.0f, fb.scrollMax);
+        fb.listRect = ImVec4(mainX - origin.x, top - origin.y, x1 - origin.x, listBottom - origin.y);
+        fb.itemRects.resize(items.size());
+        for (size_t i = 0; i < items.size(); ++i) { // (for the selection rectangle: unscrolled)
+            const float ax = lx + (i % cols) * (tileW + gap) - origin.x, ay = top + (i / cols) * stepY - origin.y;
+            fb.itemRects[i] = ImVec4(ax, ay, ax + tileW, ay + tileH);
+        }
+        if (items.empty())
+            dl->AddText(g_fonts.regular, 20, ImVec2(lx + 4, top + 12), U32(col::Dim), fb.Dir().empty() ? "No drives found" : "No pictures in this folder yet.");
+        dl->PushClipRect(ImVec2(mainX, top - 6), ImVec2(x1, listBottom), true);
+        for (int i = std::max(0, static_cast<int>(fb.scroll / stepY) * cols); i < static_cast<int>(items.size()); ++i) {
+            const float y = top + (i / cols) * stepY - fb.scroll;
+            if (y > listBottom)
+                break;
+            const files::Item& it = items[i];
+            const ImVec2 a(lx + (i % cols) * (tileW + gap), y), b(a.x + tileW, y + tileH), pb(b.x, y + picH);
+            const int t = add(ImVec2(a.x, std::max(a.y, top)), ImVec2(b.x, std::min(b.y, listBottom)), files::Spot::Row, i);
+            const bool sel = i == fb.Selected() || fb.Marked(i), h = hot(t) && !fb.Dragging(), pr = pressed(t);
+            if (h || pr || sel)
+                dl->AddRectFilled(ImVec2(a.x - 5, a.y - 5), ImVec2(b.x + 5, b.y + 2), U32(pr || sel ? kFilesSel : kFilesHover), 16);
+            if (it.folder) {
+                dl->AddRectFilled(a, pb, U32(kFilesHover), 12);
+                DrawFileIcon(dl, it.icon, ImVec2((a.x + b.x) * 0.5f, y + picH * 0.5f), 56, U32(it.icon == files::Icon::Drive ? col::Dim : col::Accent2));
+            } else if (const ImTextureID tex = ThumbTexture("file:" + std::string(reinterpret_cast<const char*>(it.path.u8string().c_str())))) {
+                dl->AddImageRounded(tex, a, pb, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 12);
+            } else {
+                dl->AddRectFilled(a, pb, U32(kFilesHover), 12);
+                DrawFileIcon(dl, files::Icon::Image, ImVec2((a.x + b.x) * 0.5f, y + picH * 0.5f), 40, U32(col::Dim));
+            }
+            if (sel)
+                dl->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(pb.x + 3, pb.y + 3), U32(col::Accent2), 14, 0, 3.0f);
+            else if (h)
+                dl->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(pb.x + 3, pb.y + 3), U32(col::Good), 14, 0, 3.0f);
+            const std::string label = it.folder ? it.name : FileDateTime(it.time);
+            dl->PushClipRect(ImVec2(a.x, pb.y), ImVec2(b.x, b.y), true);
+            dl->AddText(it.folder ? g_fonts.semibold : g_fonts.regular, 18, ImVec2(a.x + 4, pb.y + 7), U32(it.folder || sel ? col::Text : col::Dim), label.c_str());
+            dl->PopClipRect();
+        }
+        dl->PopClipRect();
+        if (fb.scrollMax > 0) {
+            const float trackX = x1 - 7, full = listH + fb.scrollMax;
+            const float thumb = std::max(30.0f, listH * listH / full);
+            const float thumbY = top + (listH - thumb) * (fb.scroll / fb.scrollMax);
+            dl->AddRectFilled(ImVec2(trackX - 3, thumbY), ImVec2(trackX + 3, thumbY + thumb), U32(col::Accent2, 0.55f), 3.0f);
+        }
+    }
     // the folder, in columns
-    if (!source) {
+    if (!source && !gallery) {
         const float lx = mainX + 10, rx = x1 - 10;
         const float colSize = 104, colType = 180, colDate = 140, gap = 14;
         const float sizeX = rx - 12 - colSize, typeX = sizeX - gap - colType, dateX = typeX - gap - colDate;
@@ -1954,6 +2046,10 @@ static float DrawFilesBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
         const std::vector<files::Item>& items = fb.Items();
         fb.scrollMax = std::max(0.0f, items.size() * rowH - listH);
         fb.scroll = std::clamp(fb.scroll, 0.0f, fb.scrollMax);
+        fb.listRect = ImVec4(lx - origin.x, listTop - origin.y, rx - origin.x, listBottom - origin.y);
+        fb.itemRects.resize(items.size());
+        for (size_t i = 0; i < items.size(); ++i) // (for the selection rectangle: unscrolled)
+            fb.itemRects[i] = ImVec4(lx - origin.x, listTop + i * rowH - origin.y, rx - origin.x, listTop + (i + 1) * rowH - origin.y);
         if (items.empty()) {
             const char* empty = fb.Dir().empty() ? "No drives found" : fb.Req().types.empty() ? "This folder is empty." : "Nothing here you can pick: no folders and no files of the right kind.";
             dl->AddText(g_fonts.regular, 20, ImVec2(lx + 12, listTop + 18), U32(col::Dim), empty);
@@ -1967,14 +2063,14 @@ static float DrawFilesBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
             const files::Item& it = items[i];
             const ImVec2 a(lx, y), b(rx, y + rowH);
             const int t = add(ImVec2(a.x, std::max(a.y, listTop)), ImVec2(b.x, std::min(b.y, listBottom)), files::Spot::Row, i);
-            const bool sel = i == fb.Selected();
+            const bool sel = i == fb.Selected() || fb.Marked(i);
             if (sel) {
                 dl->AddRectFilled(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(kFilesSel), 14);
                 dl->AddRect(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(col::Accent2), 14, 0, 2.5f);
             } else {
                 if (hot(t) || pressed(t))
                     dl->AddRectFilled(ImVec2(a.x, a.y + 1), ImVec2(b.x, b.y - 1), U32(pressed(t) ? kFilesSel : kFilesHover), 14);
-                if (i + 1 != fb.Selected())
+                if (i + 1 != fb.Selected() && !fb.Marked(i + 1))
                     dl->AddLine(ImVec2(a.x + 4, b.y), ImVec2(b.x - 4, b.y), U32(kFilesRule), 1.5f);
             }
             const float cy = y + rowH * 0.5f;
@@ -2007,6 +2103,16 @@ static float DrawFilesBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
             const float thumb = std::max(30.0f, listH * listH / full);
             const float thumbY = listTop + (listH - thumb) * (fb.scroll / fb.scrollMax);
             dl->AddRectFilled(ImVec2(trackX - 3, thumbY), ImVec2(trackX + 3, thumbY + thumb), U32(col::Accent2, 0.55f), 3.0f);
+        }
+    }
+
+    // the selection rectangle being dragged
+    if (fb.Dragging()) {
+        const ImVec4 dr = fb.DragRect();
+        if (dr.z > dr.x && dr.w > dr.y) {
+            const ImVec2 a(origin.x + dr.x, origin.y + dr.y), b(origin.x + dr.z, origin.y + dr.w);
+            dl->AddRectFilled(a, b, U32(col::Accent2, 0.18f), 6);
+            dl->AddRect(a, b, U32(col::Accent2), 6, 0, 2.5f);
         }
     }
 
@@ -2107,12 +2213,49 @@ static float DrawFilesBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
             for (const files::Item& it : fb.Items())
                 (it.folder ? folders : filesN) += 1;
             char count[96];
-            snprintf(count, sizeof(count), "%d folder%s  \xC2\xB7  %d file%s", folders, folders == 1 ? "" : "s", filesN, filesN == 1 ? "" : "s");
-            dl->AddText(g_fonts.semibold, 21, ImVec2(textX, cy - 27), U32(col::Text), count);
+            const int marked = fb.MarkedCount();
+            if (marked > 1)
+                snprintf(count, sizeof(count), "%d %s selected", marked, gallery ? "pictures" : "files");
+            else if (gallery)
+                snprintf(count, sizeof(count), "%d picture%s", filesN, filesN == 1 ? "" : "s");
+            else
+                snprintf(count, sizeof(count), "%d folder%s  \xC2\xB7  %d file%s", folders, folders == 1 ? "" : "s", filesN, filesN == 1 ? "" : "s");
+            dl->AddText(g_fonts.semibold, 21, ImVec2(textX, cy - 27), U32(marked > 1 ? col::Good : col::Text), count);
             dl->AddText(g_fonts.regular, 18, ImVec2(textX, cy + 3), U32(message.empty() ? col::Dim : col::Good),
-                message.empty() ? "Point at a file and pull the trigger to choose it" : message.c_str());
+                !message.empty() ? message.c_str()
+                : marked > 1 ? "Click the right thumbstick to copy or delete them"
+                : gallery ? "Pull the trigger on a picture to open it, or drag to select several"
+                          : "Pull the trigger on a file to choose it, or drag to select several");
         }
         dl->PopClipRect();
+    }
+
+    // ---- the menu (right thumbstick click): on top of everything, where it was opened
+    if (fb.MenuOpen()) {
+        const std::vector<files::MenuItem> items = fb.MenuItems();
+        const float px = 21, itemH = 50, pad = 8, w = 290;
+        const float h = pad * 2 + itemH * items.size();
+        ImVec2 a(origin.x + fb.MenuAt().x + 6, origin.y + fb.MenuAt().y + 6);
+        a.x = std::clamp(a.x, x0, x1 - w); // (kept on the card)
+        a.y = std::clamp(a.y, p.y, bottom - h);
+        const ImVec2 b(a.x + w, a.y + h);
+        dl->AddRectFilled(ImVec2(a.x + 5, a.y + 5), ImVec2(b.x + 5, b.y + 5), U32(col::Accent2, 0.8f), 16); // the sticker shadow
+        dl->AddRectFilled(a, b, U32(kFilesWell), 16);
+        dl->AddRect(a, b, U32(col::Pale), 16, 0, 2.0f);
+        for (size_t i = 0; i < items.size(); ++i) {
+            const ImVec2 ia(a.x + pad, a.y + pad + i * itemH), ib(b.x - pad, ia.y + itemH);
+            const int t = add(ia, ib, files::Spot::Menu, static_cast<int>(i));
+            const bool hv = hot(t), pr = pressed(t);
+            const bool armed = items[i].danger && items[i].label.rfind("Press again", 0) == 0;
+            if (armed)
+                dl->AddRectFilled(ia, ib, U32(col::Warn), 11);
+            else if (hv || pr)
+                dl->AddRectFilled(ia, ib, U32(pr ? kFilesSel : kFilesHover), 11);
+            if (hv)
+                dl->AddRect(ia, ib, U32(armed ? col::Text : col::Good), 11, 0, 2.5f);
+            const ImU32 tc = U32(armed ? col::Ink : items[i].danger ? col::Warn : col::Text);
+            dl->AddText(armed ? g_fonts.bold : g_fonts.semibold, px, ImVec2(ia.x + 18, ia.y + (itemH - px * 1.25f) * 0.5f), tc, items[i].label.c_str());
+        }
     }
     return height;
 }
@@ -2224,6 +2367,127 @@ static float DrawKeysBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float h
     return height;
 }
 
+// The photo card: one picture from the Files card's grid, as big as fits, with previous / next
+// at its sides and, under it, when it was taken, its size, Delete (to the Recycle Bin, after a
+// second press) and Copy to clipboard. Records its targets in view.media (kPhoto*, card pixels).
+static float DrawPhotoBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float height, Ui::CardView& view, ImVec2 origin)
+{
+    std::fill(std::begin(view.media), std::end(view.media), ImVec4(0, 0, 0, 0));
+    if (!dl)
+        return height;
+    const Ui::PhotoView& pv = ui.photoView;
+    const std::filesystem::path* path = pv.Current();
+    const int count = static_cast<int>(pv.list.size());
+    auto add = [&](int t, ImVec2 a, ImVec2 b) { view.media[t] = ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y); };
+    auto hot = [&](int t) { return view.mediaHover[0] == t || view.mediaHover[1] == t; };
+    auto pressed = [&](int t) { return view.mediaPress == t; };
+    const float x0 = p.x, x1 = p.x + width, footH = 78, picBottom = p.y + height - footH - 12;
+    dl->AddRectFilled(ImVec2(x0, p.y), ImVec2(x1, picBottom), U32(kFilesWell), 18);
+
+    // the picture (its thumbnail until the whole one is ready)
+    const float r = 34, side = 2 * r + 20;
+    const ImVec2 room0(x0 + side, p.y + 10), room1(x1 - side, picBottom - 10);
+    std::error_code ec;
+    const bool exists = path && std::filesystem::exists(*path, ec);
+    const media::Picture* big = nullptr;
+    int srcW = 0, srcH = 0;
+    if (exists) {
+        const std::string utf8(reinterpret_cast<const char*>(path->u8string().c_str()));
+        ImTextureID tex = ThumbTexture("big:" + utf8, &big);
+        float aspect = big ? static_cast<float>(big->width) / big->height : 16.0f / 9.0f;
+        if (big) {
+            srcW = big->sourceWidth;
+            srcH = big->sourceHeight;
+        } else {
+            tex = ThumbTexture("file:" + utf8);
+        }
+        const float rw = room1.x - room0.x, rh = room1.y - room0.y;
+        const float w = std::min(rw, rh * aspect), h = w / aspect;
+        const ImVec2 a(room0.x + (rw - w) * 0.5f, room0.y + (rh - h) * 0.5f), b(a.x + w, a.y + h);
+        if (tex)
+            dl->AddImageRounded(tex, a, b, ImVec2(0, 0), ImVec2(1, 1), big ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 150), 10);
+        else
+            DrawFileIcon(dl, files::Icon::Image, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), 60, U32(col::Dim));
+    } else {
+        const char* gone = path ? "This picture isn't there any more." : "No picture open.";
+        const ImVec2 ts = g_fonts.regular->CalcTextSizeA(22, FLT_MAX, 0, gone);
+        dl->AddText(g_fonts.regular, 22, ImVec2((x0 + x1 - ts.x) * 0.5f, (p.y + picBottom - ts.y) * 0.5f), U32(col::Dim), gone);
+    }
+
+    // previous / next: round buttons at the sides
+    for (int i = 0; i < 2; ++i) {
+        const int t = i == 0 ? kPhotoPrev : kPhotoNext;
+        const bool can = i == 0 ? pv.index > 0 : pv.index + 1 < count;
+        const ImVec2 c(i == 0 ? x0 + 10 + r : x1 - 10 - r, (p.y + picBottom) * 0.5f);
+        if (can)
+            add(t, ImVec2(c.x - r - 8, c.y - r - 8), ImVec2(c.x + r + 8, c.y + r + 8));
+        DrawRoundButton(dl, c, r, col::Pale, false, can && hot(t), can && pressed(t), can ? 1.0f : 0.3f);
+        const ImU32 ic = U32(can && hot(t) ? col::Good : col::Text, can ? 1.0f : 0.3f);
+        const float d = i == 0 ? -1.0f : 1.0f;
+        dl->AddLine(ImVec2(c.x - 5 * d, c.y - 12), ImVec2(c.x + 7 * d, c.y), ic, 3.2f);
+        dl->AddLine(ImVec2(c.x + 7 * d, c.y), ImVec2(c.x - 5 * d, c.y + 12), ic, 3.2f);
+    }
+
+    // the footer: Copy to clipboard (right), Delete (left of it), the picture's details
+    const float fy = picBottom + 12, cy = fy + footH * 0.5f, bh = 54, px = 23;
+    float right = x1 - 6;
+    if (exists) {
+        const ImVec2 cs = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, "Copy to clipboard");
+        const ImVec2 a(right - cs.x - 52, cy - bh * 0.5f), b(right, cy + bh * 0.5f);
+        add(kPhotoCopy, a, b);
+        const bool h = hot(kPhotoCopy), pr = pressed(kPhotoCopy);
+        const ImVec2 off = pr ? ImVec2(2, 2) : ImVec2(0, 0);
+        if (!pr)
+            dl->AddRectFilled(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x + 4, b.y + 4), U32(col::Accent2), bh * 0.5f);
+        dl->AddRectFilled(ImVec2(a.x + off.x, a.y + off.y), ImVec2(b.x + off.x, b.y + off.y), U32(col::Accent), bh * 0.5f);
+        if (h)
+            dl->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(b.x + 3, b.y + 3), U32(col::Good), bh * 0.5f + 3, 0, 3.0f);
+        dl->AddText(g_fonts.bold, px, ImVec2(a.x + 26 + off.x, cy - px * 0.63f + off.y), U32(col::Ink), "Copy to clipboard");
+        right = a.x - 18;
+
+        const bool armed = pv.deleteArmedUntil > media::SteadyNow();
+        const char* del = armed ? "Press again to delete" : "Delete";
+        const ImVec2 ds = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, del);
+        const ImVec2 da(right - ds.x - 52 - 30, cy - bh * 0.5f), db(right, cy + bh * 0.5f);
+        add(kPhotoDelete, da, db);
+        const bool dh = hot(kPhotoDelete), dp = pressed(kPhotoDelete);
+        const ImVec2 doff = dp ? ImVec2(2, 2) : ImVec2(0, 0);
+        if (armed)
+            dl->AddRectFilled(ImVec2(da.x + doff.x, da.y + doff.y), ImVec2(db.x + doff.x, db.y + doff.y), U32(col::Warn), bh * 0.5f);
+        else
+            dl->AddRect(ImVec2(da.x + doff.x, da.y + doff.y), ImVec2(db.x + doff.x, db.y + doff.y), U32(col::Warn), bh * 0.5f, 0, dh ? 3.5f : 2.5f);
+        if (armed && dh)
+            dl->AddRect(ImVec2(da.x - 3, da.y - 3), ImVec2(db.x + 3, db.y + 3), U32(col::Good), bh * 0.5f + 3, 0, 3.0f);
+        const ImU32 dc = U32(armed ? col::Ink : col::Warn);
+        DrawTrashIcon(dl, ImVec2(da.x + 34 + doff.x, cy + doff.y), 24, dc);
+        dl->AddText(g_fonts.bold, px, ImVec2(da.x + 56 + doff.x, cy - px * 0.63f + doff.y), dc, del);
+        right = da.x - 20;
+    }
+    if (path) {
+        std::string when, line;
+        if (exists) {
+            const auto stamp = std::filesystem::last_write_time(*path, ec);
+            if (!ec) // (MSVC: the file clock counts like a FILETIME)
+                when = FileDateTime(static_cast<unsigned long long>(stamp.time_since_epoch().count()));
+            const auto bytes = std::filesystem::file_size(*path, ec);
+            if (srcW > 0) {
+                char dims[48];
+                snprintf(dims, sizeof(dims), "%d \xC3\x97 %d  \xC2\xB7  ", srcW, srcH);
+                line = dims;
+            }
+            if (!ec)
+                line += FileSize(bytes) + "  \xC2\xB7  ";
+        }
+        line += std::string(reinterpret_cast<const char*>(path->filename().u8string().c_str()));
+        const bool showMessage = !pv.message.empty() && media::SteadyNow() - pv.messageAt < 3.0;
+        dl->PushClipRect(ImVec2(x0, fy), ImVec2(right, fy + footH), true);
+        dl->AddText(g_fonts.bold, 23, ImVec2(x0 + 6, cy - 29), U32(col::Text), when.empty() ? "Photo" : when.c_str());
+        dl->AddText(g_fonts.regular, 18, ImVec2(x0 + 6, cy + 3), U32(showMessage ? col::Good : col::Dim), showMessage ? pv.message.c_str() : line.c_str());
+        dl->PopClipRect();
+    }
+    return height;
+}
+
 void DrawCardWindow(Ui& ui, int kind)
 {
     Ui::CardView& view = ui.cards[kind];
@@ -2246,7 +2510,7 @@ void DrawCardWindow(Ui& ui, int kind)
     const ImVec2 origin(kCardX[kind], kCardY[kind]);
     ImGui::SetNextWindowPos(origin);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(CardW(kind)), static_cast<float>(CardH(kind))));
-    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
+    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardPhoto ? "##card_photo" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -2263,6 +2527,8 @@ void DrawCardWindow(Ui& ui, int kind)
             return DrawSoundBody(ui, d, at, contentW, view, origin);
         if (kind == kCardFiles) // fills the card (header: 2r + 10 = 44)
             return DrawFilesBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
+        if (kind == kCardPhoto) // fills the card (header: 44, like Files)
+            return DrawPhotoBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
         if (kind == kCardKeyboard) // fills the card (no header)
             return DrawKeysBody(ui, d, at, contentW, H - 2 * pad - 2 * inner, view, origin);
         if (kind == kCardMedia) {
@@ -2485,11 +2751,13 @@ void DrawCardWindow(Ui& ui, int kind)
         const int ab = ui.addonHover[hand];
         const bool onButton = view.handHover[hand] >= 0 || (ab >= 0 && ab < static_cast<int>(ui.addonButtons.size()) && ui.addonButtons[ab].surface == kind);
         const ImVec4 color = onButton ? col::Accent2 : col::Accent;
-        const float ring = 22 - 12 * closeness;
+        const float widthM = ui.wrist.cards[kind].floating ? ui.wrist.cards[kind].width : ui.wrist.size / 100.0f * kStatsWidth / kHudWidth;
+        const float fit = PointerFit(22, widthM / CardW(kind));
+        const float ring = (22 - 12 * closeness) * fit;
         dl->PushClipRect(ImVec2(origin.x + view.rect.x, origin.y + view.rect.y), ImVec2(origin.x + view.rect.z, origin.y + view.rect.w), true);
         dl->AddCircleFilled(c, ring, U32(color, 0.10f + 0.15f * closeness), 32);
-        dl->AddCircle(c, ring, U32(color, 0.45f + 0.5f * closeness), 32, 3.0f);
-        dl->AddCircleFilled(c, onButton ? 7.0f : 5.0f, U32(onButton ? color : col::Text, 0.95f), 20);
+        dl->AddCircle(c, ring, U32(color, 0.45f + 0.5f * closeness), 32, std::max(1.5f, 3.0f * fit));
+        dl->AddCircleFilled(c, (onButton ? 7.0f : 5.0f) * std::max(0.6f, fit), U32(onButton ? color : col::Text, 0.95f), 20);
         dl->PopClipRect(); // never past the card's edge
     }
     // Popped off the watch: a pale outline flashes and shrinks onto the card, a band of light

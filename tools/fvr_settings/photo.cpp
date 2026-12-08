@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <cstring>
 #include <cwchar>
 #include <fstream>
 #include <iterator>
@@ -28,8 +29,14 @@ namespace {
 constexpr int kFinderSize = 1024;     // the viewfinder's texture: the frame is drawn into its top-left corner, square pixels
 constexpr int kRingSize = 256;        // the hold-still ring's own texture (sharp however big the frame is)
 constexpr float kShowAfter = 0.2f;    // seconds in the pose before the outline shows (no flicker while grabbing)
+constexpr float kCountAfter = 1.0f;   // ...and before the countdown circle starts (user: not straight away)
 constexpr float kStillSpeed = 0.12f;  // m/s: slower than this counts as still
 constexpr float kPhotoTime = 3.2f;    // the photo card's time in front of you
+constexpr float kThrowSpeed = 1.4f;   // m/s: let go faster than this = thrown
+constexpr float kFlyTime = 3.0f;      // longest it flies before bursting in the air (it bursts where it lands)
+constexpr float kBurstTime = 0.8f;    // the burst's length
+constexpr int kBurstSize = 640;       // the burst's texture
+constexpr int kStarBins = 2048;       // a starburst's radius, looked up by angle
 constexpr unsigned kTriggerTouch = 1u << 6;
 constexpr unsigned kThumbTouches = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 8); // A/B (X/Y), stick, thumbrest
 
@@ -41,24 +48,11 @@ uint32_t Pack(float r, float g, float b, float a)
     return c(r) | c(g) << 8 | c(b) << 16 | static_cast<uint32_t>(Clamp01(a) * 255.0f + 0.5f) << 24;
 }
 
-// A camera shutter: two short clicks of noise, the second softer (16-bit mono WAV, 48 kHz).
-const std::vector<uint8_t>& ShutterSound()
+// 16-bit mono 48 kHz samples -> WAV bytes (for PlaySound).
+std::vector<uint8_t> MakeWav(const std::vector<int16_t>& s)
 {
-    static std::vector<uint8_t> wav;
-    if (!wav.empty())
-        return wav;
-    const int rate = 48000, n = rate * 90 / 1000;
-    std::vector<int16_t> s(n);
-    uint32_t seed = 12345;
-    for (int i = 0; i < n; ++i) {
-        seed = seed * 1664525u + 1013904223u;
-        const float noise = static_cast<float>(static_cast<int32_t>(seed) >> 8) / 8388608.0f;
-        const float t = static_cast<float>(i) / rate;
-        float env = std::exp(-t / 0.006f);
-        if (t > 0.045f)
-            env += 0.6f * std::exp(-(t - 0.045f) / 0.008f);
-        s[i] = static_cast<int16_t>(std::clamp(noise * env * 0.55f, -1.0f, 1.0f) * 32767.0f);
-    }
+    std::vector<uint8_t> wav;
+    const int rate = 48000, n = static_cast<int>(s.size());
     auto put32 = [&](uint32_t v) { for (int k = 0; k < 4; ++k) wav.push_back(static_cast<uint8_t>(v >> (8 * k))); };
     auto put16 = [&](uint16_t v) { wav.push_back(static_cast<uint8_t>(v)); wav.push_back(static_cast<uint8_t>(v >> 8)); };
     const uint32_t bytes = static_cast<uint32_t>(n * 2);
@@ -77,6 +71,106 @@ const std::vector<uint8_t>& ShutterSound()
     const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
     wav.insert(wav.end(), p, p + bytes);
     return wav;
+}
+
+float Noise(uint32_t& seed)
+{
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<float>(static_cast<int32_t>(seed) >> 8) / 8388608.0f; // -1..1
+}
+
+// A camera shutter: two short clicks of noise, the second softer.
+const std::vector<uint8_t>& ShutterSound()
+{
+    static std::vector<uint8_t> wav;
+    if (!wav.empty())
+        return wav;
+    const int rate = 48000, n = rate * 90 / 1000;
+    std::vector<int16_t> s(n);
+    uint32_t seed = 12345;
+    for (int i = 0; i < n; ++i) {
+        const float noise = Noise(seed);
+        const float t = static_cast<float>(i) / rate;
+        float env = std::exp(-t / 0.006f);
+        if (t > 0.045f)
+            env += 0.6f * std::exp(-(t - 0.045f) / 0.008f);
+        s[i] = static_cast<int16_t>(std::clamp(noise * env * 0.55f, -1.0f, 1.0f) * 32767.0f);
+    }
+    return wav = MakeWav(s);
+}
+
+// The burst: the explosion sound shipped next to the exe (fvr_settings_burst.wav, from
+// assets/explosion.mp3, trimmed), or if that's missing a low thump under a crackle of noise.
+const std::vector<uint8_t>& BurstSound()
+{
+    static std::vector<uint8_t> wav;
+    if (!wav.empty())
+        return wav;
+    {
+        std::ifstream f(ExeDir() / L"fvr_settings_burst.wav", std::ios::binary);
+        std::vector<uint8_t> file((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (file.size() > 44 && std::memcmp(file.data(), "RIFF", 4) == 0)
+            return wav = std::move(file);
+    }
+    const int rate = 48000, n = rate * 450 / 1000;
+    std::vector<int16_t> s(n);
+    uint32_t seed = 777;
+    float lp = 0, phase = 0;
+    for (int i = 0; i < n; ++i) {
+        const float t = static_cast<float>(i) / rate;
+        lp += (Noise(seed) - lp) * 0.35f; // a softer noise
+        const float crackle = lp * std::exp(-t / 0.09f) * 1.4f;
+        phase += 6.2831853f * (95.0f - 50.0f * std::min(1.0f, t / 0.2f)) / rate; // falling pitch
+        const float thump = std::sin(phase) * std::exp(-t / 0.07f) * std::min(1.0f, t / 0.003f);
+        s[i] = static_cast<int16_t>(std::clamp((crackle + thump) * 0.6f, -1.0f, 1.0f) * 32767.0f);
+    }
+    return wav = MakeWav(s);
+}
+
+// Plays the burst sound at a volume (0..1): a copy with its samples scaled (PlaySound has no
+// volume of its own). The copy must outlive the sound, so the last one is stopped before it's
+// rewritten.
+void PlayBurst(float gain)
+{
+    static std::vector<uint8_t> play;
+    const std::vector<uint8_t>& wav = BurstSound();
+    PlaySoundW(nullptr, nullptr, 0);
+    play = wav;
+    // Find the 16-bit samples: the "data" chunk, after "RIFF....WAVE".
+    size_t at = 12;
+    while (at + 8 <= play.size()) {
+        uint32_t len;
+        std::memcpy(&len, &play[at + 4], 4);
+        if (std::memcmp(&play[at], "data", 4) == 0) {
+            const size_t end = std::min(play.size(), at + 8 + static_cast<size_t>(len));
+            for (size_t i = at + 8; i + 1 < end; i += 2) {
+                int16_t v;
+                std::memcpy(&v, &play[i], 2);
+                v = static_cast<int16_t>(std::lround(v * gain));
+                std::memcpy(&play[i], &v, 2);
+            }
+            break;
+        }
+        at += 8 + len + (len & 1);
+    }
+    PlaySoundW(reinterpret_cast<LPCWSTR>(play.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+void Hold(int hand, unsigned mask) // hide parts of a controller from games for a moment (see the driver's "hold")
+{
+    char cmd[32], reply[16];
+    snprintf(cmd, sizeof(cmd), "hold %d %u", hand, mask);
+    if (vr::IVRDebug* debug = vr::VRDebug())
+        debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, cmd, reply, sizeof(reply));
+}
+
+// Turns about an axis (unit) by `a` radians, as a 3x4 matrix with no move.
+vr::HmdMatrix34_t Turn(const float ax[3], float a)
+{
+    const float c = std::cos(a), s = std::sin(a), k = 1 - c, x = ax[0], y = ax[1], z = ax[2];
+    return { { { c + x * x * k, x * y * k - z * s, x * z * k + y * s, 0 },
+               { y * x * k + z * s, c + y * y * k, y * z * k - x * s, 0 },
+               { z * x * k - y * s, z * y * k + x * s, c + z * z * k, 0 } } };
 }
 
 void Buzz(int hand)
@@ -175,6 +269,17 @@ fs::path Folder()
     return out;
 }
 
+bool RecycleFile(const fs::path& file)
+{
+    std::wstring from = file.wstring();
+    from.push_back(L'\0'); // the list ends with an extra 0
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
 bool CopyFileToClipboard(const fs::path& file)
 {
     ComPtr<IWICImagingFactory> wic;
@@ -221,6 +326,27 @@ bool Camera::Init(ID3D11Device* device, ID3D11DeviceContext* context)
     vr::VROverlay()->CreateOverlay("fragmentsvr.viewfinder", "FragmentsVR viewfinder", &m_finder);
     vr::VROverlay()->CreateOverlay("fragmentsvr.viewring", "FragmentsVR viewfinder ring", &m_ring);
     vr::VROverlay()->CreateOverlay("fragmentsvr.photo", "FragmentsVR photo", &m_photo);
+    vr::VROverlay()->CreateOverlay("fragmentsvr.photoburst", "FragmentsVR photo burst", &m_burst);
+    vr::VROverlay()->CreateOverlay("fragmentsvr.photodot0", "FragmentsVR photo pointer (left)", &m_dot[0]);
+    vr::VROverlay()->CreateOverlay("fragmentsvr.photodot1", "FragmentsVR photo pointer (right)", &m_dot[1]);
+    MakeDots();
+    for (int h = 0; h < 2; ++h)
+        if (m_dot[h] != vr::k_ulOverlayHandleInvalid) {
+            vr::VROverlay()->SetOverlaySortOrder(m_dot[h], 3); // over the photo
+            vr::VROverlay()->SetOverlayWidthInMeters(m_dot[h], 0.022f);
+        }
+    {
+        D3D11_TEXTURE2D_DESC bd{};
+        bd.Width = bd.Height = kBurstSize;
+        bd.MipLevels = bd.ArraySize = 1;
+        bd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        bd.SampleDesc.Count = 1;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        device->CreateTexture2D(&bd, nullptr, &m_burstTex);
+        m_burstPixels.assign(static_cast<size_t>(kBurstSize) * kBurstSize, 0);
+        m_burstAcc.assign(static_cast<size_t>(kBurstSize) * kBurstSize * 4, 0.0f);
+    }
     if (m_ring != vr::k_ulOverlayHandleInvalid) {
         vr::VROverlay()->SetOverlaySortOrder(m_ring, 1); // over the outline
         vr::Texture_t tex{ m_ringTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
@@ -237,7 +363,14 @@ void Camera::Shutdown()
         vr::VROverlay()->DestroyOverlay(m_photo);
     if (m_ring != vr::k_ulOverlayHandleInvalid)
         vr::VROverlay()->DestroyOverlay(m_ring);
-    m_finder = m_photo = m_ring = vr::k_ulOverlayHandleInvalid;
+    if (m_burst != vr::k_ulOverlayHandleInvalid)
+        vr::VROverlay()->DestroyOverlay(m_burst);
+    for (vr::VROverlayHandle_t& d : m_dot)
+        if (d != vr::k_ulOverlayHandleInvalid) {
+            vr::VROverlay()->DestroyOverlay(d);
+            d = vr::k_ulOverlayHandleInvalid;
+        }
+    m_finder = m_photo = m_ring = m_burst = vr::k_ulOverlayHandleInvalid;
 }
 
 std::string Camera::TakeMessage()
@@ -548,7 +681,8 @@ bool Camera::Capture(const Input& in)
     // Saving and the clipboard on a thread of their own (encoding takes a moment).
     const fs::path folder = Folder();
     const bool clip = m_set.clipboard;
-    std::thread([pixels = std::move(pixels), w, h, folder, clip] {
+    m_saved = std::make_shared<Saved>();
+    std::thread([pixels = std::move(pixels), w, h, folder, clip, saved = m_saved] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const std::string png = EncodePng(pixels, w, h);
         std::error_code ec;
@@ -561,14 +695,21 @@ bool Camera::Capture(const Input& in)
         fs::path file = folder / (std::wstring(stamp) + L".png");
         for (int k = 2; fs::exists(file, ec); ++k)
             file = folder / (std::wstring(stamp) + L" (" + std::to_wstring(k) + L").png");
-        bool saved = false;
+        bool ok = false;
         if (!png.empty() && !folder.empty()) {
             std::ofstream f(file, std::ios::binary);
             f.write(png.data(), static_cast<std::streamsize>(png.size()));
-            saved = f.good();
+            ok = f.good();
         }
         const bool copied = clip && CopyToClipboard(pixels, w, h, png);
-        Log("photo: %dx%d %s, %s", w, h, saved ? Utf8String(file.c_str()).c_str() : "NOT saved", !clip ? "not copied (off)" : copied ? "copied" : "NOT copied");
+        Log("photo: %dx%d %s, %s", w, h, ok ? Utf8String(file.c_str()).c_str() : "NOT saved", !clip ? "not copied (off)" : copied ? "copied" : "NOT copied");
+        {
+            std::lock_guard<std::mutex> g(saved->lock);
+            saved->file = ok ? file : fs::path();
+            saved->done = true;
+            if (saved->discard && ok) // (deleted while it was being saved)
+                Log("photo: deleted, %s", RecycleFile(file) ? "in the Recycle Bin" : "couldn't move it to the Recycle Bin");
+        }
         CoUninitialize();
     }).detach();
     return true;
@@ -588,15 +729,28 @@ void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
     td.MipLevels = td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.Usage = D3D11_USAGE_DEFAULT; // (the Delete button's look changes)
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     const D3D11_SUBRESOURCE_DATA init{ card.data(), static_cast<UINT>(tw * 4), 0 };
     m_photoTex.Reset();
     if (FAILED(m_device->CreateTexture2D(&td, &init, &m_photoTex)))
         return;
-    vr::Texture_t tex{ m_photoTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
-    vr::VROverlay()->SetOverlayTexture(m_photo, &tex);
-    vr::VROverlay()->SetOverlayTexelAspect(m_photo, 1.0f);
+    m_card = std::move(card);
+    m_cardW = tw, m_cardH = th;
+    m_buttonR = std::max(14.0f, std::min(tw, th) * 0.075f);
+    m_buttonX = tw - b - m_buttonR * 1.25f, m_buttonY = b + m_buttonR * 1.25f; // inside the picture's top-right corner
+    m_keepX = b + m_buttonR * 1.25f, m_keepY = m_buttonY;                       // and its top-left one
+    m_keeping = false;
+    m_buttonState = -1;
+    m_deleteArmedUntil = 0;
+    DrawCard(0);
+    m_holder = -1;
+    m_placed = m_flying = false;
+    if (vr::VROverlay()) {
+        vr::Texture_t tex{ m_photoTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+        vr::VROverlay()->SetOverlayTexture(m_photo, &tex);
+        vr::VROverlay()->SetOverlayTexelAspect(m_photo, 1.0f);
+    }
     m_photoShown = true;
 }
 
@@ -612,7 +766,7 @@ bool Camera::Update(const Input& in, double now)
         return in.valid[h] && in.grip[h] > 0.6f && in.trigger[h] < 0.12f && !(in.buttons[h] & kTriggerTouch) && !(in.buttons[h] & kThumbTouches);
     };
     Rect r;
-    if (m_set.on && posed(0) && posed(1) && !in.blocked) {
+    if (m_set.on && posed(0) && posed(1) && !in.blocked && m_holder < 0) {
         // Starts where the hands are, then follows a little behind them (in the room, so turning your
         // head doesn't make it swim): over 80 ms. Always level with your view (no tilt: the hands'
         // own roll is too unsteady, and holding them the other way round flipped it).
@@ -650,7 +804,7 @@ bool Camera::Update(const Input& in, double now)
             break;
         }
         m_rect = r;
-        if (now - m_since > kShowAfter)
+        if (now - m_since > kCountAfter)
             m_still = speed < kStillSpeed ? m_still + dt : std::max(0.0f, m_still - 3 * dt);
         progress = Clamp01(m_still / std::max(0.1f, m_set.hold));
         if (progress >= 1) { // the picture, a moment after the outline is gone (so it isn't in it)
@@ -719,21 +873,785 @@ bool Camera::Update(const Input& in, double now)
         m_ringDrawn = -1;
     }
 
-    // The photo card: pops out toward you, stays, then fades.
-    if (m_photoShown) {
-        const float t = static_cast<float>(now - m_photoAt);
-        if (t > kPhotoTime) {
-            vr::VROverlay()->HideOverlay(m_photo);
-            m_photoShown = false;
-        } else if (t >= 0.2f) { // (after the flash)
-            const float s = Clamp01((t - 0.2f) / 0.35f), ease = 1 - (1 - s) * (1 - s) * (1 - s);
-            const float b = 0.035f * 2;
-            PlaceOn(m_photo, m_photoHead, m_photoRect, 0.08f * ease, -0.06f * ease, b);
-            vr::VROverlay()->SetOverlayAlpha(m_photo, t < kPhotoTime - 0.7f ? 1.0f : (kPhotoTime - t) / 0.7f);
-            vr::VROverlay()->ShowOverlay(m_photo);
+    m_dotWanted[0] = m_dotWanted[1] = false;
+    UpdatePhoto(in, now, dt);
+    ShowDots();
+    return framing;
+}
+
+// The photo with its Delete button on the top-right corner of the picture: a dark disc with a
+// bin on it; pointed at, the disc goes coral; armed (pressed once), coral with a white ring.
+void Camera::DrawCard(int state)
+{
+    if (state == m_buttonState || m_card.empty() || !m_photoTex)
+        return;
+    m_buttonState = state;
+    m_cardShown = m_card;
+    const float R = m_buttonR, cx = m_buttonX, cy = m_buttonY;
+    const bool hot = state & 1, armed = state & 2, keepHot = state & 4;
+    const float scale = armed ? 1.08f : 1.0f, Rd = R * scale;
+    auto blend = [&](int x, int y, float r, float g, float b, float a) {
+        if (x < 0 || y < 0 || x >= m_cardW || y >= m_cardH || a <= 0)
+            return;
+        uint32_t& c = m_cardShown[static_cast<size_t>(y) * m_cardW + x];
+        const float k = 1 - a;
+        c = Pack((c & 0xff) * k + r * a, (c >> 8 & 0xff) * k + g * a, (c >> 16 & 0xff) * k + b * a, 1);
+    };
+    // The bin, as distances (pixels) to its parts: lid bar, handle, body (with two slots).
+    const float s = Rd / 22.0f; // drawn on a 44-px disc, scaled
+    auto box = [](float px, float py, float x0, float y0, float x1, float y1) { // distance outside a box (<0 inside)
+        const float dx = std::max(x0 - px, px - x1), dy = std::max(y0 - py, py - y1);
+        return std::max(dx, dy);
+    };
+    const int x0 = static_cast<int>(cx - Rd - 4), x1 = static_cast<int>(cx + Rd + 4), y0 = static_cast<int>(cy - Rd - 4), y1 = static_cast<int>(cy + Rd + 4);
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) {
+            const float px = x + 0.5f - cx, py = y + 0.5f - cy, d = std::sqrt(px * px + py * py);
+            const float disc = Clamp01(Rd - d + 0.5f);
+            if (disc <= 0)
+                continue;
+            if (hot || armed)
+                blend(x, y, 255, 106, 77, disc); // coral
+            else
+                blend(x, y, 18, 6, 11, disc * 0.82f); // ink
+            if (armed) { // a white ring just inside the edge
+                const float ring = Clamp01(1.0f - std::fabs(d - (Rd - 3.5f * s)) / (1.2f * s));
+                blend(x, y, 246, 243, 255, ring);
+            }
+            const float bx = px / s, by = py / s; // bin space (44 px disc, 0 at the middle)
+            const float lid = box(bx, by, -9.5f, -9.0f, 9.5f, -6.5f), handle = box(bx, by, -3.5f, -11.5f, 3.5f, -9.0f);
+            const float body = box(bx, by, -7.0f, -5.0f, 7.0f, 11.0f);
+            const float slot1 = box(bx, by, -3.6f, -2.0f, -1.8f, 8.0f), slot2 = box(bx, by, 1.8f, -2.0f, 3.6f, 8.0f);
+            const float shape = std::min({ lid, handle, std::max(body, -std::min(slot1, slot2)) });
+            const float ink = Clamp01(0.5f - shape * s) * disc;
+            const bool dark = (hot || armed);
+            blend(x, y, dark ? 18.0f : 246.0f, dark ? 6.0f : 243.0f, dark ? 11.0f : 255.0f, ink);
+        }
+    // Keep: an ink disc with an acid-green check; pointed at, the disc goes acid green, the check ink.
+    {
+        const float kx = m_keepX, ky = m_keepY, ks = R / 22.0f;
+        auto seg = [](float px, float py, float ax, float ay, float bx, float by) { // distance to a segment
+            const float dx = bx - ax, dy = by - ay, l = std::max(1e-4f, dx * dx + dy * dy);
+            const float h = Clamp01(((px - ax) * dx + (py - ay) * dy) / l);
+            return std::hypot(px - ax - dx * h, py - ay - dy * h);
+        };
+        for (int y = static_cast<int>(ky - R - 3); y <= static_cast<int>(ky + R + 3); ++y)
+            for (int x = static_cast<int>(kx - R - 3); x <= static_cast<int>(kx + R + 3); ++x) {
+                const float px = x + 0.5f - kx, py = y + 0.5f - ky, d = std::sqrt(px * px + py * py);
+                const float disc = Clamp01(R - d + 0.5f);
+                if (disc <= 0)
+                    continue;
+                if (keepHot)
+                    blend(x, y, 166, 230, 0, disc);
+                else
+                    blend(x, y, 18, 6, 11, disc * 0.82f);
+                const float bx = px / ks, by = py / ks;
+                const float check = std::min(seg(bx, by, -9.0f, 0.5f, -3.0f, 7.0f), seg(bx, by, -3.0f, 7.0f, 9.5f, -7.0f)) - 2.6f;
+                const float ink = Clamp01(0.5f - check * ks) * disc;
+                if (keepHot)
+                    blend(x, y, 18, 6, 11, ink);
+                else
+                    blend(x, y, 166, 230, 0, ink);
+            }
+    }
+    m_context->UpdateSubresource(m_photoTex.Get(), 0, nullptr, m_cardShown.data(), m_cardW * 4, 0);
+    if (vr::VROverlay() && m_photo != vr::k_ulOverlayHandleInvalid) { // (handed over again: see DrawBurst)
+        vr::Texture_t tex{ m_photoTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+        vr::VROverlay()->SetOverlayTexture(m_photo, &tex);
+    }
+}
+
+// The photo card: pops out toward you, stays, then fades. Grabbed, it follows the hand; let go
+// gently it stays there (and fades as before); thrown, it flies, spins and bursts.
+void Camera::UpdatePhoto(const Input& in, double now, float dt)
+{
+    for (int h = 0; h < 2; ++h) { // the hands' recent positions (for how fast they let go)
+        Sample& smp = m_trail[h][m_trailAt[h]];
+        for (int i = 0; i < 3; ++i)
+            smp.p[i] = in.hand[h].m[i][3];
+        smp.t = now;
+        m_trailAt[h] = (m_trailAt[h] + 1) % 12;
+    }
+    if (m_burstShown) {
+        const float t = static_cast<float>(now - m_burstAt);
+        if (t > kBurstTime) {
+            vr::VROverlay()->HideOverlay(m_burst);
+            m_burstShown = false;
+        } else {
+            DrawBurst(t);
         }
     }
-    return framing;
+    if (!m_photoShown) {
+        for (int h = 0; h < 2; ++h)
+            m_gripReady[h] = in.grip[h] < 0.35f; // (the frame gesture's squeeze doesn't count as a fresh one)
+        return;
+    }
+    const float t = static_cast<float>(now - m_photoAt);
+    if (m_keeping) { // Keep: shrinks, rises a little and fades (0.35 s)
+        const float k = Clamp01(static_cast<float>(now - m_keepAt) / 0.35f), e = k * k;
+        if (k >= 1) {
+            vr::VROverlay()->HideOverlay(m_photo);
+            m_photoShown = m_keeping = false;
+            return;
+        }
+        vr::HmdMatrix34_t pose = m_photoPose;
+        pose.m[1][3] += 0.08f * e;
+        vr::VROverlay()->SetOverlayWidthInMeters(m_photo, m_photoW * (1.0f - 0.65f * e));
+        vr::VROverlay()->SetOverlayTransformAbsolute(m_photo, vr::TrackingUniverseStanding, &pose);
+        vr::VROverlay()->SetOverlayAlpha(m_photo, 1.0f - k);
+        return;
+    }
+    if (m_flying) { // in the air: falls, spins, then bursts
+        const float g = 9.8f;
+        m_vel[1] -= g * dt;
+        const float was[3] = { m_photoPose.m[0][3], m_photoPose.m[1][3], m_photoPose.m[2][3] };
+        for (int i = 0; i < 3; ++i)
+            m_photoPose.m[i][3] += m_vel[i] * dt;
+        const float floorY = 0.0f; // (standing universe: the floor)
+        if (m_photoPose.m[1][3] <= floorY && m_vel[1] < 0) { // landed: burst exactly where it touched
+            const float drop = was[1] - m_photoPose.m[1][3];
+            const float f = drop > 1e-5f ? std::clamp((was[1] - floorY) / drop, 0.0f, 1.0f) : 1.0f;
+            for (int i = 0; i < 3; ++i)
+                m_photoPose.m[i][3] = was[i] + (m_photoPose.m[i][3] - was[i]) * f;
+            m_photoPose.m[1][3] = floorY;
+            m_impact = true;
+            StartBurst(in, now);
+            return;
+        }
+        const float len = std::sqrt(m_spin[0] * m_spin[0] + m_spin[1] * m_spin[1] + m_spin[2] * m_spin[2]);
+        if (len > 1e-3f) {
+            const float ax[3] = { m_spin[0] / len, m_spin[1] / len, m_spin[2] / len };
+            vr::HmdMatrix34_t at = m_photoPose;
+            at.m[0][3] = at.m[1][3] = at.m[2][3] = 0;
+            vr::HmdMatrix34_t turned = Mul(Turn(ax, len * dt), at);
+            for (int i = 0; i < 3; ++i)
+                turned.m[i][3] = m_photoPose.m[i][3];
+            m_photoPose = turned;
+        }
+        vr::VROverlay()->SetOverlayTransformAbsolute(m_photo, vr::TrackingUniverseStanding, &m_photoPose);
+        if (now - m_flyStart > kFlyTime) {
+            m_impact = false;
+            StartBurst(in, now);
+        }
+        return;
+    }
+    if (t > kPhotoTime && m_holder < 0 && !m_placed) { // (never grabbed: it fades; once grabbed it stays until put away)
+        vr::VROverlay()->HideOverlay(m_photo);
+        m_photoShown = false;
+        return;
+    }
+    if (t < 0.2f) // (the flash first)
+        return;
+    if (!m_placed && m_holder < 0) { // popping out toward you
+        const float s = Clamp01((t - 0.2f) / 0.35f), ease = 1 - (1 - s) * (1 - s) * (1 - s);
+        const float margin = 0.035f * 2;
+        m_photoPose = CenterPose(m_photoHead, m_photoRect, 0.08f * ease, -0.06f * ease);
+        m_photoW = (m_photoRect.x1 - m_photoRect.x0) * m_photoRect.depth * (1.0f + margin);
+        m_photoH = m_cardW > 0 ? m_photoW * m_cardH / m_cardW : m_photoW;
+        PlaceOn(m_photo, m_photoHead, m_photoRect, 0.08f * ease, -0.06f * ease, margin);
+    }
+
+    // Each laser on the photo: where (the photo's own metres, x right, y up), and so where on its
+    // picture (card pixels). Shows the pointer dot.
+    bool hit[2] = {};
+    float hx[2] = {}, hy[2] = {};
+    if (t >= 0.5f && m_cardW > 0) {
+        const vr::HmdMatrix34_t L = Inverse(m_photoPose);
+        for (int h = 0; h < 2; ++h) {
+            if (!in.laserOk[h])
+                continue;
+            const vr::HmdMatrix34_t& T = in.laser[h];
+            float o[3], d[3]; // the ray in the photo's own coordinates
+            for (int r = 0; r < 3; ++r) {
+                o[r] = L.m[r][0] * T.m[0][3] + L.m[r][1] * T.m[1][3] + L.m[r][2] * T.m[2][3] + L.m[r][3];
+                d[r] = -(L.m[r][0] * T.m[0][2] + L.m[r][1] * T.m[1][2] + L.m[r][2] * T.m[2][2]);
+            }
+            if (!(o[2] > -0.03f && d[2] < -0.05f))
+                continue;
+            const float k = -o[2] / d[2];
+            hx[h] = o[0] + d[0] * k, hy[h] = o[1] + d[1] * k;
+            hit[h] = std::fabs(hx[h]) < m_photoW * 0.5f && std::fabs(hy[h]) < m_photoH * 0.5f;
+            if (hit[h]) {
+                const vr::HmdMatrix34_t at = { { { 1, 0, 0, hx[h] }, { 0, 1, 0, hy[h] }, { 0, 0, 1, 0.004f } } };
+                m_dotPose[h] = Mul(m_photoPose, at);
+                m_dotWanted[h] = true;
+            }
+        }
+    }
+
+    // Grab: a squeeze of a grip (started from a let-go grip, however fast) with the controller at
+    // the photo (within 12 cm of its edges, 18 cm of its face) or its laser on it. The free hand
+    // can take it from the one holding it (swapping hands).
+    for (int h = 0; h < 2; ++h) {
+        if (in.grip[h] < 0.35f)
+            m_gripReady[h] = true;
+        if (h == m_holder || !in.valid[h] || !m_gripReady[h] || in.grip[h] <= 0.6f)
+            continue;
+        m_gripReady[h] = false; // (one try per squeeze)
+        const vr::HmdMatrix34_t local = Mul(Inverse(m_photoPose), in.hand[h]);
+        const float x = local.m[0][3], y = local.m[1][3], z = local.m[2][3];
+        const bool reach = std::fabs(x) < m_photoW * 0.5f + 0.12f && std::fabs(y) < m_photoH * 0.5f + 0.12f && std::fabs(z) < 0.18f;
+        if (reach || hit[h]) {
+            const bool swap = m_holder >= 0;
+            m_holder = h;
+            m_grabOffset = Mul(Inverse(in.hand[h]), m_photoPose); // (where it is now: no jump)
+            m_placed = true;
+            Buzz(h);
+            Log("photo: %s (%s hand)", swap ? "taken over by the other hand" : "grabbed", h ? "right" : "left");
+            break;
+        }
+    }
+    // The buttons: either hand's laser on one, trigger pulled. Keep puts it away at once; Delete
+    // takes two pulls (within 3 s).
+    bool pointed = false, keepPointed = false;
+    m_dotHot[0] = m_dotHot[1] = false;
+    for (int h = 0; h < 2; ++h) {
+        const bool pulled = in.trigger[h] > 0.7f && m_triggerWas[h] < 0.3f;
+        m_triggerWas[h] = in.trigger[h];
+        if (!hit[h])
+            continue;
+        const float u = (hx[h] / m_photoW + 0.5f) * m_cardW, v = (0.5f - hy[h] / m_photoH) * m_cardH;
+        const bool onKeep = std::hypot(u - m_keepX, v - m_keepY) <= m_buttonR * 1.3f;
+        if (!onKeep && std::hypot(u - m_buttonX, v - m_buttonY) > m_buttonR * 1.3f)
+            continue;
+        (onKeep ? keepPointed : pointed) = true;
+        m_dotHot[h] = true;
+        Hold(h, 2); // (games don't get this trigger while it's on a button)
+        if (!pulled)
+            continue;
+        Buzz(h);
+        if (onKeep) {
+            Log("photo: Keep pressed (put away)");
+            m_holder = -1;
+            m_keeping = true;
+            m_keepAt = now;
+            m_deleteArmedUntil = 0;
+            DrawCard(0);
+            return;
+        }
+        if (now < m_deleteArmedUntil) {
+            Log("photo: Delete pressed");
+            DeleteSaved();
+            m_holder = -1;
+            m_vel[0] = m_vel[1] = m_vel[2] = 0;
+            StartBurst(in, now);
+            return;
+        }
+        m_deleteArmedUntil = now + 3.0;
+    }
+    const bool armed = now < m_deleteArmedUntil;
+    if (pointed || keepPointed || armed)
+        m_photoAt = std::max(m_photoAt, now - 0.6);
+    DrawCard((armed ? 2 : 0) + (pointed ? 1 : 0) + (keepPointed ? 4 : 0));
+
+    if (m_holder >= 0) {
+        const int h = m_holder;
+        Hold(h, 4); // (games don't get this grip while it holds the photo)
+        m_photoAt = now - 0.6; // (no fading while held: let go, it has its time again)
+        if (in.valid[h] && in.grip[h] > 0.35f) {
+            m_photoPose = Mul(in.hand[h], m_grabOffset);
+        } else { // let go: how fast was the hand going (over the last ~80 ms)?
+            m_holder = -1;
+            const Sample& last = m_trail[h][(m_trailAt[h] + 11) % 12];
+            const Sample* old = &last;
+            for (int k = 2; k <= 12; ++k) {
+                const Sample& c = m_trail[h][(m_trailAt[h] + 12 - k) % 12];
+                if (c.t <= 0 || last.t - c.t > 0.09)
+                    break;
+                old = &c;
+            }
+            const float span = static_cast<float>(last.t - old->t);
+            float v[3] = {};
+            if (span > 0.02f)
+                for (int i = 0; i < 3; ++i)
+                    v[i] = (last.p[i] - old->p[i]) / span;
+            const float speed = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (speed > kThrowSpeed) {
+                m_flying = true;
+                m_flyStart = now;
+                for (int i = 0; i < 3; ++i)
+                    m_vel[i] = v[i] * 1.6f;
+                // Tumbles end over end (about the axis across the throw), faster for a harder throw.
+                const float up[3] = { 0, 1, 0 };
+                float ax[3] = { v[1] * up[2] - v[2] * up[1], v[2] * up[0] - v[0] * up[2], v[0] * up[1] - v[1] * up[0] };
+                const float al = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+                const float rate = std::min(18.0f, 5.0f + speed * 3.0f);
+                for (int i = 0; i < 3; ++i)
+                    m_spin[i] = al > 1e-3f ? ax[i] / al * rate : (i == 0 ? rate : 0.0f);
+                Log("photo: thrown at %.1f m/s (put away)", speed);
+            }
+        }
+        vr::VROverlay()->SetOverlayTransformAbsolute(m_photo, vr::TrackingUniverseStanding, &m_photoPose);
+    }
+    vr::VROverlay()->SetOverlayAlpha(m_photo, m_placed || t < kPhotoTime - 0.7f ? 1.0f : (kPhotoTime - t) / 0.7f);
+    vr::VROverlay()->ShowOverlay(m_photo);
+}
+
+// The Delete button: that picture goes to the Recycle Bin (now, or as soon as it's saved).
+void Camera::DeleteSaved()
+{
+    m_message = "deleted";
+    if (!m_saved)
+        return;
+    std::lock_guard<std::mutex> g(m_saved->lock);
+    if (!m_saved->done) {
+        m_saved->discard = true;
+        return;
+    }
+    if (!m_saved->file.empty())
+        Log("photo: deleted, %s", RecycleFile(m_saved->file) ? "in the Recycle Bin" : "couldn't move it to the Recycle Bin");
+    m_saved->file.clear();
+}
+
+// The pointer dot's two looks (64 px): a faint disc with a ring and a white middle, pink; on a
+// button periwinkle with a bigger middle (like the cards' pointer).
+void Camera::MakeDots()
+{
+    if (!m_device)
+        return;
+    const int S = 64;
+    for (int k = 0; k < 2; ++k) {
+        std::vector<uint32_t> px(static_cast<size_t>(S) * S, 0);
+        const float cr = k ? 143.0f : 255.0f, cg = k ? 155.0f : 61.0f, cb = k ? 255.0f : 127.0f;
+        const float R = 26.0f, line = 3.5f, mid = k ? 9.0f : 6.5f;
+        for (int y = 0; y < S; ++y)
+            for (int x = 0; x < S; ++x) {
+                const float d = std::hypot(x + 0.5f - S * 0.5f, y + 0.5f - S * 0.5f);
+                const float disc = Clamp01(R - d + 0.5f) * 0.22f, ring = Clamp01(line * 0.5f - std::fabs(d - R) + 0.5f) * 0.9f;
+                const float m = Clamp01(mid - d + 0.5f);
+                float a = std::max(disc, ring), r = cr, g = cg, b = cb;
+                if (m > 0) { // the middle: white (or the color on a button)
+                    const float mr = k ? cr : 246, mg = k ? cg : 243, mb = k ? cb : 255;
+                    r = r * (1 - m) + mr * m, g = g * (1 - m) + mg * m, b = b * (1 - m) + mb * m;
+                    a = std::max(a, m);
+                }
+                px[static_cast<size_t>(y) * S + x] = Pack(r, g, b, a);
+            }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = td.Height = S;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{ px.data(), static_cast<UINT>(S * 4), 0 };
+        m_device->CreateTexture2D(&td, &init, &m_dotTex[k]);
+    }
+}
+
+void Camera::ShowDots()
+{
+    if (!vr::VROverlay())
+        return;
+    for (int h = 0; h < 2; ++h) {
+        if (m_dot[h] == vr::k_ulOverlayHandleInvalid)
+            continue;
+        if (!m_dotWanted[h] || !m_photoShown || m_flying || m_keeping) {
+            if (m_dotShown[h])
+                vr::VROverlay()->HideOverlay(m_dot[h]);
+            m_dotShown[h] = false;
+            continue;
+        }
+        const int look = m_dotHot[h] ? 1 : 0;
+        if (look != m_dotLook[h] && m_dotTex[look]) {
+            vr::Texture_t tex{ m_dotTex[look].Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+            vr::VROverlay()->SetOverlayTexture(m_dot[h], &tex);
+            m_dotLook[h] = look;
+        }
+        vr::VROverlay()->SetOverlayTransformAbsolute(m_dot[h], vr::TrackingUniverseStanding, &m_dotPose[h]);
+        if (!m_dotShown[h])
+            vr::VROverlay()->ShowOverlay(m_dot[h]);
+        m_dotShown[h] = true;
+    }
+}
+
+// The burst: the photo breaks into pieces that fly apart tumbling, with a flash and sparks, on an
+// overlay facing you where it was.
+void Camera::StartBurst(const Input& in, double now)
+{
+    m_flying = false;
+    m_photoShown = false;
+    if (vr::VROverlay())
+        vr::VROverlay()->HideOverlay(m_photo);
+    if ((m_burst == vr::k_ulOverlayHandleInvalid && vr::VROverlay()) || !m_burstTex)
+        return;
+    // Facing the head, upright.
+    const float p[3] = { m_photoPose.m[0][3], m_photoPose.m[1][3], m_photoPose.m[2][3] };
+    float z[3] = { in.head.m[0][3] - p[0], in.head.m[1][3] - p[1], in.head.m[2][3] - p[2] };
+    float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+    if (zl < 1e-3f)
+        z[0] = 0, z[1] = 0, z[2] = 1, zl = 1;
+    for (float& c : z)
+        c /= zl;
+    float x[3] = { z[2], 0, -z[0] }; // up x z
+    const float xl = std::max(1e-3f, std::sqrt(x[0] * x[0] + x[2] * x[2]));
+    x[0] /= xl, x[2] /= xl;
+    const float y[3] = { z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0] };
+    m_burstPose = { { { x[0], y[0], z[0], p[0] }, { x[1], y[1], z[1], p[1] }, { x[2], y[2], z[2], p[2] } } };
+    m_burstSize = std::clamp(m_photoW * 6.5f, 1.7f, 4.0f);
+    m_burstAt = now;
+    // Its pieces: the photo cut into a grid, each flying out from the middle (and a little on
+    // along the throw), tumbling.
+    if (m_impact) // (hit the floor: it stops there, the pieces kick up off it)
+        m_vel[1] = 0;
+    const float vx = m_vel[0] * x[0] + m_vel[1] * x[1] + m_vel[2] * x[2], vy = m_vel[0] * y[0] + m_vel[1] * y[1] + m_vel[2] * y[2];
+    uint32_t seed = static_cast<uint32_t>(now * 1000.0);
+    const int cols = 7, rows = std::clamp(static_cast<int>(7.0f * m_photoH / std::max(0.01f, m_photoW) + 0.5f), 4, 10);
+    const float pw = m_photoW / cols, ph = m_photoH / rows;
+    m_pieces.clear();
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) {
+            Piece pc;
+            pc.x = (c + 0.5f) * pw - m_photoW * 0.5f;
+            pc.y = m_photoH * 0.5f - (r + 0.5f) * ph;
+            const float d = std::max(0.02f, std::sqrt(pc.x * pc.x + pc.y * pc.y));
+            const float out = 0.45f + 0.55f * (0.5f + 0.5f * Noise(seed));
+            pc.vx = pc.x / d * out + Noise(seed) * 0.2f + vx * 0.1f;
+            pc.vy = m_impact ? std::abs(pc.y) / d * out * 0.8f + 0.9f + Noise(seed) * 0.3f
+                             : pc.y / d * out + Noise(seed) * 0.2f + vy * 0.1f + 0.35f;
+            pc.angle = Noise(seed) * 0.3f;
+            pc.spin = Noise(seed) * 9.0f;
+            pc.size = std::max(pw, ph);
+            pc.u0 = c * m_cardW / cols, pc.u1 = (c + 1) * m_cardW / cols;
+            pc.v0 = r * m_cardH / rows, pc.v1 = (r + 1) * m_cardH / rows;
+            m_pieces.push_back(pc);
+        }
+    m_sparks.clear();
+    // The starburst: a coral one with a pale blue one inside, each spike its own length and width.
+    m_starSeed = seed;
+    m_starBoil = -1;
+    m_stars[0].r = 255, m_stars[0].g = 106, m_stars[0].b = 77;  // coral
+    m_stars[1].r = 196, m_stars[1].g = 222, m_stars[1].b = 240; // pale blue
+    m_stars[2].r = 166, m_stars[2].g = 230, m_stars[2].b = 0;   // acid green
+    m_starSize = m_burstSize * 0.31f;
+    m_stars[1].scale.clear(); // (fresh spikes for every burst)
+    m_stars[2].scale.clear();
+    MakeStar(m_stars[0], 15 + static_cast<int>((0.5f + 0.5f * Noise(seed)) * 5), seed, 0.0f);
+    MakeStar(m_stars[1], 0, seed, 0.0f);
+    MakeStar(m_stars[2], 0, seed, 0.0f);
+    // Bright sparks (little diamonds) and speed lines shooting out past the star.
+    const uint32_t sparkColors[4] = { Pack(255, 255, 255, 1), Pack(166, 230, 0, 1), Pack(255, 61, 127, 1), Pack(255, 214, 90, 1) };
+    for (int i = 0; i < 60; ++i) {
+        Spark sp;
+        const float a = 6.2831853f * (0.5f + 0.5f * Noise(seed)), v = m_starSize * (1.6f + 2.6f * (0.5f + 0.5f * Noise(seed)));
+        sp.x = sp.y = 0;
+        sp.vx = std::cos(a) * v, sp.vy = std::sin(a) * v;
+        sp.life = 0.3f + 0.4f * (0.5f + 0.5f * Noise(seed));
+        sp.size = 5.0f + 6.0f * (0.5f + 0.5f * Noise(seed));
+        sp.color = sparkColors[i % 4];
+        m_sparks.push_back(sp);
+    }
+    m_rays.clear();
+    for (int i = 0; i < 18; ++i) {
+        Ray ry;
+        ry.angle = 6.2831853f * (i + 0.5f * Noise(seed)) / 18.0f;
+        ry.speed = m_starSize * (2.4f + 1.6f * (0.5f + 0.5f * Noise(seed)));
+        ry.length = m_starSize * (0.35f + 0.45f * (0.5f + 0.5f * Noise(seed)));
+        ry.width = 2.5f + 3.5f * (0.5f + 0.5f * Noise(seed));
+        ry.color = i % 3 == 0 ? Pack(255, 214, 90, 1) : Pack(255, 255, 255, 1);
+        m_rays.push_back(ry);
+    }
+    if (m_set.sound) {
+        // Quieter the farther from your head it bursts: full volume within 1.2 m, about half at
+        // 2.4 m, never below a quarter.
+        const float dist = std::sqrt((p[0] - in.head.m[0][3]) * (p[0] - in.head.m[0][3]) + (p[1] - in.head.m[1][3]) * (p[1] - in.head.m[1][3]) +
+                                     (p[2] - in.head.m[2][3]) * (p[2] - in.head.m[2][3]));
+        PlayBurst(std::clamp(1.2f / std::max(0.01f, dist), 0.25f, 1.0f));
+    }
+    Buzz(0);
+    Buzz(1);
+    DrawBurst(0.0f);
+    if (vr::VROverlay()) {
+        vr::Texture_t tex{ m_burstTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+        vr::VROverlay()->SetOverlayTexture(m_burst, &tex);
+        vr::VROverlay()->SetOverlayWidthInMeters(m_burst, m_burstSize);
+        vr::VROverlay()->SetOverlayTransformAbsolute(m_burst, vr::TrackingUniverseStanding, &m_burstPose);
+        vr::VROverlay()->SetOverlaySortOrder(m_burst, 2);
+        vr::VROverlay()->ShowOverlay(m_burst);
+    }
+    m_burstShown = true;
+}
+
+// A starburst outline: spikes round the circle at uneven angles, each tip its own length (some
+// long, some stubby) and each notch between them its own depth; then its radius for every angle.
+// `wobble` > 0 nudges the existing spikes a little instead (the hand-drawn "boil").
+void Camera::MakeStar(Star& st, int spikes, uint32_t& seed, float wobble)
+{
+    auto rnd = [&] { return 0.5f + 0.5f * Noise(seed); }; // 0..1
+    const int layer = static_cast<int>(&st - m_stars);
+    if (layer > 0) { // an inner layer: the one around it, pulled in along each spike by its own amount
+        const Star& out = m_stars[layer - 1];
+        if (st.scale.size() != out.rad.size()) {
+            st.scale.clear();
+            for (size_t i = 0; i < out.rad.size(); ++i) // (tips at even places, notches at odd)
+                st.scale.push_back(i % 2 == 0 ? (layer == 1 ? 0.52f + 0.2f * rnd() : 0.42f + 0.18f * rnd()) : (layer == 1 ? 0.7f : 0.6f));
+        } else if (wobble > 0) {
+            for (size_t i = 0; i < st.scale.size(); i += 2)
+                st.scale[i] = std::clamp(st.scale[i] * (1.0f + (rnd() - 0.5f) * wobble), 0.35f, 0.8f);
+        }
+        st.ang = out.ang;
+        st.rad.resize(out.rad.size());
+        for (size_t i = 0; i < out.rad.size(); ++i)
+            st.rad[i] = out.rad[i] * st.scale[i];
+        StarTable(st);
+        return;
+    }
+    if (wobble <= 0 || st.ang.empty()) {
+        st.ang.clear();
+        st.rad.clear();
+        const float step = 6.2831853f / spikes, start = rnd() * step;
+        for (int i = 0; i < spikes; ++i) {
+            const float tipAt = start + i * step + (rnd() - 0.5f) * step * 0.5f;
+            const float len = rnd() < 0.3f ? 0.45f + 0.2f * rnd() : 0.72f + 0.28f * rnd(); // a few short ones
+            st.ang.push_back(tipAt);
+            st.rad.push_back(len);
+            st.ang.push_back(tipAt + step * (0.35f + 0.3f * rnd())); // the notch after it
+            st.rad.push_back(0.24f + 0.16f * rnd());
+        }
+    } else {
+        for (size_t i = 0; i < st.rad.size(); ++i)
+            st.rad[i] = std::clamp(st.rad[i] * (1.0f + (rnd() - 0.5f) * wobble), 0.15f, 1.0f);
+    }
+    StarTable(st);
+}
+
+// Radius per angle: along each straight edge between neighbouring points.
+void Camera::StarTable(Star& st)
+{
+    st.table.assign(kStarBins, 0.0f);
+    const size_t n = st.ang.size();
+    for (size_t i = 0; i < n; ++i) {
+        const float a0 = st.ang[i], a1 = st.ang[(i + 1) % n] + (i + 1 == n ? 6.2831853f : 0.0f);
+        const float x0 = std::cos(a0) * st.rad[i], y0 = std::sin(a0) * st.rad[i];
+        const float x1 = std::cos(a1) * st.rad[(i + 1) % n], y1 = std::sin(a1) * st.rad[(i + 1) % n];
+        const int b0 = static_cast<int>(std::floor(a0 / 6.2831853f * kStarBins)), b1 = static_cast<int>(std::ceil(a1 / 6.2831853f * kStarBins));
+        for (int b = b0; b <= b1; ++b) {
+            const float a = (b + 0.5f) / kStarBins * 6.2831853f, dx = std::cos(a), dy = std::sin(a);
+            // where the ray at angle a crosses the edge (x0,y0)-(x1,y1)
+            const float ex = x1 - x0, ey = y1 - y0, den = dx * ey - dy * ex;
+            if (std::fabs(den) < 1e-6f)
+                continue;
+            const float r = (x0 * ey - y0 * ex) / den;
+            const float u = std::fabs(ex) > std::fabs(ey) ? (dx * r - x0) / ex : (dy * r - y0) / ey;
+            if (u < -0.01f || u > 1.01f || r <= 0)
+                continue;
+            st.table[((b % kStarBins) + kStarBins) % kStarBins] = r;
+        }
+    }
+}
+
+void Camera::DrawBurst(float t)
+{
+    const int N = kBurstSize;
+    const float ppm = N / m_burstSize, half = N * 0.5f;
+    std::fill(m_burstAcc.begin(), m_burstAcc.end(), 0.0f);
+    auto over = [&](int px, int py, float r, float g, float b, float a) { // premultiplied "over"
+        if (px < 0 || py < 0 || px >= N || py >= N || a <= 0)
+            return;
+        float* d = &m_burstAcc[(static_cast<size_t>(py) * N + px) * 4];
+        const float k = 1 - a;
+        d[0] = r * a + d[0] * k, d[1] = g * a + d[1] * k, d[2] = b * a + d[2] * k, d[3] = a + d[3] * k;
+    };
+    const float fade = t < kBurstTime * 0.55f ? 1.0f : Clamp01((kBurstTime - t) / (kBurstTime * 0.45f));
+    // The starburst: pops out past full size and settles (0.12 s), holds, then shrinks away; its
+    // spikes shift a little 12 times a second like a hand-drawn cartoon.
+    const int boil = static_cast<int>(t * 12.0f);
+    if (boil != m_starBoil) {
+        if (m_starBoil >= 0) {
+            MakeStar(m_stars[0], 0, m_starSeed, 0.14f);
+            MakeStar(m_stars[1], 0, m_starSeed, 0.14f);
+            MakeStar(m_stars[2], 0, m_starSeed, 0.14f);
+        }
+        m_starBoil = boil;
+    }
+    float pop;
+    if (t < 0.06f)
+        pop = 1.3f * (1 - (1 - t / 0.06f) * (1 - t / 0.06f));
+    else if (t < 0.14f)
+        pop = 1.3f - 0.3f * (t - 0.06f) / 0.08f;
+    else if (t < kBurstTime * 0.5f)
+        pop = 1.0f;
+    else
+        pop = 1.0f - Clamp01((t - kBurstTime * 0.5f) / (kBurstTime * 0.45f));
+    const float px0 = half; // (the middle, in pixels)
+    // A white shockwave ring racing out and thinning (first 0.3 s).
+    if (t < 0.3f) {
+        const float s = t / 0.3f, rad = m_starSize * ppm * (0.5f + 0.98f * (1 - (1 - s) * (1 - s))), th = 14.0f * (1 - s) + 2.0f;
+        const int r0 = std::min(static_cast<int>(rad + th) + 2, static_cast<int>(half));
+        for (int j = -r0; j < r0; ++j)
+            for (int i = -r0; i < r0; ++i) {
+                const float d = std::sqrt((i + 0.5f) * (i + 0.5f) + (j + 0.5f) * (j + 0.5f));
+                const float a = Clamp01(th * 0.5f - std::fabs(d - rad) + 0.5f) * (1 - s);
+                if (a > 0)
+                    over(static_cast<int>(px0) + i, static_cast<int>(px0) + j, 255, 255, 255, a);
+            }
+    }
+    // Speed lines: thin streaks shooting out past the star (first 0.35 s).
+    for (const Ray& ry : m_rays) {
+        const float s = t / 0.35f;
+        if (s >= 1)
+            continue;
+        const float r1 = (m_starSize * 0.7f + ry.speed * t) * ppm, r0 = std::max(m_starSize * 0.5f * ppm, r1 - ry.length * ppm * (1 - 0.5f * s));
+        const float ca = std::cos(ry.angle), sa = std::sin(ry.angle);
+        const float cr = static_cast<float>(ry.color & 0xff), cg = static_cast<float>(ry.color >> 8 & 0xff), cb = static_cast<float>(ry.color >> 16 & 0xff);
+        for (float r = r0; r < r1; r += 0.7f) {
+            const float k = (r - r0) / std::max(1.0f, r1 - r0); // thin at the back, full at the front
+            const float w = ry.width * (0.3f + 0.7f * k) * 0.5f;
+            const float x = px0 + ca * r, y = px0 - sa * r;
+            for (int j = static_cast<int>(-w - 1); j <= static_cast<int>(w + 1); ++j)
+                for (int i = static_cast<int>(-w - 1); i <= static_cast<int>(w + 1); ++i) {
+                    const float a = Clamp01(w - std::hypot(static_cast<float>(i), static_cast<float>(j)) + 0.5f) * (1 - s);
+                    if (a > 0)
+                        over(static_cast<int>(x) + i, static_cast<int>(y) + j, cr, cg, cb, a * 0.6f);
+                }
+        }
+    }
+    const bool impact = t < 0.05f; // the first frames: the whole star flashes white
+    for (const Star& st : m_stars) {
+        if (st.table.empty() || pop <= 0.01f)
+            continue;
+        const float R = m_starSize * pop * ppm; // pixels (inner layers' radii are already smaller)
+        const int r0 = std::min(static_cast<int>(R) + 2, static_cast<int>(half));
+        for (int j = -r0; j < r0; ++j)
+            for (int i = -r0; i < r0; ++i) {
+                const float x = i + 0.5f, y = -(j + 0.5f), d = std::sqrt(x * x + y * y);
+                if (d > R + 1)
+                    continue;
+                float a = std::atan2(y, x);
+                if (a < 0)
+                    a += 6.2831853f;
+                const float edge = st.table[std::min(kStarBins - 1, static_cast<int>(a / 6.2831853f * kStarBins))] * R;
+                const float cover = Clamp01(edge - d + 0.5f);
+                if (cover > 0) {
+                    if (impact)
+                        over(static_cast<int>(half) + i, static_cast<int>(half) + j, 255, 255, 255, cover);
+                    else
+                        over(static_cast<int>(half) + i, static_cast<int>(half) + j, st.r, st.g, st.b, cover);
+                }
+            }
+    }
+    // The pieces: each a little square of the photo, turned, moving out and falling.
+    for (const Piece& pc : m_pieces) {
+        const float cx = pc.x + pc.vx * t, cy = pc.y + pc.vy * t - 1.6f * t * t, ang = pc.angle + pc.spin * t;
+        const float ca = std::cos(ang), sa = std::sin(ang);
+        const float shrink = 1.0f - 0.35f * Clamp01(t / kBurstTime);
+        const float hw = (pc.u1 - pc.u0) / static_cast<float>(m_cardW) * m_photoW * 0.5f * shrink;
+        const float hh = (pc.v1 - pc.v0) / static_cast<float>(m_cardH) * m_photoH * 0.5f * shrink;
+        const float ext = (std::fabs(ca) * hw + std::fabs(sa) * hh) * ppm + 1, eyt = (std::fabs(sa) * hw + std::fabs(ca) * hh) * ppm + 1;
+        const float pcx = half + cx * ppm, pcy = half - cy * ppm;
+        for (int py = static_cast<int>(pcy - eyt); py <= static_cast<int>(pcy + eyt); ++py)
+            for (int px = static_cast<int>(pcx - ext); px <= static_cast<int>(pcx + ext); ++px) {
+                const float dx = (px + 0.5f - pcx) / ppm, dy = -(py + 0.5f - pcy) / ppm; // metres, y up
+                const float lx = ca * dx + sa * dy, ly = -sa * dx + ca * dy;           // into the piece
+                if (std::fabs(lx) > hw || std::fabs(ly) > hh)
+                    continue;
+                const int u = std::clamp(pc.u0 + static_cast<int>((lx / hw * 0.5f + 0.5f) * (pc.u1 - pc.u0)), 0, m_cardW - 1);
+                const int v = std::clamp(pc.v0 + static_cast<int>((0.5f - ly / hh * 0.5f) * (pc.v1 - pc.v0)), 0, m_cardH - 1);
+                const uint32_t c = m_card[static_cast<size_t>(v) * m_cardW + u];
+                over(px, py, static_cast<float>(c & 0xff), static_cast<float>(c >> 8 & 0xff), static_cast<float>(c >> 16 & 0xff), fade);
+            }
+    }
+    // Sparks: short bright streaks.
+    for (const Spark& sp : m_sparks) {
+        if (t > sp.life)
+            continue;
+        const float a = 1 - t / sp.life;
+        const float r = static_cast<float>(sp.color & 0xff), g = static_cast<float>(sp.color >> 8 & 0xff), b = static_cast<float>(sp.color >> 16 & 0xff);
+        for (int k = 5; k >= 0; --k) { // a short trail, then the diamond itself (slowing down as it goes)
+            const float tt = std::max(0.0f, t - k * 0.014f), slow = tt * (1 - 0.45f * tt / std::max(0.01f, sp.life));
+            const float x = sp.vx * slow, y = sp.vy * slow - 0.8f * tt * tt;
+            const int px = static_cast<int>(half + x * ppm), py = static_cast<int>(half - y * ppm);
+            const float size = k == 0 ? sp.size * (0.6f + 0.4f * a) : 1.6f;
+            const float aa = k == 0 ? a : a * 0.5f * (1 - k / 6.0f);
+            const int r0 = static_cast<int>(size) + 1;
+            for (int j = -r0; j <= r0; ++j)
+                for (int i = -r0; i <= r0; ++i) {
+                    const float dd = std::fabs(static_cast<float>(i)) + std::fabs(static_cast<float>(j)); // diamond
+                    const float c = Clamp01(size - dd + 0.5f);
+                    if (c > 0)
+                        over(px + i, py + j, r, g, b, aa * c);
+                }
+        }
+    }
+    for (size_t i = 0; i < m_burstPixels.size(); ++i) {
+        const float* d = &m_burstAcc[i * 4];
+        m_burstPixels[i] = d[3] > 0.001f ? Pack(d[0] / d[3], d[1] / d[3], d[2] / d[3], d[3]) : 0;
+    }
+    m_context->UpdateSubresource(m_burstTex.Get(), 0, nullptr, m_burstPixels.data(), N * 4, 0);
+    // (SteamVR takes its copy when it's handed the texture, not when we draw into it: hand it over
+    // after every redraw, or it keeps showing the first frame)
+    if (vr::VROverlay() && m_burst != vr::k_ulOverlayHandleInvalid) {
+        vr::Texture_t tex{ m_burstTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+        vr::VROverlay()->SetOverlayTexture(m_burst, &tex);
+    }
+}
+
+bool Camera::TestRender(const fs::path& dir)
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)))
+        return false;
+    m_device = device.Get();
+    m_context = context.Get();
+    D3D11_TEXTURE2D_DESC bd{};
+    bd.Width = bd.Height = kBurstSize;
+    bd.MipLevels = bd.ArraySize = 1;
+    bd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    bd.SampleDesc.Count = 1;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    device->CreateTexture2D(&bd, nullptr, &m_burstTex);
+    m_burstPixels.assign(static_cast<size_t>(kBurstSize) * kBurstSize, 0);
+    m_burstAcc.assign(static_cast<size_t>(kBurstSize) * kBurstSize * 4, 0.0f);
+    // A made-up photo: a blue sky over a purple floor with a pink sun.
+    const int w = 900, h = 640;
+    std::vector<uint32_t> px(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const float fy = static_cast<float>(y) / h;
+            const bool sun = std::hypot(x - w * 0.62f, y - h * 0.42f) < h * 0.16f;
+            px[static_cast<size_t>(y) * w + x] = sun ? Pack(255, 61, 127, 1) : fy < 0.6f ? Pack(30 + 60 * fy, 60 + 120 * fy, 200, 1) : Pack(70, 40, 110 + 60 * (fy - 0.6f), 1);
+        }
+    ShowPhoto(px, w, h);
+    bool ok = true;
+    const char* names[] = { "card_plain", "card_delete_hot", "card_delete_armed", "card_delete_armed_hot", "card_keep_hot" };
+    const int states[] = { 0, 1, 2, 3, 4 };
+    for (int i = 0; i < 5; ++i) {
+        DrawCard(states[i]);
+        const std::string png = EncodePng(m_cardShown, m_cardW, m_cardH);
+        std::ofstream f(dir / (std::string(names[i]) + ".png"), std::ios::binary);
+        f.write(png.data(), static_cast<std::streamsize>(png.size()));
+        ok = ok && f.good();
+    }
+    // The burst, thrown to the right, seen from 0.6 m away.
+    m_photoW = 0.32f;
+    m_photoH = m_photoW * m_cardH / m_cardW;
+    m_photoPose = { { { 1, 0, 0, 0 }, { 0, 1, 0, 1.5f }, { 0, 0, 1, -0.6f } } };
+    m_vel[0] = 2.0f, m_vel[1] = 0.5f, m_vel[2] = -1.0f;
+    Input in;
+    in.head = { { { 1, 0, 0, 0 }, { 0, 1, 0, 1.6f }, { 0, 0, 1, 0 } } };
+    m_set.sound = false;
+    StartBurst(in, 100.0);
+    const float times[] = { 0.02f, 0.06f, 0.12f, 0.22f, 0.4f, 0.65f };
+    for (float t : times) {
+        DrawBurst(t);
+        std::vector<uint32_t> shown(m_burstPixels.size());
+        for (size_t i = 0; i < shown.size(); ++i) { // over a dark background, to look at
+            const uint32_t c = m_burstPixels[i];
+            const float a = (c >> 24) / 255.0f;
+            shown[i] = Pack(30 * (1 - a) + (c & 0xff) * a, 28 * (1 - a) + (c >> 8 & 0xff) * a, 45 * (1 - a) + (c >> 16 & 0xff) * a, 1);
+        }
+        char name[48];
+        snprintf(name, sizeof(name), "burst_%03d.png", static_cast<int>(t * 100));
+        const std::string png = EncodePng(shown, kBurstSize, kBurstSize);
+        std::ofstream f(dir / name, std::ios::binary);
+        f.write(png.data(), static_cast<std::streamsize>(png.size()));
+        ok = ok && f.good();
+    }
+    m_device = nullptr;
+    m_context = nullptr;
+    return ok;
 }
 
 } // namespace photo

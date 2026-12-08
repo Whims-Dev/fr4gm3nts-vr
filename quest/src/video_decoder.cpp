@@ -1,5 +1,7 @@
 #include "video_decoder.h"
 
+#include <unistd.h>
+
 #include "common.h"
 
 #include <media/NdkMediaFormat.h>
@@ -254,29 +256,48 @@ void VideoDecoder::ThreadMain()
     }
 }
 
+void VideoDecoder::SetDrawFence(int fd)
+{
+    if (m_drawFence >= 0)
+        close(m_drawFence);
+    m_drawFence = fd;
+}
+
 bool VideoDecoder::AcquireLatest(Image* out)
 {
     if (!m_reader)
         return false;
     AImage* image = nullptr;
-    if (AImageReader_acquireLatestImage(m_reader, &image) != AMEDIA_OK || !image)
+    int acquireFence = -1;
+    if (m_fences) {
+        if (AImageReader_acquireLatestImageAsync(m_reader, &image, &acquireFence) != AMEDIA_OK || !image)
+            return false;
+    } else if (AImageReader_acquireLatestImage(m_reader, &image) != AMEDIA_OK || !image) {
         return false;
+    }
 
     AHardwareBuffer* buffer = nullptr;
     int64_t timestampNs = 0;
     AImage_getHardwareBuffer(image, &buffer);
     AImage_getTimestamp(image, &timestampNs);
     if (!buffer) {
+        if (acquireFence >= 0)
+            close(acquireFence);
         AImage_delete(image);
         return false;
     }
 
-    // Hand back pictures only once two newer ones have followed (see m_heldImages).
+    // Hand back older pictures (see m_heldImages): at once, or with fences, once the GPU has
+    // finished the last frame drawn (the last one that could have read them).
     m_heldImages.push_back(image);
-    while (m_heldImages.size() > 3) {
-        AImage_delete(m_heldImages.front());
+    while (static_cast<int>(m_heldImages.size()) > m_hold) {
+        if (m_fences && m_drawFence >= 0)
+            AImage_deleteAsync(m_heldImages.front(), dup(m_drawFence));
+        else
+            AImage_delete(m_heldImages.front());
         m_heldImages.pop_front();
     }
+    out->acquireFence = acquireFence;
 
     out->buffer = buffer;
     out->frameIndex = static_cast<uint32_t>(timestampNs / 1000); // pts (= frame index) in microseconds

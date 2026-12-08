@@ -218,8 +218,10 @@ void SetMediaArt(ID3D11Device* device, Ui& ui, const std::shared_ptr<const media
 // Thumbnails (thumbs.h) as textures, made on first use and let go when not drawn for a while.
 static ComPtr<ID3D11Device> g_thumbDevice;
 
-ImTextureID ThumbTexture(const std::string& url)
+ImTextureID ThumbTexture(const std::string& url, const media::Picture** picture)
 {
+    if (picture)
+        *picture = nullptr;
     struct Tex { std::shared_ptr<const media::Picture> pic; ComPtr<ID3D11ShaderResourceView> srv; double used = 0; };
     static std::map<std::string, Tex> cache;
     const double now = media::SteadyNow();
@@ -232,8 +234,10 @@ ImTextureID ThumbTexture(const std::string& url)
         t.srv = MakeTexture(g_thumbDevice.Get(), pic->width, pic->height, pic->pixels);
     }
     t.used = now;
+    if (picture)
+        *picture = pic.get();
     for (auto it = cache.begin(); it != cache.end();)
-        it = now - it->second.used > 30.0 ? cache.erase(it) : std::next(it);
+        it = now - it->second.used > (it->first.rfind("big:", 0) == 0 ? 10.0 : 30.0) ? cache.erase(it) : std::next(it);
     return t.srv ? reinterpret_cast<ImTextureID>(t.srv.Get()) : 0;
 }
 

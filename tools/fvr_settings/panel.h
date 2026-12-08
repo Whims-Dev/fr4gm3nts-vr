@@ -91,16 +91,18 @@ constexpr char kStatsKey[] = "fragmentsvr.stats";
 // Cards 1.. are the add-on panel slots (up to kPanelSlots panels open at once); kCardMedia is
 // Now playing (the watch's media block as its own card, with the lyrics).
 constexpr int kPanelSlots = addons::Host::kPanelSlots;
-// kCardSound is the soundboard, kCardFiles the Files card, kCardKeyboard the keyboard (added last: wrist.ini
-// keys are card<index>_...).
-enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound = 2 + kPanelSlots, kCardFiles = 3 + kPanelSlots, kCardKeyboard = 4 + kPanelSlots, kCardCount = 5 + kPanelSlots };
+// kCardSound is the soundboard, kCardFiles the Files card, kCardKeyboard the keyboard, kCardPhoto a
+// photo opened from the Files card's picture grid (added last: wrist.ini keys are card<index>_...).
+enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound = 2 + kPanelSlots, kCardFiles = 3 + kPanelSlots, kCardKeyboard = 4 + kPanelSlots,
+    kCardPhoto = 5 + kPanelSlots, kCardCount = 6 + kPanelSlots };
 // Each card's texture size: all kStatsWidth x kStatsHeight, but the Files card, twice that each way
 // (an Explorer with a side pane and columns; it only floats, never on the wrist).
 // The keyboard is as wide as the Files card and as tall as its keys need.
-constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard ? 2 * kStatsWidth : kStatsWidth; }
-constexpr int CardH(int k) { return k == kCardFiles ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : kStatsHeight; }
+// The photo card is as big as the Files card.
+constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : kStatsWidth; }
+constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : kStatsHeight; }
 // Cards that only float in front of you (never on the wrist) and show even with the watch off.
-constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard; }
+constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
 // The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
 // 5 the Now playing card's button, 6 mic mute, 7 the soundboard card. The Now playing card uses the
@@ -111,13 +113,15 @@ enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWat
 // progress bar (drag along it to move through the sound). kCardTargets sizes CardView::media
 // for both cards.
 enum { kSoundPads = 8, kSoundStop = 8, kSoundVolume = 9, kSoundHear = 10, kSoundEdit = 11, kSoundSeek = 12, kSoundPause = 13, kCardTargets = 14 };
+// The photo card's (CardView::media): previous, next, delete, copy.
+enum { kPhotoPrev = 0, kPhotoNext = 1, kPhotoDelete = 2, kPhotoCopy = 3, kPhotoTargets = 4 };
 constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make way for the next
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
-constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f };
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f };
 constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
-    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard" };
+    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard" };
 constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
@@ -322,6 +326,18 @@ struct Ui
     files::Browser files;
     keys::Keyboard keyboard; // the keyboard card (whoever needs text opens it; RunOverlay shows it)
     bool photoFilesWanted = false; // the Viewfinder card's "Open folder": RunOverlay opens the Files card on the photos
+    // The photo card: the pictures of the folder it was opened from (newest first) and the one shown.
+    // Picking one in the Files card's grid fills it in and sets photoViewWanted (RunOverlay opens the card).
+    struct PhotoView
+    {
+        std::vector<std::filesystem::path> list;
+        int index = 0;
+        double deleteArmedUntil = 0; // Delete was pressed once: a second press before this removes it
+        std::string message;         // "Copied", for a moment
+        double messageAt = -100;
+        const std::filesystem::path* Current() const { return index >= 0 && index < static_cast<int>(list.size()) ? &list[index] : nullptr; }
+    } photoView;
+    bool photoViewWanted = false;
     bool soundFilesWanted = false; // the Audio page's "Add sounds": RunOverlay opens the Files card for the soundboard
     // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
     // stats, the song's progress bar); zero-size when not shown. watchHover/watchPress: which one
@@ -557,7 +573,7 @@ extern ImTextureID g_iconSoundboard, g_iconControllers, g_iconAddons; // render.
 // The media card's cover: a texture for `art` in ui.texArt (null clears it).
 void SetMediaArt(ID3D11Device* device, Ui& ui, const std::shared_ptr<const media::Art>& art);
 // A web picture (thumbs.h) as a texture, 0 until it has arrived.
-ImTextureID ThumbTexture(const std::string& url);
+ImTextureID ThumbTexture(const std::string& url, const media::Picture** picture = nullptr); // picture: its size
 // Tiled images (halftone, static): ImGui's DX11 backend clamps textures, so a draw callback
 // switches to a wrapping sampler for just those quads. TilingReady() is false until RenderTo
 // has run once (then DrawTiled draws nothing rather than a stretched streak).

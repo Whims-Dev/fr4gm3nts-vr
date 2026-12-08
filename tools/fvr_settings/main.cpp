@@ -18,6 +18,7 @@
 // dashboard is closed.
 
 #include "panel.h"
+#include "photo.h"
 
 using namespace panel;
 
@@ -89,6 +90,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         Log("safe names: '../x.lua' %d, 'a.lua' %d, 'a b.lua' %d, 'a.exe' %d", Store::SafeFileName("../x.lua"), Store::SafeFileName("a.lua"),
             Store::SafeFileName("a b.lua"), Store::SafeFileName("a.exe"));
         return 0;
+    }
+    if (const size_t tp = a.find(L"--test-photo"); tp != std::wstring::npos) {
+        // --test-photo <folder>: the popped-out photo's buttons and its burst, as PNGs (no SteamVR).
+        std::wstring dir = a.substr(tp + 12);
+        dir.erase(0, dir.find_first_not_of(L" \""));
+        dir.erase(dir.find_last_not_of(L" \"") + 1);
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        photo::Camera cam;
+        return cam.TestRender(dir) ? 0 : 2;
     }
     if (const size_t tb = a.find(L"--test-bundled"); tb != std::wstring::npos) {
         // --test-bundled <bundled folder>: starts the add-on host with that bundled folder (user folder: FVR_ADDONS_DIR) and logs what it did.

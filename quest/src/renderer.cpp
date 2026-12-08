@@ -5,6 +5,7 @@
 #include <GLES2/gl2ext.h>
 
 #include <cstring>
+#include <unistd.h>
 
 namespace fvr {
 
@@ -149,6 +150,11 @@ bool Renderer::Init()
     m_createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
     m_destroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
     m_imageTargetTexture = reinterpret_cast<void (*)(GLenum, void*)>(eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+    m_createSync = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
+    m_destroySync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
+    m_waitSync = reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(eglGetProcAddress("eglWaitSyncKHR"));
+    m_dupFenceFd = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(eglGetProcAddress("eglDupNativeFenceFDANDROID"));
+    LOGI("GPU fences: %s", HasFences() ? "available" : "NOT available");
     if (!m_getNativeClientBuffer || !m_createImage || !m_destroyImage || !m_imageTargetTexture) {
         LOGE("missing EGL image extensions");
         return false;
@@ -245,6 +251,38 @@ bool Renderer::SetVideoBuffer(AHardwareBuffer* buffer)
     m_imageTargetTexture(GL_TEXTURE_EXTERNAL_OES, it->second);
     m_boundBuffer = buffer;
     return true;
+}
+
+int Renderer::MakeDrawFence()
+{
+    if (!HasFences())
+        return -1;
+    const EGLint attribs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, EGL_NO_NATIVE_FENCE_FD_ANDROID, EGL_NONE };
+    EGLSyncKHR sync = m_createSync(m_display, EGL_SYNC_NATIVE_FENCE_ANDROID, attribs);
+    if (sync == EGL_NO_SYNC_KHR)
+        return -1;
+    glFlush(); // (the fence only gets its fd once it's been sent to the GPU)
+    const int fd = m_dupFenceFd(m_display, sync);
+    m_destroySync(m_display, sync);
+    return fd == EGL_NO_NATIVE_FENCE_FD_ANDROID ? -1 : fd;
+}
+
+void Renderer::GpuWait(int fd)
+{
+    if (fd < 0)
+        return;
+    if (!HasFences()) {
+        close(fd);
+        return;
+    }
+    const EGLint attribs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE };
+    EGLSyncKHR sync = m_createSync(m_display, EGL_SYNC_NATIVE_FENCE_ANDROID, attribs); // (takes the fd)
+    if (sync == EGL_NO_SYNC_KHR) {
+        close(fd);
+        return;
+    }
+    m_waitSync(m_display, sync, 0);
+    m_destroySync(m_display, sync);
 }
 
 void Renderer::ForgetTargets()

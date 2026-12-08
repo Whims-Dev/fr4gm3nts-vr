@@ -28,6 +28,7 @@ public:
         uint32_t frameIndex = 0;
         uint64_t trackingTimeUs = 0;
         uint16_t foveaCenter[4] = {}; // how this picture was packed (all 0 = StreamConfig's)
+        int acquireFence = -1;        // with fences on: wait for this before sampling (caller owns it)
     };
 
     // `requestKeyframe` is called when the decoder needs a fresh start.
@@ -43,6 +44,15 @@ public:
     // Render thread: newest decoded picture, if a new one arrived since the last call.
     // The returned buffer stays valid until the next successful call.
     bool AcquireLatest(Image* out);
+
+    // Test switches (2026-12-07, the left-eye seam): how many pictures are kept before one is
+    // handed back to the decoder (default 3), and whether the handoff uses GPU fences: the
+    // newest picture's "finished writing" fence is waited on by the GPU, and old ones go back
+    // with the fence of the last frame drawn (SetDrawFence) instead of at once.
+    void SetHold(int n) { m_hold = n < 1 ? 1 : n > 4 ? 4 : n; }
+    void SetFences(bool on) { m_fences = on; }
+    bool Fences() const { return m_fences; }
+    void SetDrawFence(int fd); // taken over; signals when the last frame's drawing is done
 
 private:
     void ThreadMain();
@@ -62,6 +72,9 @@ private:
     // ones have been on screen for a couple of frames; handing it back at once let the
     // decoder overwrite a picture the GPU was still reading (a torn, color-fringed seam).
     std::deque<AImage*> m_heldImages;
+    int m_hold = 3;
+    bool m_fences = false;
+    int m_drawFence = -1;
 
     std::thread m_thread;
     std::atomic<bool> m_running{ false };

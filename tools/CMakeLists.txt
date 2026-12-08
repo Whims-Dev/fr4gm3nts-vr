@@ -83,6 +83,8 @@ add_custom_command(TARGET fvr_settings POST_BUILD
         ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/icon.png ${FVR_SETTINGS_DIR}/fvr_settings_icon.png
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/logo.png ${FVR_SETTINGS_DIR}/fvr_settings_logo.png
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/fvr_settings/burst.wav ${FVR_SETTINGS_DIR}/fvr_settings_burst.wav
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_SOURCE_DIR}/addons ${FVR_SETTINGS_DIR}/addons)
 

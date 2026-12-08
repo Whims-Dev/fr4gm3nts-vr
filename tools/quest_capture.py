@@ -4,6 +4,7 @@ Asks the running app (over ADB) to save both eye images and its layer info, pull
 them, and writes a side-by-side PNG. Only touches the app's own files folder.
 
     python tools/quest_capture.py            -> recordings/quest_capture_<time>/
+    python tools/quest_capture.py --pull     -> fetch one taken in the headset (test build: both sticks clicked)
 """
 import os
 import shutil
@@ -67,8 +68,13 @@ def main():
     if not adb("shell", "pidof", PKG, check=False).strip():
         print("FragmentsVR isn't running on the headset.")
         return 1
-    adb("shell", "rm", "-f", f"{DEVICE_DIR}/capture_done")
-    adb("shell", "touch", f"{DEVICE_DIR}/capture_request")
+    if "--pull" in sys.argv:  # one taken in the headset (both thumbsticks clicked, test build): just fetch it
+        if "capture_done" not in adb("shell", "ls", DEVICE_DIR, check=False):
+            print("No capture taken in the headset yet.")
+            return 2
+    else:
+        adb("shell", "rm", "-f", f"{DEVICE_DIR}/capture_done")
+        adb("shell", "touch", f"{DEVICE_DIR}/capture_request")
 
     deadline = time.time() + 6
     while time.time() < deadline:
@@ -79,10 +85,28 @@ def main():
         print("The app didn't answer (is the headset being worn? it only renders while awake).")
         return 2
 
+    if "--pull" in sys.argv:  # numbered ones from the controllers (capture_3_eye0.rgba ...): one folder each
+        listing = adb("shell", "ls", DEVICE_DIR, check=False).split()
+        tags = sorted({n[len("capture_"):-len("_eye0.rgba")] for n in listing
+                       if n.startswith("capture_") and n.endswith("_eye0.rgba")})
+        if tags:
+            for tag in tags:
+                sub = os.path.join(out_dir, f"capture_{tag}")
+                os.makedirs(sub, exist_ok=True)
+                for n in ("eye0.rgba", "eye1.rgba", "info.txt"):
+                    adb("pull", f"{DEVICE_DIR}/capture_{tag}_{n}", os.path.join(sub, f"capture_{n}"), check=False)
+                write_eyes(sub)
+            print(f"pulled {len(tags)} numbered captures into {out_dir}")
+            return 0
+
     names = ["capture_eye0.rgba", "capture_eye1.rgba", "capture_info.txt"]
     for n in names:
         adb("pull", f"{DEVICE_DIR}/{n}", os.path.join(out_dir, n), check=False)
+    write_eyes(out_dir)
+    return 0
 
+
+def write_eyes(out_dir):
     halves = []
     for eye in (0, 1):
         p = os.path.join(out_dir, f"capture_eye{eye}.rgba")
@@ -102,7 +126,6 @@ def main():
     info = os.path.join(out_dir, "capture_info.txt")
     if os.path.exists(info):
         print(open(info).read())
-    return 0
 
 
 if __name__ == "__main__":

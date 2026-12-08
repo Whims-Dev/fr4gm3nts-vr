@@ -6,6 +6,13 @@
 // PNG in Pictures\FragmentsVR and copied to the clipboard, with a shutter click, a flash, a buzz
 // in both hands and the photo popping out in front of you for a few seconds.
 //
+// The popped-out photo can be grabbed (squeeze a grip with the controller at it): it stays while
+// held, and let go gently it stays floating where you left it (until thrown, Keep or Delete; one
+// that's never grabbed fades after a few seconds as before). Thrown, it flies off and bursts
+// into pieces (that just puts it away: the picture is kept). Its top corners have two buttons (point,
+// pull the trigger): Keep (top left) puts it away at once, the picture kept; Delete (top right,
+// twice) sends the picture to the Recycle Bin and the photo bursts.
+//
 // RunOverlay calls Update every frame with the controllers and the head (as they'll be shown).
 
 #include <d3d11.h>
@@ -13,6 +20,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -29,6 +38,8 @@ struct Input
     float grip[2] = {}, trigger[2] = {};
     unsigned buttons[2] = {};              // proto::Button* bits (touch sensors)
     bool blocked = false;                  // a hand is holding a card or the watch: no frame
+    bool laserOk[2] = {};                  // each controller's laser (its tip: -Z points), for the photo's button
+    vr::HmdMatrix34_t laser[2]{};
 };
 
 struct Settings
@@ -40,6 +51,7 @@ struct Settings
 
 std::filesystem::path Folder();                     // Pictures\FragmentsVR
 bool CopyFileToClipboard(const std::filesystem::path& file); // a saved photo, as a picture
+bool RecycleFile(const std::filesystem::path& file);         // to the Recycle Bin (can be brought back)
 
 class Camera
 {
@@ -49,9 +61,13 @@ public:
     void Shutdown();
     // Returns true while framing (the outline is up).
     bool Update(const Input& in, double now);
-    std::string TakeMessage(); // "photo" once, after a picture
+    std::string TakeMessage(); // "photo" once after a picture, "deleted" once after its Delete button
     // Something is up or under way (the loop should run smoothly, not idle).
-    bool Busy() const { return m_phase != Phase::Idle || m_finderShown || m_photoShown; }
+    bool Busy() const { return m_phase != Phase::Idle || m_finderShown || m_photoShown || m_burstShown; }
+    bool Holding() const { return m_holder >= 0; } // a hand has the photo (the frame gesture waits)
+    // (testing, no SteamVR) Draws a made-up photo's card in each button state and a few frames of
+    // the burst as PNGs into `dir` (fvr_settings --test-photo <dir>).
+    bool TestRender(const std::filesystem::path& dir);
 
 private:
     struct Rect
@@ -69,11 +85,26 @@ private:
     void PlaceOnHead(vr::VROverlayHandle_t overlay, const Rect& r, float toward, float width);
     bool Capture(const Input& in);
     void ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h);
+    void UpdatePhoto(const Input& in, double now, float dt);
+    void StartBurst(const Input& in, double now);
+    void DrawBurst(float t);
+    void DeleteSaved();
+    void DrawCard(int state); // the photo with its buttons; bits: 1 Delete pointed at, 2 Delete armed, 4 Keep pointed at
 
     ID3D11Device* m_device = nullptr;
     ID3D11DeviceContext* m_context = nullptr;
-    vr::VROverlayHandle_t m_finder = vr::k_ulOverlayHandleInvalid, m_photo = vr::k_ulOverlayHandleInvalid, m_ring = vr::k_ulOverlayHandleInvalid;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_finderTex, m_photoTex, m_ringTex;
+    vr::VROverlayHandle_t m_finder = vr::k_ulOverlayHandleInvalid, m_photo = vr::k_ulOverlayHandleInvalid, m_ring = vr::k_ulOverlayHandleInvalid,
+                          m_burst = vr::k_ulOverlayHandleInvalid;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_finderTex, m_photoTex, m_ringTex, m_burstTex;
+    // Where each laser is on the photo: a pointer dot like the cards' (its own small overlay per
+    // hand; pink, periwinkle on a button). UpdatePhoto says where; ShowDots shows / hides them.
+    vr::VROverlayHandle_t m_dot[2] = { vr::k_ulOverlayHandleInvalid, vr::k_ulOverlayHandleInvalid };
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_dotTex[2]; // [0] plain, [1] on a button
+    bool m_dotWanted[2] = {}, m_dotShown[2] = {}, m_dotHot[2] = {};
+    int m_dotLook[2] = { -1, -1 };
+    vr::HmdMatrix34_t m_dotPose[2]{};
+    void MakeDots();
+    void ShowDots();
     std::vector<uint32_t> m_pixels, m_ringPixels;
     float m_ringDrawn = -1; // progress the ring texture shows
     bool m_ringShown = false;
@@ -89,6 +120,59 @@ private:
     vr::HmdMatrix34_t m_photoHead{};
     std::string m_message;
     Settings m_set;
+
+    // The popped-out photo, once it can be grabbed: where it is (room), its size, and the picture
+    // with its border (for the burst's pieces).
+    vr::HmdMatrix34_t m_photoPose{};
+    float m_photoW = 0, m_photoH = 0;
+    std::vector<uint32_t> m_card, m_cardShown; // without / with the Delete button drawn on
+    int m_cardW = 0, m_cardH = 0;
+    int m_buttonState = -1;            // as last drawn (DrawCard)
+    float m_buttonX = 0, m_buttonY = 0, m_buttonR = 0; // the Delete button, in the card's pixels
+    float m_keepX = 0, m_keepY = 0;                    // the Keep button (same size)
+    bool m_keeping = false;            // Keep pressed: shrinking away
+    double m_keepAt = 0;
+    double m_deleteArmedUntil = 0;
+    float m_triggerWas[2] = { 1, 1 };
+    int m_holder = -1;                 // the hand holding it
+    vr::HmdMatrix34_t m_grabOffset{};  // hand -> photo while held
+    bool m_placed = false;             // grabbed at least once: stays where it was let go
+    bool m_gripReady[2] = {};          // the grip was let go since the last squeeze (a fresh squeeze grabs; the frame's own doesn't)
+    struct Sample { float p[3]; double t; };
+    Sample m_trail[2][12]{};           // recent hand positions, for the throw's speed
+    int m_trailAt[2] = {};
+    bool m_flying = false;
+    bool m_impact = false; // (the last burst was the photo hitting the floor)
+    float m_vel[3] = {}, m_spin[3] = {};
+    double m_flyStart = 0;
+    // The burst: where (room), how big (m), when, and its pieces (in its own plane, metres).
+    bool m_burstShown = false;
+    vr::HmdMatrix34_t m_burstPose{};
+    float m_burstSize = 1.0f;
+    double m_burstAt = 0;
+    struct Piece { float x, y, vx, vy, angle, spin, size; int u0, v0, u1, v1; };
+    struct Spark { float x, y, vx, vy, life, size; uint32_t color; };
+    struct Ray { float angle, speed, length, width; uint32_t color; }; // speed lines shooting out
+    std::vector<Ray> m_rays;
+    std::vector<Piece> m_pieces;
+    std::vector<Spark> m_sparks;
+    // The comic starburst behind the pieces: three nested layers (coral outside, pale blue, green
+    // core) on the same spikes, each inner one the outer star pulled in along every spike by its
+    // own amount (so it always sits inside). Spikes have their own lengths and widths; kept as a
+    // radius per angle (kStarBins steps round), redrawn a little different a few times a second.
+    struct Star { std::vector<float> ang, rad, scale; std::vector<float> table; float r = 0, g = 0, b = 0; };
+    Star m_stars[3];
+    float m_starSize = 0; // the outer star's full radius (m)
+    static void StarTable(Star& st);
+    int m_starBoil = -1;
+    uint32_t m_starSeed = 1;
+    void MakeStar(Star& st, int spikes, uint32_t& seed, float wobble);
+    std::vector<float> m_burstAcc; // premultiplied RGBA while drawing
+    std::vector<uint32_t> m_burstPixels;
+    // The saved file of the photo that's out (the save runs on its own thread): thrown away before
+    // it's saved = recycled as soon as it is.
+    struct Saved { std::mutex lock; std::filesystem::path file; bool done = false, discard = false; };
+    std::shared_ptr<Saved> m_saved;
 };
 
 } // namespace photo

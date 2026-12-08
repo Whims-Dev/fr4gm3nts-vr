@@ -3,6 +3,8 @@
 #include "panel.h"
 #include "thumbs.h"
 
+#include <algorithm>
+
 namespace panel {
 
 // Fake stats for checking layouts without SteamVR (--demo).
@@ -374,6 +376,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         c.floating = g_shotFloating;
     ui.wrist.cards[kCardFiles].floating = true;
     ui.wrist.cards[kCardKeyboard].floating = true;
+    ui.wrist.cards[kCardPhoto].floating = true;
     if (g_shotStats) {
         perf::Stats& s = ui.perf;
         s.valid = true;
@@ -438,6 +441,43 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (const char* sel = std::getenv("FVR_SHOT_YT_SEL"))
             ui.files.SelectResult(std::atoi(sel));
     }
+    if (ui.files.IsOpen() && ui.files.Req().gallery) { // the photos: their thumbnails, and FVR_SHOT_PHOTO_VIEW=<n> opens the n-th on the photo card
+        ui.files.Update();
+        const char* view = std::getenv("FVR_SHOT_PHOTO_VIEW");
+        if (view) {
+            Ui::PhotoView& pv = ui.photoView;
+            for (const files::Item& it : ui.files.Items())
+                if (!it.folder)
+                    pv.list.push_back(it.path);
+            pv.index = std::clamp(std::atoi(view), 0, std::max(0, static_cast<int>(pv.list.size()) - 1));
+            ui.wrist.cards[kCardPhoto].open = !pv.list.empty();
+            if (std::getenv("FVR_SHOT_PHOTO_ARMED"))
+                pv.deleteArmedUntil = media::SteadyNow() + 1000;
+            if (const char* msg = std::getenv("FVR_SHOT_PHOTO_MSG")) {
+                pv.message = msg;
+                pv.messageAt = media::SteadyNow() + 1000;
+            }
+            if (const char* hover = std::getenv("FVR_SHOT_PHOTO_HOVER"))
+                ui.cards[kCardPhoto].mediaHover[1] = std::atoi(hover);
+        }
+        ID3D11RenderTargetView* rtvs[kCardCount] = {};
+        for (int k = 0; k < kCardCount; ++k)
+            rtvs[k] = cardTextures[k].rtv.Get();
+        for (int i = 0; i < 300; ++i) {
+            io.DeltaTime = 1.0f / 60.0f;
+            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, rtvs);
+            bool all = true;
+            int n = 0;
+            for (const files::Item& it : ui.files.Items())
+                if (!it.folder && n++ < 16)
+                    all = all && thumbs::Get("file:" + std::string(reinterpret_cast<const char*>(it.path.u8string().c_str()))) != nullptr;
+            if (const std::filesystem::path* p = view ? ui.photoView.Current() : nullptr)
+                all = all && thumbs::Get("big:" + std::string(reinterpret_cast<const char*>(p->u8string().c_str()))) != nullptr;
+            if (all && i > 5)
+                break;
+            Sleep(50);
+        }
+    }
     for (int i = 0; i < 8; ++i) { // a few frames so layout settles (auto-sized cards take a couple)
         io.DeltaTime = 1.0f / 60.0f;
         if (g_shotHover >= 0 && g_shotHover < 3 && ui.watchButtons[g_shotHover].z > 0) { // --hover: the pointer dot on it too
@@ -446,6 +486,30 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             ui.cursor = ImVec2((b.x + b.z) * 0.5f + 6, (b.y + b.w) * 0.5f + 4);
             ui.cursorDepth = 0.03f;
         }
+        // The Files card's selection rectangle (FVR_SHOT_FILES_RECT="x0,y0,x1,y1", card pixels,
+        // shown mid-drag) and its menu (FVR_SHOT_FILES_MENU="x,y", on the file there;
+        // FVR_SHOT_FILES_MENU_HOVER=<n>: the pointer on its n-th item). Once the list is laid out.
+        if (ui.files.IsOpen())
+            ui.files.Update(); // (lists the folder, like RunOverlay's loop does)
+        if (i == 2 && ui.files.IsOpen()) {
+            float a = 0, b = 0, c = 0, d = 0;
+            if (const char* r = std::getenv("FVR_SHOT_FILES_RECT"); r && sscanf_s(r, "%f,%f,%f,%f", &a, &b, &c, &d) == 4) {
+                ui.files.DragStart(ImVec2(a, b));
+                ui.files.DragMove(ImVec2(c, d));
+            }
+            if (const char* m = std::getenv("FVR_SHOT_FILES_MENU"); m && sscanf_s(m, "%f,%f", &a, &b) == 2) {
+                int row = -1;
+                for (const files::Target& t : ui.files.targets)
+                    if (t.kind == files::Spot::Row && a >= t.rect.x && a <= t.rect.z && b >= t.rect.y && b <= t.rect.w)
+                        row = t.index;
+                ui.files.OpenMenu(ImVec2(a, b), row);
+            }
+        }
+        if (i >= 3)
+            if (const char* mh = std::getenv("FVR_SHOT_FILES_MENU_HOVER"))
+                for (int t = 0; t < static_cast<int>(ui.files.targets.size()); ++t)
+                    if (ui.files.targets[t].kind == files::Spot::Menu && ui.files.targets[t].index == std::atoi(mh))
+                        ui.cards[kCardFiles].mediaHover[1] = t;
         addonHost.Update();
         ID3D11RenderTargetView* rtvs[kCardCount] = {};
         for (int k = 0; k < kCardCount; ++k)
@@ -462,7 +526,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (!ui.wrist.cards[k].open)
             continue;
         std::filesystem::path cardOut = out;
-        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
         ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
     }
     link.Stop();

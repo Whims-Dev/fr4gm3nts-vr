@@ -37,6 +37,14 @@ public:
     // cached framebuffer would otherwise keep drawing into the old, deleted image.
     void ForgetTargets();
 
+    // GPU fences (EGL_ANDROID_native_fence_sync), for handing decoded pictures back and forth
+    // with the decoder. MakeDrawFence: a fence fd that signals once the GPU has done everything
+    // asked of it so far (-1 if unsupported). GpuWait: later GPU work waits for `fd` (taken over;
+    // -1 = nothing to wait for).
+    bool HasFences() const { return m_createSync && m_dupFenceFd && m_waitSync && m_destroySync; }
+    int MakeDrawFence();
+    void GpuWait(int fd);
+
     // Debug capture: reads back what was just drawn into `target` as RGBA8 rows,
     // top row first.
     bool ReadTarget(GLuint target, int width, int height, std::vector<uint8_t>* rgba);
@@ -70,6 +78,10 @@ private:
     PFNEGLCREATEIMAGEKHRPROC m_createImage = nullptr;
     PFNEGLDESTROYIMAGEKHRPROC m_destroyImage = nullptr;
     void (*m_imageTargetTexture)(GLenum, void*) = nullptr; // glEGLImageTargetTexture2DOES
+    PFNEGLCREATESYNCKHRPROC m_createSync = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC m_destroySync = nullptr;
+    PFNEGLWAITSYNCKHRPROC m_waitSync = nullptr;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC m_dupFenceFd = nullptr;
 };
 
 } // namespace fvr

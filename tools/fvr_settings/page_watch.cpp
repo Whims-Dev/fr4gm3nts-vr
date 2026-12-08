@@ -170,8 +170,8 @@ static void ViewfinderCard(Ui& ui, float width)
     }
 }
 
-// The Files card on the photos: newest first is how Explorer would show them; the selected one's
-// button puts it on the clipboard.
+// The Files card on the photos, as a grid of pictures (newest first). Pressing one opens it on the
+// photo card, with the folder's other pictures a press away (copy and delete are there).
 files::Request PhotoFilesRequest(Ui& ui)
 {
     files::Request r;
@@ -182,11 +182,23 @@ files::Request PhotoFilesRequest(Ui& ui)
     r.types = { L".png", L".jpg", L".jpeg" };
     r.places.push_back({ "Photos", folder, files::Icon::Image, "" });
     r.start = folder;
-    r.action = [](const std::filesystem::path&) -> std::string { return "Copy to clipboard"; };
+    r.gallery = true;
+    r.action = [](const std::filesystem::path&) -> std::string { return "Open"; };
     r.pick = [&ui](const std::filesystem::path& p) {
-        const bool ok = photo::CopyFileToClipboard(p);
-        ui.files.Say(ok ? "Copied: paste it anywhere" : "Couldn't copy that photo");
-        Log("files: %s %s", ok ? "copied" : "couldn't copy", Utf8String(p.filename().c_str()).c_str());
+        Ui::PhotoView& v = ui.photoView;
+        v.list.clear();
+        v.index = 0;
+        for (const files::Item& it : ui.files.Items())
+            if (!it.folder) {
+                if (it.path == p)
+                    v.index = static_cast<int>(v.list.size());
+                v.list.push_back(it.path);
+            }
+        if (v.list.empty())
+            v.list.push_back(p);
+        v.deleteArmedUntil = 0;
+        v.message.clear();
+        ui.photoViewWanted = true;
     };
     return r;
 }

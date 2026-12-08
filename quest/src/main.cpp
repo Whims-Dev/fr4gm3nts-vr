@@ -25,6 +25,7 @@
 
 #include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -50,6 +51,13 @@ enum class UpdateWhen
 };
 void TrySelfUpdate(android_app* app, UpdateWhen when);
 uint32_t OwnVersionCode(android_app* app);
+
+double NowSeconds() // steady clock
+{
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
 
 constexpr int64_t kGlSrgb8Alpha8 = 0x8C43;
 constexpr int64_t kGlRgba8 = 0x8058;
@@ -120,6 +128,7 @@ private:
     bool CreateSwapchains(int32_t eyeWidth, int32_t eyeHeight);
     void DestroySwapchains();
     void PollXrEvents();
+    void CheckWakeReturn();
     void RenderFrame();
     proto::Hello BuildHello();
     void HandleAndroidEvents(bool block);
@@ -147,6 +156,13 @@ private:
     bool m_lite = false; // drawing small because the system menu has focus (see RenderFrame)
     bool m_sessionRunning = false;
     bool m_exit = false;
+    // Coming back after the headset sleeps (see CheckWakeReturn).
+    double m_stoppedAt = -1;      // when our session last stopped (-1 = it's running)
+    double m_sleptAt = -1;        // the screen went off soon after that (-1 = it didn't)
+    double m_awakeSince = -1;     // the screen is on again since
+    double m_wakeCheckAt = 0;
+    int m_returnTries = 0;
+    bool m_interactive = true;
     std::atomic<bool> m_updateNow{ false }; // a required app update arrived (network thread -> Run)
     void* m_wifiLock = nullptr; // low-latency Wi-Fi lock (a JNI global ref)
 
@@ -217,6 +233,13 @@ private:
         const std::array<XrCompositionLayerProjectionView, 2>& projViews, size_t layerCount);
     std::string m_captureDir;
     bool m_capturing = false;
+    int m_testHold = 3;          // test switches (see CheckCaptureRequest)
+    bool m_rightEyeFirst = false;
+#ifdef FVR_TEST_CAPTURE
+    bool m_bothSticksWere = false; // (the capture shortcut)
+    int m_captureCount = 0;        // controller captures so far (names cycle _1 .. _6)
+#endif
+    std::string m_captureTag;      // "" = capture_eye0.rgba; "_3" = capture_3_eye0.rgba
     uint64_t m_frameCount = 0;
     uint32_t m_lastVideoIndex = 0;
     uint64_t m_lastVideoTrackingUs = 0; uint16_t m_videoFovea[4] = {}; // the shown picture's foveation centers
@@ -305,11 +328,40 @@ void App::CheckCaptureRequest()
             LOGI("compositor filter: %s", mode == 0 ? "none" : mode == 1 ? "sharpening" : "super sampling + sharpening");
         }
     }
+    // Test switches for the left-eye seam (2026-12-07): a file "test_switches" with lines
+    // "hold N" (pictures kept before handing one back, 1-4, default 3), "fences 0|1" (GPU fences
+    // on the decoder handoff), "rightfirst 0|1" (draw the right eye first). No file = defaults.
+    if (m_frameCount % 90 == 0) {
+        int hold = 3, fences = 0, rightFirst = 0;
+        if (FILE* f = fopen((m_captureDir + "/test_switches").c_str(), "r")) {
+            char key[32];
+            int value = 0;
+            while (fscanf(f, "%31s %d", key, &value) == 2) {
+                if (!strcmp(key, "hold"))
+                    hold = value;
+                else if (!strcmp(key, "fences"))
+                    fences = value;
+                else if (!strcmp(key, "rightfirst"))
+                    rightFirst = value;
+            }
+            fclose(f);
+        }
+        hold = std::clamp(hold, 1, 4);
+        const bool useFences = fences != 0 && m_renderer.HasFences();
+        if (hold != m_testHold || useFences != m_decoder.Fences() || (rightFirst != 0) != m_rightEyeFirst) {
+            m_testHold = hold;
+            m_decoder.SetHold(hold);
+            m_decoder.SetFences(useFences);
+            m_rightEyeFirst = rightFirst != 0;
+            LOGI("test switches: hold %d, fences %s, %s eye drawn first", hold, useFences ? "on" : "off", m_rightEyeFirst ? "right" : "left");
+        }
+    }
     const std::string req = m_captureDir + "/capture_request";
     if (access(req.c_str(), F_OK) == 0) {
         unlink(req.c_str());
         unlink((m_captureDir + "/capture_done").c_str());
         m_capturing = true;
+        m_captureTag.clear();
         LOGI("capture requested");
     }
 }
@@ -317,7 +369,7 @@ void App::CheckCaptureRequest()
 void App::WriteCaptureInfo(const XrPosef& head, const std::array<XrView, 2>& views,
     const std::array<XrCompositionLayerProjectionView, 2>& projViews, size_t layerCount)
 {
-    FILE* f = fopen((m_captureDir + "/capture_info.txt").c_str(), "w");
+    FILE* f = fopen((m_captureDir + "/capture" + m_captureTag + "_info.txt").c_str(), "w");
     if (!f)
         return;
     auto pose = [&](const char* name, const XrPosef& p) {
@@ -576,6 +628,9 @@ void App::PollXrEvents()
             m_state = sc->state;
             LOGI("session state %d", m_state);
             if (m_state == XR_SESSION_STATE_READY) {
+                if (m_returnTries > 0)
+                    LOGI("wake: back in front after %d tr%s", m_returnTries, m_returnTries == 1 ? "y" : "ies");
+                m_stoppedAt = -1;
                 XrSessionBeginInfo bi{ XR_TYPE_SESSION_BEGIN_INFO };
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(xrBeginSession(m_session, &bi))) {
@@ -592,6 +647,9 @@ void App::PollXrEvents()
             } else if (m_state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(m_session);
                 m_sessionRunning = false;
+                m_stoppedAt = NowSeconds();
+                m_sleptAt = m_awakeSince = -1;
+                m_returnTries = 0;
                 TrySelfUpdate(m_app, UpdateWhen::Leaving); // the app was left: a waiting silent update goes in now
             } else if (m_state == XR_SESSION_STATE_EXITING || m_state == XR_SESSION_STATE_LOSS_PENDING) {
                 m_exit = true;
@@ -735,6 +793,23 @@ void App::RenderFrame()
             { vel.linearVelocity.x, vel.linearVelocity.y, vel.linearVelocity.z },
             { vel.angularVelocity.x, vel.angularVelocity.y, vel.angularVelocity.z } };
         m_controllers.Read(m_baseSpace, sendTime, tp.controllers);
+#ifdef FVR_TEST_CAPTURE // (test builds only; releases leave it out: some games use both stick clicks)
+        // Test build: both thumbsticks clicked at once saves both eye images (like
+        // tools/quest_capture.py), so a picture problem that comes and goes can be caught the
+        // moment it's seen. A short buzz in both hands says it's taken.
+        const bool bothSticks = (tp.controllers[0].buttons & proto::ButtonStickClick) && (tp.controllers[1].buttons & proto::ButtonStickClick);
+        if (bothSticks && !m_bothSticksWere && !m_captureDir.empty()) {
+            // Numbered, so quick presses in a row don't overwrite each other (the last 6 are kept).
+            m_captureCount = m_captureCount % 6 + 1;
+            m_captureTag = "_" + std::to_string(m_captureCount);
+            m_capturing = true;
+            unlink((m_captureDir + "/capture_done").c_str());
+            LOGI("capture %d requested from the controllers (both sticks)", m_captureCount);
+            m_controllers.Vibrate(0, 0.08f, 0.0f, 0.6f);
+            m_controllers.Vibrate(1, 0.08f, 0.0f, 0.6f);
+        }
+        m_bothSticksWere = bothSticks;
+#endif
         m_net.SendTracking(tp);
         proto::FacePacket face;
         if (m_face.Read(m_viewSpace, sendTime, &face))
@@ -768,7 +843,9 @@ void App::RenderFrame()
         CreateSwapchains(eyeW, eyeH);
 
     VideoDecoder::Image img;
-    if (m_decoder.IsStarted() && m_decoder.AcquireLatest(&img) && m_renderer.SetVideoBuffer(img.buffer)) {
+    const bool gotPicture = m_decoder.IsStarted() && m_decoder.AcquireLatest(&img);
+    m_renderer.GpuWait(img.acquireFence); // (fences on: drawing waits until the decoder has finished it)
+    if (gotPicture && m_renderer.SetVideoBuffer(img.buffer)) {
         m_haveVideo = true;
         m_lastVideoFrameUs = NowUs();
         m_lastVideoIndex = img.frameIndex;
@@ -866,7 +943,8 @@ void App::RenderFrame()
                                              cfg.foveationDensity)
                                        : cfg.foveation[eye];
         }
-        for (int eye = 0; eye < 2; ++eye) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const int eye = m_rightEyeFirst ? 1 - pass : pass; // (test switch: which eye is drawn first)
             Swapchain& sc = m_swapchains[eye];
             uint32_t index = 0;
             xrAcquireSwapchainImage(sc.handle, nullptr, &index);
@@ -882,7 +960,7 @@ void App::RenderFrame()
                 std::vector<uint8_t> rgba;
                 if (m_renderer.ReadTarget(sc.images[index].image, sc.width, sc.height, &rgba)) {
                     char path[512];
-                    snprintf(path, sizeof(path), "%s/capture_eye%d.rgba", m_captureDir.c_str(), eye);
+                    snprintf(path, sizeof(path), "%s/capture%s_eye%d.rgba", m_captureDir.c_str(), m_captureTag.c_str(), eye);
                     if (FILE* f = fopen(path, "wb")) {
                         const uint32_t header[3] = { 0x43525646u /* "FVRC" */, static_cast<uint32_t>(sc.width),
                             static_cast<uint32_t>(sc.height) };
@@ -913,6 +991,8 @@ void App::RenderFrame()
             pv.subImage.swapchain = sc.handle;
             pv.subImage.imageRect = { { 0, 0 }, { drawW, drawH } };
         }
+        if (m_decoder.Fences()) // old pictures go back to the decoder once this frame's drawing is done
+            m_decoder.SetDrawFence(m_renderer.MakeDrawFence());
         layer.space = m_baseSpace;
         layer.viewCount = 2;
         layer.views = projViews.data();
@@ -969,6 +1049,68 @@ void App::HandleAndroidEvents(bool block)
     }
 }
 
+// Sometimes when the headset wakes up, the system leaves its own black placeholder
+// (com.oculus.os.clearactivity) in front and never hands us the display again: our session sits
+// stopped while the stream keeps arriving, and the view stays black until another sleep / wake
+// (seen 2026-12-07; launching our activity again fixed it at once). So: if our session stopped
+// and the screen went off within a few seconds (= the headset slept while we were in front), and
+// 2.5 s after the screen is back on we still haven't been given the display, bring our activity
+// to the front again (twice at most). Leaving us for Home / another app doesn't turn the screen
+// off, so that's left alone.
+void App::CheckWakeReturn()
+{
+    const double now = NowSeconds();
+    if (m_stoppedAt < 0 || now < m_wakeCheckAt)
+        return;
+    m_wakeCheckAt = now + 0.5;
+    JNIEnv* env = nullptr;
+    if (m_app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env)
+        return;
+    jobject act = m_app->activity->clazz;
+    jclass actCls = env->GetObjectClass(act);
+    bool interactive = true;
+    jstring power = env->NewStringUTF("power");
+    jobject pm = env->CallObjectMethod(act, env->GetMethodID(actCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"), power);
+    env->DeleteLocalRef(power);
+    if (pm && !env->ExceptionCheck()) {
+        jclass pmCls = env->GetObjectClass(pm);
+        interactive = env->CallBooleanMethod(pm, env->GetMethodID(pmCls, "isInteractive", "()Z"));
+        env->DeleteLocalRef(pmCls);
+        env->DeleteLocalRef(pm);
+    }
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    if (interactive != m_interactive) {
+        m_interactive = interactive;
+        LOGI("wake: screen %s (%.1f s after our session stopped)", interactive ? "on" : "off", now - m_stoppedAt);
+    }
+    if (!interactive) {
+        if (m_sleptAt < 0 && now - m_stoppedAt < 6.0)
+            m_sleptAt = now;
+        m_awakeSince = -1;
+    } else if (m_sleptAt >= 0) {
+        if (m_awakeSince < 0)
+            m_awakeSince = now;
+        const double wait = m_returnTries == 0 ? 2.5 : 8.0;
+        if (m_returnTries < 2 && now - m_awakeSince > wait) {
+            ++m_returnTries;
+            // new Intent(activity, activity.getClass()).addFlags(REORDER_TO_FRONT); activity.startActivity(it)
+            jclass intentCls = env->FindClass("android/content/Intent");
+            jobject intent = env->NewObject(intentCls, env->GetMethodID(intentCls, "<init>", "(Landroid/content/Context;Ljava/lang/Class;)V"), act, actCls);
+            env->CallObjectMethod(intent, env->GetMethodID(intentCls, "addFlags", "(I)Landroid/content/Intent;"), 0x00020000 /* FLAG_ACTIVITY_REORDER_TO_FRONT */);
+            env->CallVoidMethod(act, env->GetMethodID(actCls, "startActivity", "(Landroid/content/Intent;)V"), intent);
+            const bool failed = env->ExceptionCheck();
+            if (failed)
+                env->ExceptionClear();
+            LOGI("wake: still not given the display %.1f s after waking: asked to come back to the front (try %d%s)", now - m_awakeSince,
+                m_returnTries, failed ? ", refused" : "");
+            env->DeleteLocalRef(intent);
+            env->DeleteLocalRef(intentCls);
+        }
+    }
+    env->DeleteLocalRef(actCls);
+}
+
 void App::Run()
 {
     while (!m_exit) {
@@ -976,6 +1118,8 @@ void App::Run()
         if (m_exit)
             break;
         PollXrEvents();
+        if (!m_sessionRunning)
+            CheckWakeReturn();
         if (m_updateNow.exchange(false))
             TrySelfUpdate(m_app, UpdateWhen::Now);
         if (m_sessionRunning)

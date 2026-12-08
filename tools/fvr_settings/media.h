@@ -27,9 +27,11 @@ struct Art
 struct Picture
 {
     int width = 0, height = 0;
+    int sourceWidth = 0, sourceHeight = 0; // the image's own size, before scaling
     std::vector<uint32_t> pixels;
 };
-std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, int h);
+// Scaled to cover w x h and cropped to it, or (fit) scaled to fit inside w x h, never enlarged.
+std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, int h, bool fit = false);
 
 // Seconds on a steady clock (what NowPlaying::positionAt is measured in).
 double SteadyNow();

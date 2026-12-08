@@ -387,10 +387,15 @@ int RunOverlay()
     } cardRt[kCardCount];
     for (int k = 0; k < kCardCount; ++k) {
         cardRt[k].texture.Create(device.Get(), CardW(k), CardH(k));
-        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : "FragmentsVR people", &cardRt[k].overlay);
+        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : "FragmentsVR people", &cardRt[k].overlay);
     }
     perf::Probe probe;
     uint64_t filesSeen = 0; // the Files card's content, as last drawn
+    // The Files card's list: the hand that pulled the trigger on it (-1 = none), where, and on
+    // which item (-1 = empty space). Let go without moving = press it; move = selection rectangle.
+    int filesHand = -1, filesRow = -1;
+    ImVec2 filesFrom{};
+    bool filesTrigWas[2] = {}, filesStickWas = false;
     uint64_t addonPanelSeen = 0;                     // add-on panel content, as last drawn
     struct { const addons::Addon* addon = nullptr; std::string id; } slotWas[kPanelSlots]; // to notice a panel opening
     bool addonClosePending[kPanelSlots] = {}; // closed from the watch: tell the add-on once the turn-off has played
@@ -407,6 +412,8 @@ int RunOverlay()
     auto keyHeldAt = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point keyHeldAtHand[2] = { keyHeldAt, keyHeldAt };
     uint64_t keysSeen = 0; // the keyboard, as last drawn
+    uint64_t photoThumbsSeen = 0; // the photo card's picture, as last drawn
+    bool photoArmedWas = false, photoMessageWas = false;
     struct KeyAim { int key = -1; std::chrono::steady_clock::time_point at; };
     constexpr int kKeyTrail = 32; // each hand's recent keyboard keys (~0.3 s at 90 Hz)
     KeyAim keyTrail[2][kKeyTrail] = {};
@@ -755,10 +762,11 @@ int RunOverlay()
             if (!ec && t != wristFileTime) {
                 wristFileTime = t;
                 const bool preview = ui.wrist.preview;
-                const WristSettings::Card filesCard = ui.wrist.cards[kCardFiles], keysCard = ui.wrist.cards[kCardKeyboard]; // (not from the file: open while in use)
+                const WristSettings::Card filesCard = ui.wrist.cards[kCardFiles], keysCard = ui.wrist.cards[kCardKeyboard], photoCard = ui.wrist.cards[kCardPhoto]; // (not from the file: open while in use)
                 ui.wrist = LoadWrist(addonHost.Folder());
                 ui.wrist.cards[kCardFiles] = filesCard;
                 ui.wrist.cards[kCardKeyboard] = keysCard;
+                ui.wrist.cards[kCardPhoto] = photoCard;
                 ui.wrist.preview = preview;
                 ++ui.wristVersion;
             }
@@ -873,15 +881,15 @@ int RunOverlay()
             cardRt[card].moved = true;
             saveWrist();
         };
-        // A card just under another (the keyboard under what it types into): the same size per
-        // pixel, 15 cm toward you (closer = easier to aim at small keys), turned to face your eyes.
-        auto placeBelow = [&](int card, int above) {
+        // A card placed by another: `down` metres lower and `toward` metres closer to you, the same
+        // size per pixel, turned to face your eyes. placeBelow: just under it (the keyboard under
+        // what it types into), 15 cm toward you (closer = easier to aim at small keys).
+        auto placeBy = [&](int card, int above, float down, float toward) {
             const WristSettings::Card& a = ui.wrist.cards[above];
             const float mPerPx = a.width / CardW(above);
-            const float down = (CardH(above) * 0.5f + CardH(card) * 0.5f - 34.0f) * mPerPx; // (the textures' see-through margins overlap)
-            const float px = a.pose[0][3] - a.pose[0][1] * down + a.pose[0][2] * 0.15f;
-            const float py = a.pose[1][3] - a.pose[1][1] * down + a.pose[1][2] * 0.15f;
-            const float pz = a.pose[2][3] - a.pose[2][1] * down + a.pose[2][2] * 0.15f;
+            const float px = a.pose[0][3] - a.pose[0][1] * down + a.pose[0][2] * toward;
+            const float py = a.pose[1][3] - a.pose[1][1] * down + a.pose[1][2] * toward;
+            const float pz = a.pose[2][3] - a.pose[2][1] * down + a.pose[2][2] * toward;
             WristSettings::Card& c = ui.wrist.cards[card];
             std::memcpy(c.pose, a.pose, sizeof(c.pose));
             c.pose[0][3] = px, c.pose[1][3] = py, c.pose[2][3] = pz;
@@ -906,6 +914,10 @@ int RunOverlay()
             c.floating = true;
             cardRt[card].moved = true;
             saveWrist();
+        };
+        auto placeBelow = [&](int card, int above) {
+            const float mPerPx = ui.wrist.cards[above].width / CardW(above);
+            placeBy(card, above, (CardH(above) * 0.5f + CardH(card) * 0.5f - 34.0f) * mPerPx, 0.15f); // (the textures' see-through margins overlap)
         };
         // ---- The wrist display and the watch's cards: fading in, the controllers' lasers,
         // trigger presses, and dragging / pushing / resizing popped-out cards.
@@ -980,6 +992,32 @@ int RunOverlay()
                 Log("keyboard: opened for the Files card's search");
             }
             ++cardRt[kCardKeyboard].version;
+        }
+        // The photo card: a picture picked in the Files card's grid, opened in front of that card
+        // (20 cm closer, a little higher). Picking another while it's open just shows that one.
+        if (ui.photoViewWanted) {
+            ui.photoViewWanted = false;
+            if (!ui.wrist.cards[kCardPhoto].open || CardClosing(kCardPhoto)) {
+                if (ui.wrist.cards[kCardFiles].open)
+                    placeBy(kCardPhoto, kCardFiles, -0.08f, 0.2f);
+                else
+                    placeInFront(kCardPhoto, 0.0f);
+                g_cardCloseAt[kCardPhoto] = 0;
+                ui.wrist.cards[kCardPhoto].open = true;
+            }
+            ++cardRt[kCardPhoto].version;
+            if (const std::filesystem::path* p = ui.photoView.Current())
+                Log("photo: showing %s (%d of %d)", Utf8String(p->filename().c_str()).c_str(), ui.photoView.index + 1, static_cast<int>(ui.photoView.list.size()));
+        }
+        if (ui.wrist.cards[kCardPhoto].open) {
+            const double t = media::SteadyNow();
+            const bool armed = ui.photoView.deleteArmedUntil > t, message = !ui.photoView.message.empty() && t - ui.photoView.messageAt < 3.0;
+            if (thumbs::Version() != photoThumbsSeen || armed != photoArmedWas || message != photoMessageWas) { // the picture came, Delete or a note ran out
+                photoThumbsSeen = thumbs::Version();
+                photoArmedWas = armed;
+                photoMessageWas = message;
+                ++cardRt[kCardPhoto].version;
+            }
         }
         // A YouTube result to listen to: played once yt-dlp has found its sound's link.
         if (!ui.youtubePreview.empty()) {
@@ -1056,6 +1094,9 @@ int RunOverlay()
                     pin.grip[h] = grip[h];
                     pin.trigger[h] = trigger[h];
                     pin.buttons[h] = buttons[h];
+                    pin.laserOk[h] = pin.valid[h];
+                    if (pin.valid[h])
+                        pin.laser[h] = Mul(pin.hand[h], tipOffset[h]); // (the same laser the cards use)
                 }
                 if (valid(vr::k_unTrackedDeviceIndex_Hmd))
                     pin.head = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
@@ -1068,8 +1109,12 @@ int RunOverlay()
                 camera.Update(pin, std::chrono::duration<double>(now.time_since_epoch()).count());
                 cameraBusy = camera.Busy() || (grip[0] > 0.3f && grip[1] > 0.3f);
                 const std::string said = camera.TakeMessage();
-                if (!said.empty())
+                if (said == "photo")
                     Log("photo: taken");
+                if (said == "deleted" && ui.files.IsOpen()) { // (the Files card shows it gone)
+                    ui.files.Refresh();
+                    ++cardRt[kCardFiles].version;
+                }
             }
             auto driver = [](const char* cmd) {
                 char reply[16];
@@ -1253,8 +1298,8 @@ int RunOverlay()
                         ++cardRt[k].version;
                     }
                     int mhover = -1; // the Now playing card's media buttons / bar, the soundboard's pads, the Files card's targets
-                    for (int b = 0; on && hover < 0 && (k == kCardMedia ? b < kWatchButtons : k == kCardSound && b < kCardTargets); ++b)
-                        if (inButton(view.media[b], u, v, 5))
+                    for (int b = 0; on && hover < 0 && (k == kCardMedia ? b < kWatchButtons : k == kCardSound ? b < kCardTargets : k == kCardPhoto && b < kPhotoTargets); ++b)
+                        if (view.media[b].z > view.media[b].x && inButton(view.media[b], u, v, 5))
                             mhover = b;
                     for (int b = 0; on && hover < 0 && k == kCardFiles && b < static_cast<int>(ui.files.targets.size()); ++b)
                         if (inButton(ui.files.targets[b].rect, u, v, 2))
@@ -1500,6 +1545,9 @@ int RunOverlay()
                     cardPressedAt = now;
                     ++cardRt[kCardSound].version;
                 } else if (handMedia[h] >= 0 && i == 1 + kCardFiles) { // on the Files card
+                    const bool row = handMedia[h] < static_cast<int>(ui.files.targets.size()) && ui.files.targets[handMedia[h]].kind == files::Spot::Row;
+                    if (row && !ui.files.MenuOpen())
+                        continue; // (rows: pressed when the trigger is let go, see the list code below)
                     ui.files.Press(handMedia[h]);
                     ui.cards[kCardFiles].mediaPress = handMedia[h];
                     cardPressedAt = now;
@@ -1520,6 +1568,45 @@ int RunOverlay()
                     keyRepeats[h] = 0;
                     cardPressedAt = now;
                     ++cardRt[kCardKeyboard].version;
+                } else if (handMedia[h] >= 0 && i == 1 + kCardPhoto) { // on the photo card
+                    Ui::PhotoView& pv = ui.photoView;
+                    const int t = handMedia[h];
+                    const double at = media::SteadyNow();
+                    if (t == kPhotoPrev || t == kPhotoNext) {
+                        pv.index = std::clamp(pv.index + (t == kPhotoNext ? 1 : -1), 0, std::max(0, static_cast<int>(pv.list.size()) - 1));
+                        pv.deleteArmedUntil = 0;
+                        pv.message.clear();
+                    } else if (const std::filesystem::path* p = pv.Current(); p && t == kPhotoCopy) {
+                        const bool ok = photo::CopyFileToClipboard(*p);
+                        pv.message = ok ? "Copied: paste it anywhere" : "Couldn't copy that picture";
+                        pv.messageAt = at;
+                        Log("photo: %s %s", ok ? "copied" : "couldn't copy", Utf8String(p->filename().c_str()).c_str());
+                    } else if (p && t == kPhotoDelete) {
+                        if (pv.deleteArmedUntil > at) { // the second press: to the Recycle Bin
+                            const std::filesystem::path gone = *p;
+                            const bool ok = photo::RecycleFile(gone);
+                            Log("photo: %s %s", ok ? "deleted (Recycle Bin)" : "couldn't delete", Utf8String(gone.filename().c_str()).c_str());
+                            pv.deleteArmedUntil = 0;
+                            if (ok) {
+                                pv.list.erase(pv.list.begin() + pv.index);
+                                pv.index = std::min(pv.index, std::max(0, static_cast<int>(pv.list.size()) - 1));
+                                pv.message = "Deleted: it's in the Recycle Bin";
+                                ui.files.Refresh();
+                                if (pv.list.empty()) { // nothing left to show
+                                    g_cardCloseAt[kCardPhoto] = at;
+                                    ui.wrist.cards[kCardPhoto].open = false;
+                                }
+                            } else {
+                                pv.message = "Couldn't delete that picture";
+                            }
+                            pv.messageAt = at;
+                        } else {
+                            pv.deleteArmedUntil = at + 3.0;
+                        }
+                    }
+                    ui.cards[kCardPhoto].mediaPress = t;
+                    cardPressedAt = now;
+                    ++cardRt[kCardPhoto].version;
                 } else if (handMedia[h] >= 0) { // on the Now playing card
                     Ui::CardView& view = ui.cards[kCardMedia];
                     pressMedia(handMedia[h], view.media[kWatchSeek], hit[h].u);
@@ -1617,6 +1704,88 @@ int RunOverlay()
                     if (ui.addonScroll[slot] != before)
                         ++cardRt[card].version;
                 }
+            }
+
+            // The Files card's list: pull the trigger on a file and let go = press it (select /
+            // open, as before); move while holding = a rectangle that selects every file it
+            // touches (the list scrolls near its top / bottom edge). Pulling on empty space and
+            // letting go clears the selection.
+            for (int h = 0; h < 2; ++h) {
+                const bool down = trigger[h] > 0.7f || (filesTrigWas[h] && trigger[h] > 0.3f);
+                const bool pulledNow = down && !filesTrigWas[h];
+                filesTrigWas[h] = down;
+                const bool onCard = hit[h].target == 1 + kCardFiles && ui.files.IsOpen();
+                const ImVec2 at(hit[h].u, hit[h].v);
+                const ImVec4 lr = ui.files.listRect;
+                const bool inList = onCard && at.x >= lr.x && at.x <= lr.z && at.y >= lr.y && at.y <= lr.w;
+                const int t = handMedia[h];
+                const bool onRow = onCard && t >= 0 && t < static_cast<int>(ui.files.targets.size()) && ui.files.targets[t].kind == files::Spot::Row;
+                if (pulledNow && onCard && ui.files.MenuOpen() && t < 0) {
+                    ui.files.CloseMenu(); // (pulling on nothing closes the menu)
+                } else if (pulledNow && inList && (onRow || t < 0) && !ui.files.MenuOpen() && filesHand < 0 && ui.files.SourceShown() < 0) {
+                    filesHand = h;
+                    filesFrom = at;
+                    filesRow = onRow ? ui.files.targets[t].index : -1;
+                    if (onRow) {
+                        buzz(h);
+                        ui.cards[kCardFiles].mediaPress = t;
+                        cardPressedAt = now;
+                        ++cardRt[kCardFiles].version;
+                    }
+                }
+                if (filesHand != h)
+                    continue;
+                if (down) {
+                    driver(h ? "hold 1 2" : "hold 0 2");
+                    if (!ui.files.Dragging() && onCard && std::hypot(at.x - filesFrom.x, at.y - filesFrom.y) > 16.0f) {
+                        ui.files.DragStart(filesFrom);
+                        ui.cards[kCardFiles].mediaPress = -1;
+                    }
+                    if (ui.files.Dragging() && onCard) {
+                        const float edge = 48.0f; // near the list's top / bottom: it scrolls, faster the further in
+                        if (at.y < lr.y + edge)
+                            ui.files.Scroll(-900.0f * dt * std::min(1.0f, (lr.y + edge - at.y) / edge));
+                        else if (at.y > lr.w - edge)
+                            ui.files.Scroll(900.0f * dt * std::min(1.0f, (at.y - (lr.w - edge)) / edge));
+                        ui.files.DragMove(at);
+                    }
+                } else {
+                    if (ui.files.Dragging()) {
+                        ui.files.DragEnd();
+                        Log("files: rectangle selected %d", ui.files.MarkedCount());
+                    } else if (filesRow >= 0) {
+                        for (int b = 0; b < static_cast<int>(ui.files.targets.size()); ++b)
+                            if (ui.files.targets[b].kind == files::Spot::Row && ui.files.targets[b].index == filesRow) {
+                                ui.files.Press(b);
+                                break;
+                            }
+                    } else {
+                        ui.files.ClearMarks();
+                    }
+                    filesHand = -1;
+                    ++cardRt[kCardFiles].version;
+                }
+            }
+            // The right thumbstick click on the Files card opens its menu there (on the file
+            // under the pointer), or closes it. Games don't get the click while pointing at it.
+            {
+                constexpr unsigned kStickClick = 1u << 4; // proto::ButtonStickClick
+                const bool onCard = hit[1].target == 1 + kCardFiles && ui.files.IsOpen();
+                const bool click = (buttons[1] & kStickClick) != 0;
+                if (onCard)
+                    driver("hold 1 8");
+                if (click && !filesStickWas && onCard && !ui.files.Dragging()) {
+                    if (ui.files.MenuOpen()) {
+                        ui.files.CloseMenu();
+                    } else {
+                        const int t = handMedia[1];
+                        const int row = t >= 0 && t < static_cast<int>(ui.files.targets.size()) && ui.files.targets[t].kind == files::Spot::Row ? ui.files.targets[t].index : -1;
+                        ui.files.OpenMenu(ImVec2(hit[1].u, hit[1].v), row);
+                        buzz(1);
+                    }
+                    ++cardRt[kCardFiles].version;
+                }
+                filesStickWas = click;
             }
 
             // Pointing at the Files card: the stick scrolls its list (not while gripping it: then

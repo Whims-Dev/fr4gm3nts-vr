@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,9 @@ struct Request
     std::function<void(const fs::path&)> preview;
     std::function<float(const fs::path&)> previewState;
     std::function<void()> closed; // the card was closed
+    // Pictures: files show as thumbnails in a grid, newest first, and pressing one picks it
+    // straight away (no second press on the main button).
+    bool gallery = false;
     std::vector<Source> online;   // listed under ONLINE
 };
 
@@ -94,7 +98,16 @@ struct Item
 };
 
 // What the pointer can press on the card, in the card's pixels (rebuilt every time it's drawn).
-enum class Spot { Back, Forward, Up, Refresh, Crumb, Place, Row, Preview, Action, Source, SearchBox, SearchGo, Setup, Result };
+enum class Spot { Back, Forward, Up, Refresh, Crumb, Place, Row, Preview, Action, Source, SearchBox, SearchGo, Setup, Result, Menu };
+
+// The menu the right thumbstick click opens on the card (like a right-click in Explorer).
+enum class MenuCmd { Open, Copy, Delete, SelectAll, ClearSelection, Refresh };
+struct MenuItem
+{
+    MenuCmd cmd;
+    std::string label;
+    bool danger = false; // drawn in the warning color (Delete)
+};
 struct Target
 {
     ImVec4 rect;
@@ -116,6 +129,29 @@ public:
     void Refresh() { m_relist = true; }
     void Say(std::string text); // a short note in the card's footer ("Added X")
     void Select(const fs::path& p); // (screenshots) select that file, once listed
+
+    // Several files at once: a rectangle dragged over the list (trigger held on the list, then
+    // moved) marks every file it touches. Points are card pixels; the list scrolls under it.
+    void DragStart(ImVec2 at);
+    void DragMove(ImVec2 at);
+    void DragEnd();
+    bool Dragging() const { return m_dragging; }
+    ImVec4 DragRect() const; // card pixels, as it's shown now (x0, y0, x1, y1)
+    bool Marked(int i) const { return i >= 0 && i < static_cast<int>(m_items.size()) && m_marked.count(m_items[i].path) > 0; }
+    int MarkedCount() const { return static_cast<int>(m_marked.size()); }
+    void ClearMarks();
+    // Filled in by the drawing: where each item sits in the list with no scrolling (card
+    // pixels), and the list's visible area. The rectangle is tested against these.
+    std::vector<ImVec4> itemRects;
+    ImVec4 listRect{};
+
+    // The menu: opened at a point on the card, on the item there (-1 = none; it becomes the
+    // selection unless it's already marked). Its items, for drawing; pressing one runs it.
+    void OpenMenu(ImVec2 at, int item);
+    void CloseMenu() { if (m_menuOpen) { m_menuOpen = false; Bump(); } }
+    bool MenuOpen() const { return m_menuOpen; }
+    ImVec2 MenuAt() const { return m_menuAt; }
+    std::vector<MenuItem> MenuItems() const;
     uint64_t Version() const { return m_version; }
 
     // Online sources: which one is shown (-1 = the folders), its search box, its results.
@@ -174,9 +210,21 @@ private:
     bool m_wantKeys = false;
     std::vector<Result> m_results;
     int m_resultSel = -1;
+    std::set<fs::path> m_marked; // the files selected together (the rectangle, or the menu's Select all)
+    bool m_dragging = false;
+    ImVec2 m_dragFrom{}, m_dragTo{}; // list pixels: card pixels with the scroll added to y
+    std::set<fs::path> m_dragBase;   // marked before this rectangle started (kept)
+    bool m_menuOpen = false;
+    ImVec2 m_menuAt{};
+    fs::path m_menuFolder; // the menu was opened on this folder ("" = on files)
+    double m_deleteArmedUntil = 0; // Delete was pressed once: the second press within 3 s deletes
+    void RunMenu(MenuCmd cmd);
+    std::vector<fs::path> Chosen() const; // the marked files, or the selected one
     uint64_t m_sourceSeen = 0, m_querySeen = 0;
 };
 
 std::string DriveName(const fs::path& root); // "Happy (C:)", "Local Disk (C:)"
+bool CopyToClipboard(const std::vector<fs::path>& paths); // as files, ready to paste (Explorer, Discord...)
+bool Recycle(const std::vector<fs::path>& paths);         // to the Recycle Bin
 
 } // namespace files
