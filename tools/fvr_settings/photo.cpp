@@ -665,9 +665,14 @@ struct EyeImage
         float q[3];
         for (int i = 0; i < 3; ++i)
             q[i] = toEye.m[i][0] * p[0] + toEye.m[i][1] * p[1] + toEye.m[i][2] * p[2] + toEye.m[i][3];
+        return Look(q, u, v);
+    }
+    // The same for a point or direction already in this eye's space; shiftU moves it sideways in the image.
+    float Look(const float q[3], float* u, float* v, float shiftU = 0) const
+    {
         if (q[2] > -1e-3f)
             return 0;
-        *u = (q[0] / -q[2] - L) / (R - L);
+        *u = (q[0] / -q[2] - L) / (R - L) + shiftU;
         *v = (B + q[1] / q[2]) / (B - T); // (OpenVR's "top" is the downward edge, "bottom" the upward one)
         return Clamp01(std::min(std::min(*u, 1 - *u), std::min(*v, 1 - *v)) / 0.03f);
     }
@@ -784,6 +789,83 @@ bool Camera::Capture(const Input& in)
         Log("photo: the frame is too small");
         return false;
     }
+    // Where the left eye doesn't reach, the right eye fills in. It sees from ~6 cm to the side, so the
+    // spot on the frame (arm's length away) lines up with something else from there: whatever stood
+    // meters behind the frame turned up twice. So the right eye looks along the LEFT eye's line of
+    // sight (as if far away, like View's steady mode), nudged sideways by however much lines the two
+    // pictures up best where both see the scene (the distance of what's at the seam).
+    const bool both = eyes[0].ok && eyes[1].ok;
+    float rot[3][3] = {}; // left eye -> right eye, turn only
+    if (both) {
+        const vr::HmdMatrix34_t lr = Mul(eyes[1].toEye, Inverse(eyes[0].toEye));
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                rot[i][j] = lr.m[i][j];
+    }
+    auto rightEye = [&](const float p[3], float shiftU, float* u, float* v) -> float {
+        if (!eyes[1].ok)
+            return 0;
+        if (!both)
+            return eyes[1].Where(p, u, v);
+        const vr::HmdMatrix34_t& t = eyes[0].toEye;
+        float ql[3], qr[3];
+        for (int i = 0; i < 3; ++i)
+            ql[i] = t.m[i][0] * p[0] + t.m[i][1] * p[1] + t.m[i][2] * p[2] + t.m[i][3];
+        for (int i = 0; i < 3; ++i)
+            qr[i] = rot[i][0] * ql[0] + rot[i][1] * ql[1] + rot[i][2] * ql[2];
+        return eyes[1].Look(qr, u, v, shiftU);
+    };
+    float shiftU = 0;
+    if (both) {
+        struct Pair { float ul, vl, ur, vr, gray; };
+        std::vector<Pair> pairs;
+        bool needed = false;
+        for (int y = 0; y < h; y += 3) {
+            const float fy = r.y1 - (y + 0.5f) / h * (r.y1 - r.y0);
+            for (int x = 0; x < w; x += 3) {
+                float p[3], ul, vl, ur, vr_;
+                point(r.x0 + (x + 0.5f) / w * (r.x1 - r.x0), fy, p);
+                const float wl = eyes[0].Where(p, &ul, &vl);
+                if (wl < 1 && rightEye(p, 0, &ur, &vr_) > 0)
+                    needed = true;
+                if (wl >= 1 && ul > 0.75f && rightEye(p, 0, &ur, &vr_) > 0) { // (near the left eye's inner edge)
+                    float g[3];
+                    eyes[0].Sample(ul, vl, g);
+                    pairs.push_back({ ul, vl, ur, vr_, g[0] + g[1] + g[2] });
+                }
+            }
+        }
+        if (needed && pairs.size() >= 200) {
+            const int range = eyes[1].w / 20; // (up to ~5% of the image width: things ~0.6 m away and further)
+            double best = 1e30, zero = 0;
+            int bestS = 0;
+            for (int sp = -range; sp <= range; ++sp) {
+                const float du = static_cast<float>(sp) / eyes[1].w;
+                double sum = 0;
+                size_t n = 0;
+                for (const Pair& q : pairs) {
+                    const float u = q.ur + du;
+                    if (u < 0 || u > 1)
+                        continue;
+                    float g[3];
+                    eyes[1].Sample(u, q.vr, g);
+                    sum += std::fabs(g[0] + g[1] + g[2] - q.gray);
+                    ++n;
+                }
+                if (n < pairs.size() / 2)
+                    continue;
+                const double mean = sum / n;
+                if (sp == 0)
+                    zero = mean;
+                if (mean < best) {
+                    best = mean;
+                    bestS = sp;
+                }
+            }
+            shiftU = static_cast<float>(bestS) / eyes[1].w;
+            Log("photo: right eye lined up %+d px (difference %.1f, unshifted %.1f, %zu points)", bestS, best / 3, zero / 3, pairs.size());
+        }
+    }
     std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
     int fromRight = 0;
     for (int y = 0; y < h; ++y) {
@@ -793,7 +875,7 @@ bool Camera::Capture(const Input& in)
             point(r.x0 + (x + 0.5f) / w * (r.x1 - r.x0), fy, p);
             float ul = 0, vl = 0, ur = 0, vr_ = 0, l[3] = {}, rc[3] = {};
             const float wl = eyes[0].ok ? eyes[0].Where(p, &ul, &vl) : 0.0f;
-            const float wr = eyes[1].ok ? eyes[1].Where(p, &ur, &vr_) : 0.0f;
+            const float wr = rightEye(p, shiftU, &ur, &vr_);
             if (wl > 0)
                 eyes[0].Sample(ul, vl, l);
             if (wr > 0 && wl < 1) {

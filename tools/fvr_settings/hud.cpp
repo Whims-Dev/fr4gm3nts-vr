@@ -393,7 +393,7 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
     }
     if (line.style == "chips") {
         // Outlined pills that wrap onto as many rows as needed, each row centered.
-        const float padX = 12 * s, padY = 3 * s, gap = 8 * s;
+        const float padX = 22 * s, padY = 6 * s, gap = 10 * s; // roomy, so short words don't look squeezed
         const std::vector<std::string>& chips = line.chips.empty() ? std::vector<std::string>{ line.text } : line.chips;
         std::vector<std::vector<std::pair<const std::string*, float>>> rows(1);
         float rowW = 0, chipH = 0;
@@ -464,9 +464,11 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
     const bool big = line.size >= 1.5f;
     ImFont* font = big ? g_fonts.bold : g_fonts.regular;
     const ImVec2 ts = font->CalcTextSizeA(px, FLT_MAX, 0.0f, line.text.c_str());
+    // Big lines: the font leaves empty room above the digits; pull them up into it.
+    const float lift = big ? ts.y * 0.2f : 0.0f;
     if (dl)
-        dl->AddText(font, px, ImVec2(x + (width - ts.x) * 0.5f, y), U32(color), line.text.c_str());
-    return big ? ts.y * 0.94f + 4 * s : ts.y;
+        dl->AddText(font, px, ImVec2(x + (width - ts.x) * 0.5f, y - lift), U32(color), line.text.c_str());
+    return big ? ts.y * 0.94f - lift + 4 * s : ts.y;
 }
 
 // Groups of wrist lines, stacked and centered in `width`, separated by a short rule.
