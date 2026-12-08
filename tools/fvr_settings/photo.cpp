@@ -156,6 +156,113 @@ void PlayBurst(float gain)
     PlaySoundW(reinterpret_cast<LPCWSTR>(play.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
 
+// The photo as an instant print: rounded paper with a faint grain and a cool gradient, the picture
+// set into it (rounded, a soft inner shadow along its top and left, a slanted sheen across it), and
+// the time it was taken written in the chin.
+std::vector<uint32_t> PolaroidCard(const std::vector<uint32_t>& rgba, int w, int h, int b, int bottom)
+{
+    const int tw = w + 2 * b, th = h + b + bottom;
+    std::vector<uint32_t> card(static_cast<size_t>(tw) * th);
+    const float rc = b * 0.9f, rp = std::max(2.0f, b * 0.35f); // the paper's and the picture's corner radii
+    auto rounded = [](float x, float y, float x0, float y0, float x1, float y1, float r) { // coverage of a rounded box
+        const float cx = std::clamp(x, x0 + r, x1 - r), cy = std::clamp(y, y0 + r, y1 - r);
+        return Clamp01(r - std::hypot(x - cx, y - cy) + 0.5f);
+    };
+    uint32_t seed = 12345;
+    const float inner = b * 0.7f; // the inner shadow's reach
+    for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x) {
+            const float px = x + 0.5f, py = y + 0.5f;
+            const float paperA = rounded(px, py, 0, 0, static_cast<float>(tw), static_cast<float>(th), rc);
+            const float fy = py / th, grain = Noise(seed) * 2.5f;
+            float r = 251 - 13 * fy + grain, g = 249 - 15 * fy + grain, bl = 255 - 6 * fy + grain; // cool white, a touch darker toward the chin
+            const float photoA = rounded(px, py, static_cast<float>(b), static_cast<float>(b), static_cast<float>(b + w), static_cast<float>(b + h), rp);
+            // A hairline lip around the picture (the paper's edge over it).
+            const float lip = rounded(px, py, b - 1.2f, b - 1.2f, b + w + 1.2f, b + h + 1.2f, rp + 1.2f) - photoA;
+            if (lip > 0) {
+                const float k = lip * 0.18f;
+                r += (40 - r) * k, g += (34 - g) * k, bl += (60 - bl) * k;
+            }
+            if (photoA > 0) {
+                const int ix = std::clamp(x - b, 0, w - 1), iy = std::clamp(y - b, 0, h - 1);
+                const uint32_t c = rgba[static_cast<size_t>(iy) * w + ix];
+                float pr = static_cast<float>(c & 0xff), pg = static_cast<float>(c >> 8 & 0xff), pb = static_cast<float>(c >> 16 & 0xff);
+                // Inner shadow: the paper overhangs the picture a little at the top and left.
+                const float dTop = py - b, dLeft = px - b;
+                const float shade = 0.28f * (1 - Clamp01(dTop / inner)) * (1 - Clamp01(dTop / inner)) +
+                                    0.16f * (1 - Clamp01(dLeft / inner)) * (1 - Clamp01(dLeft / inner));
+                pr *= 1 - shade, pg *= 1 - shade, pb *= 1 - shade;
+                // A soft sheen slanting across the upper left of the picture.
+                const float diag = (dLeft / w) + (dTop / h) * 0.8f;
+                const float sheen = 0.10f * std::exp(-((diag - 0.42f) * (diag - 0.42f)) / 0.012f) + 0.05f * Clamp01(1 - diag * 1.6f);
+                pr += (255 - pr) * sheen, pg += (255 - pg) * sheen, pb += (255 - pb) * sheen;
+                r += (pr - r) * photoA, g += (pg - g) * photoA, bl += (pb - bl) * photoA;
+            }
+            card[static_cast<size_t>(y) * tw + x] = Pack(r, g, bl, paperA);
+        }
+    // The time, handwritten in the chin (GDI draws it white on black; that's the coverage).
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_s(&tm, &now);
+    wchar_t day[32], clock[16];
+    wcsftime(day, 32, L"%d %b %Y", &tm);
+    wcsftime(clock, 16, L"%H:%M", &tm);
+    const std::wstring text = std::wstring(day) + L"  \x00B7  " + clock; // (the dot added here: wcsftime mangles it)
+    const int textH = std::max(10, static_cast<int>(bottom * 0.34f));
+    const int areaW = tw - 2 * b, areaH = bottom - b / 2;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = areaW;
+    bi.bmiHeader.biHeight = -areaH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (bmp && bits) {
+        HGDIOBJ oldBmp = SelectObject(dc, bmp);
+        std::memset(bits, 0, static_cast<size_t>(areaW) * areaH * 4);
+        HFONT font = CreateFontW(-textH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH, L"Segoe Print");
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        RECT rr{ 0, 0, areaW, areaH };
+        DrawTextW(dc, text.c_str(), -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        GdiFlush();
+        const uint32_t* cov = static_cast<const uint32_t*>(bits);
+        const int ox = b + static_cast<int>(b * 0.3f), oy = b + h + b / 4;
+        for (int y = 0; y < areaH; ++y)
+            for (int x = 0; x < areaW; ++x) {
+                const float a = (cov[static_cast<size_t>(y) * areaW + x] & 0xff) / 255.0f * 0.85f;
+                const int cx = ox + x, cy = oy + y;
+                if (a <= 0 || cx >= tw || cy >= th)
+                    continue;
+                uint32_t& c = card[static_cast<size_t>(cy) * tw + cx];
+                const float pa = (c >> 24) / 255.0f;
+                c = Pack((c & 0xff) * (1 - a) + 86 * a, (c >> 8 & 0xff) * (1 - a) + 96 * a, (c >> 16 & 0xff) * (1 - a) + 214 * a, pa); // periwinkle ink
+            }
+        // And a small acid-green dot at the chin's right, like a sticker.
+        const float dx = static_cast<float>(tw - b - b * 0.6f), dy = static_cast<float>(b + h + bottom * 0.5f), dr = std::max(3.0f, b * 0.32f);
+        for (int y = static_cast<int>(dy - dr - 2); y <= static_cast<int>(dy + dr + 2); ++y)
+            for (int x = static_cast<int>(dx - dr - 2); x <= static_cast<int>(dx + dr + 2); ++x) {
+                if (x < 0 || y < 0 || x >= tw || y >= th)
+                    continue;
+                const float a = Clamp01(dr - std::hypot(x + 0.5f - dx, y + 0.5f - dy) + 0.5f);
+                uint32_t& c = card[static_cast<size_t>(y) * tw + x];
+                c = Pack((c & 0xff) * (1 - a) + 166 * a, (c >> 8 & 0xff) * (1 - a) + 230 * a, (c >> 16 & 0xff) * (1 - a) + 0 * a, (c >> 24) / 255.0f);
+            }
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+        SelectObject(dc, oldBmp);
+    }
+    if (bmp)
+        DeleteObject(bmp);
+    if (dc)
+        DeleteDC(dc);
+    return card;
+}
+
 void Hold(int hand, unsigned mask) // hide parts of a controller from games for a moment (see the driver's "hold")
 {
     char cmd[32], reply[16];
@@ -355,8 +462,24 @@ bool Camera::Init(ID3D11Device* device, ID3D11DeviceContext* context)
     return m_finder != vr::k_ulOverlayHandleInvalid && m_photo != vr::k_ulOverlayHandleInvalid && m_ring != vr::k_ulOverlayHandleInvalid;
 }
 
+void Camera::HoldMirror(bool on, double now)
+{
+    if (!vr::VRCompositor())
+        return;
+    for (int e = 0; e < 2; ++e) {
+        if (on && !m_mirror[e] && m_device) {
+            vr::VRCompositor()->GetMirrorTextureD3D11(e ? vr::Eye_Right : vr::Eye_Left, m_device, reinterpret_cast<void**>(&m_mirror[e]));
+            m_mirrorSince = now;
+        } else if (!on && m_mirror[e]) {
+            vr::VRCompositor()->ReleaseMirrorTextureD3D11(m_mirror[e]);
+            m_mirror[e] = nullptr;
+        }
+    }
+}
+
 void Camera::Shutdown()
 {
+    HoldMirror(false, 0);
     if (m_finder != vr::k_ulOverlayHandleInvalid)
         vr::VROverlay()->DestroyOverlay(m_finder);
     if (m_photo != vr::k_ulOverlayHandleInvalid)
@@ -530,7 +653,7 @@ struct EyeImage
 {
     bool ok = false;
     vr::HmdMatrix34_t toEye{}; // the head (when the outline showed) -> this eye (now)
-    float L = -1, R = 1, T = -1, B = 1; // its image edges as tangents (top < 0: y down)
+    float L = -1, R = 1, T = -1, B = 1; // its image edges as OpenVR raw tangents: T is the DOWNWARD edge (tan of the down angle, < 0), B the upward one
     int w = 0, h = 0;
     bool bgra = false;
     std::vector<uint32_t> px; // as stored (RGBA or BGRA)
@@ -545,7 +668,7 @@ struct EyeImage
         if (q[2] > -1e-3f)
             return 0;
         *u = (q[0] / -q[2] - L) / (R - L);
-        *v = (q[1] / q[2] - T) / (B - T);
+        *v = (B + q[1] / q[2]) / (B - T); // (OpenVR's "top" is the downward edge, "bottom" the upward one)
         return Clamp01(std::min(std::min(*u, 1 - *u), std::min(*v, 1 - *v)) / 0.03f);
     }
     // Bilinear, as linear 0..255 floats (r, g, b).
@@ -586,8 +709,10 @@ bool Camera::Capture(const Input& in)
         EyeImage& ei = eyes[e];
         ei.toEye = Mul(Inverse(Mul(head, vr::VRSystem()->GetEyeToHeadTransform(which))), m_photoHead);
         vr::VRSystem()->GetProjectionRaw(which, &ei.L, &ei.R, &ei.T, &ei.B);
-        ID3D11ShaderResourceView* srv = nullptr;
-        vr::VRCompositor()->GetMirrorTextureD3D11(which, m_device, reinterpret_cast<void**>(&srv));
+        ID3D11ShaderResourceView* srv = m_mirror[e]; // (held since framing began; see HoldMirror)
+        const bool held = srv != nullptr;
+        if (!held)
+            vr::VRCompositor()->GetMirrorTextureD3D11(which, m_device, reinterpret_cast<void**>(&srv));
         if (!srv)
             continue;
         ComPtr<ID3D11Resource> res;
@@ -620,7 +745,16 @@ bool Camera::Capture(const Input& in)
                 ei.ok = true;
             }
         }
-        vr::VRCompositor()->ReleaseMirrorTextureD3D11(srv);
+        if (!held)
+            vr::VRCompositor()->ReleaseMirrorTextureD3D11(srv);
+    }
+    {   // (in the log: a stale or black picture shows as the same or a zero brightness)
+        double sum = 0;
+        size_t n = 0;
+        for (const EyeImage& ei : eyes)
+            for (size_t i = 0; i < ei.px.size(); i += 97, ++n)
+                sum += (ei.px[i] & 0xFF) + ((ei.px[i] >> 8) & 0xFF) + ((ei.px[i] >> 16) & 0xFF);
+        Log("photo: mirror held %.2f s, brightness %.1f", m_mirror[0] || m_mirror[1] ? m_last - m_mirrorSince : -1.0, n ? sum / (3.0 * n) : 0.0);
     }
     if (!eyes[0].ok && !eyes[1].ok) {
         Log("photo: no mirror texture");
@@ -720,9 +854,7 @@ void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
 {
     const int b = std::max(6, w * 35 / 1000), bottom = b * 3;
     const int tw = w + 2 * b, th = h + b + bottom;
-    std::vector<uint32_t> card(static_cast<size_t>(tw) * th, Pack(246, 243, 255, 1));
-    for (int y = 0; y < h; ++y)
-        std::copy_n(rgba.begin() + static_cast<std::ptrdiff_t>(y) * w, w, card.begin() + static_cast<std::ptrdiff_t>(y + b) * tw + b);
+    std::vector<uint32_t> card = PolaroidCard(rgba, w, h, b, bottom);
     D3D11_TEXTURE2D_DESC td{};
     td.Width = tw;
     td.Height = th;
@@ -737,7 +869,7 @@ void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
         return;
     m_card = std::move(card);
     m_cardW = tw, m_cardH = th;
-    m_buttonR = std::max(14.0f, std::min(tw, th) * 0.075f);
+    m_buttonR = std::max(16.0f, std::min(tw, th) * 0.085f);
     m_buttonX = tw - b - m_buttonR * 1.25f, m_buttonY = b + m_buttonR * 1.25f; // inside the picture's top-right corner
     m_keepX = b + m_buttonR * 1.25f, m_keepY = m_buttonY;                       // and its top-left one
     m_keeping = false;
@@ -836,6 +968,8 @@ bool Camera::Update(const Input& in, double now)
         break;
     }
 
+    HoldMirror(m_phase == Phase::Framing || m_phase == Phase::Capturing, now);
+
     // The viewfinder: the outline while framing, then the flash where the picture was taken.
     const bool framing = m_phase == Phase::Framing && now - m_since > kShowAfter;
     const float flash = static_cast<float>(1.0 - (now - m_flashAt) / 0.2);
@@ -895,7 +1029,26 @@ void Camera::DrawCard(int state)
             return;
         uint32_t& c = m_cardShown[static_cast<size_t>(y) * m_cardW + x];
         const float k = 1 - a;
-        c = Pack((c & 0xff) * k + r * a, (c >> 8 & 0xff) * k + g * a, (c >> 16 & 0xff) * k + b * a, 1);
+        c = Pack((c & 0xff) * k + r * a, (c >> 8 & 0xff) * k + g * a, (c >> 16 & 0xff) * k + b * a, (c >> 24) / 255.0f);
+    };
+    // Under and around a button: a soft shadow below it and (lit) a glow ring; on it, a light rim
+    // and a little gloss across its top. `d` is the distance from its middle, `py` how far below it.
+    auto halo = [&](int x, int y, float px, float py, float d, float R0, bool lit, float gr, float gg, float gb) {
+        const float ds = std::hypot(px, py - R0 * 0.14f); // (the shadow sits a little lower)
+        const float sh = Clamp01(1 - (ds - R0 * 0.85f) / (R0 * 0.45f));
+        if (d > R0 - 0.5f) {
+            blend(x, y, 10, 4, 18, sh * sh * 0.34f);
+            if (lit) {
+                const float g = Clamp01(1 - (d - R0) / (R0 * 0.5f));
+                blend(x, y, gr, gg, gb, g * g * 0.55f);
+            }
+        }
+    };
+    auto rim = [&](int x, int y, float d, float py, float R0, float sc) {
+        const float ring = Clamp01(1.0f - std::fabs(d - (R0 - 1.6f * sc)) / (1.1f * sc));
+        blend(x, y, 246, 243, 255, ring * 0.30f);
+        const float gloss = Clamp01(-py / R0) * Clamp01(R0 - 2.5f * sc - d) * 0.14f;
+        blend(x, y, 255, 255, 255, gloss);
     };
     // The bin, as distances (pixels) to its parts: lid bar, handle, body (with two slots).
     const float s = Rd / 22.0f; // drawn on a 44-px disc, scaled
@@ -903,17 +1056,20 @@ void Camera::DrawCard(int state)
         const float dx = std::max(x0 - px, px - x1), dy = std::max(y0 - py, py - y1);
         return std::max(dx, dy);
     };
-    const int x0 = static_cast<int>(cx - Rd - 4), x1 = static_cast<int>(cx + Rd + 4), y0 = static_cast<int>(cy - Rd - 4), y1 = static_cast<int>(cy + Rd + 4);
+    const float ext = Rd * 1.55f + 4;
+    const int x0 = static_cast<int>(cx - ext), x1 = static_cast<int>(cx + ext), y0 = static_cast<int>(cy - ext), y1 = static_cast<int>(cy + ext);
     for (int y = y0; y <= y1; ++y)
         for (int x = x0; x <= x1; ++x) {
             const float px = x + 0.5f - cx, py = y + 0.5f - cy, d = std::sqrt(px * px + py * py);
+            halo(x, y, px, py, d, Rd, hot || armed, 255, 106, 77);
             const float disc = Clamp01(Rd - d + 0.5f);
             if (disc <= 0)
                 continue;
             if (hot || armed)
                 blend(x, y, 255, 106, 77, disc); // coral
             else
-                blend(x, y, 18, 6, 11, disc * 0.82f); // ink
+                blend(x, y, 18, 6, 11, disc * 0.84f); // ink
+            rim(x, y, d, py, Rd, s);
             if (armed) { // a white ring just inside the edge
                 const float ring = Clamp01(1.0f - std::fabs(d - (Rd - 3.5f * s)) / (1.2f * s));
                 blend(x, y, 246, 243, 255, ring);
@@ -935,16 +1091,19 @@ void Camera::DrawCard(int state)
             const float h = Clamp01(((px - ax) * dx + (py - ay) * dy) / l);
             return std::hypot(px - ax - dx * h, py - ay - dy * h);
         };
-        for (int y = static_cast<int>(ky - R - 3); y <= static_cast<int>(ky + R + 3); ++y)
-            for (int x = static_cast<int>(kx - R - 3); x <= static_cast<int>(kx + R + 3); ++x) {
+        const float kext = R * 1.55f + 4;
+        for (int y = static_cast<int>(ky - kext); y <= static_cast<int>(ky + kext); ++y)
+            for (int x = static_cast<int>(kx - kext); x <= static_cast<int>(kx + kext); ++x) {
                 const float px = x + 0.5f - kx, py = y + 0.5f - ky, d = std::sqrt(px * px + py * py);
+                halo(x, y, px, py, d, R, keepHot, 166, 230, 0);
                 const float disc = Clamp01(R - d + 0.5f);
                 if (disc <= 0)
                     continue;
                 if (keepHot)
                     blend(x, y, 166, 230, 0, disc);
                 else
-                    blend(x, y, 18, 6, 11, disc * 0.82f);
+                    blend(x, y, 18, 6, 11, disc * 0.84f);
+                rim(x, y, d, py, R, ks);
                 const float bx = px / ks, by = py / ks;
                 const float check = std::min(seg(bx, by, -9.0f, 0.5f, -3.0f, 7.0f), seg(bx, by, -3.0f, 7.0f, 9.5f, -7.0f)) - 2.6f;
                 const float ink = Clamp01(0.5f - check * ks) * disc;
@@ -1102,23 +1261,45 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         }
     }
     // The buttons: either hand's laser on one, trigger pulled. Keep puts it away at once; Delete
-    // takes two pulls (within 3 s).
+    // takes two pulls (within 4 s).
+    // A pull is a squeeze past 60% from a trigger let go below 30% (however slowly it's squeezed),
+    // and it counts for a button the laser was on up to 0.25 s ago (pulling the trigger nudges
+    // the controller off it).
     bool pointed = false, keepPointed = false;
     m_dotHot[0] = m_dotHot[1] = false;
     for (int h = 0; h < 2; ++h) {
-        const bool pulled = in.trigger[h] > 0.7f && m_triggerWas[h] < 0.3f;
-        m_triggerWas[h] = in.trigger[h];
-        if (!hit[h])
+        if (in.trigger[h] < 0.3f)
+            m_triggerReady[h] = true;
+        const bool pulled = m_triggerReady[h] && in.trigger[h] > 0.6f;
+        if (pulled)
+            m_triggerReady[h] = false;
+        int on = 0; // 1 Delete, 2 Keep
+        if (hit[h]) {
+            const float u = (hx[h] / m_photoW + 0.5f) * m_cardW, v = (0.5f - hy[h] / m_photoH) * m_cardH;
+            const float reach = m_buttonR * 1.75f;
+            const float dk = std::hypot(u - m_keepX, v - m_keepY), dd = std::hypot(u - m_buttonX, v - m_buttonY);
+            if (dd <= reach && dd <= dk)
+                on = 1;
+            else if (dk <= reach)
+                on = 2;
+        }
+        if (on) {
+            m_hoverButton[h] = on;
+            m_hoverAt[h] = now;
+        } else if (now - m_hoverAt[h] < 0.25 && m_hoverButton[h]) {
+            on = m_hoverButton[h]; // (just slipped off it)
+        } else {
+            m_hoverButton[h] = 0;
+        }
+        if (!on)
             continue;
-        const float u = (hx[h] / m_photoW + 0.5f) * m_cardW, v = (0.5f - hy[h] / m_photoH) * m_cardH;
-        const bool onKeep = std::hypot(u - m_keepX, v - m_keepY) <= m_buttonR * 1.3f;
-        if (!onKeep && std::hypot(u - m_buttonX, v - m_buttonY) > m_buttonR * 1.3f)
-            continue;
+        const bool onKeep = on == 2;
         (onKeep ? keepPointed : pointed) = true;
-        m_dotHot[h] = true;
+        m_dotHot[h] = hit[h];
         Hold(h, 2); // (games don't get this trigger while it's on a button)
         if (!pulled)
             continue;
+        m_hoverButton[h] = 0;
         Buzz(h);
         if (onKeep) {
             Log("photo: Keep pressed (put away)");
@@ -1137,7 +1318,7 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
             StartBurst(in, now);
             return;
         }
-        m_deleteArmedUntil = now + 3.0;
+        m_deleteArmedUntil = now + 4.0;
     }
     const bool armed = now < m_deleteArmedUntil;
     if (pointed || keepPointed || armed)
@@ -1584,6 +1765,166 @@ void Camera::DrawBurst(float t)
         vr::Texture_t tex{ m_burstTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
         vr::VROverlay()->SetOverlayTexture(m_burst, &tex);
     }
+}
+
+// --test-mirror <folder>: with SteamVR running, saves each eye's mirror image with a cross where
+// the photo math says each controller (and the eye's straight-ahead) should be. If the crosses sit
+// off the controllers, the photo crop is off by the same amount.
+bool TestMirror(const fs::path& dir)
+{
+    vr::EVRInitError err = vr::VRInitError_None;
+    vr::VR_Init(&err, vr::VRApplication_Overlay);
+    if (err != vr::VRInitError_None) {
+        Log("test-mirror: SteamVR: %s", vr::VR_GetVRInitErrorAsEnglishDescription(err));
+        return false;
+    }
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)))
+        return false;
+    ID3D11ShaderResourceView* srv[2] = {};
+    for (int e = 0; e < 2; ++e)
+        vr::VRCompositor()->GetMirrorTextureD3D11(e ? vr::Eye_Right : vr::Eye_Left, device.Get(), reinterpret_cast<void**>(&srv[e]));
+    // Three small magenta squares riding on the headset, 1.5 m ahead: straight ahead, 0.4 m up and
+    // 0.4 m down. Crosses are drawn where the photo math puts them; they should land on the squares.
+    const float marks[3][3] = { { 0, 0, -1.5f }, { 0, 0.4f, -1.5f }, { 0, -0.4f, -1.5f } };
+    vr::VROverlayHandle_t mark[3] = {};
+    std::vector<uint8_t> magenta(32 * 32 * 4);
+    for (size_t i = 0; i < magenta.size(); i += 4)
+        magenta[i] = 255, magenta[i + 1] = 0, magenta[i + 2] = 255, magenta[i + 3] = 255;
+    for (int k = 0; k < 3; ++k) {
+        char key[48];
+        snprintf(key, sizeof(key), "fragmentsvr.mirrortest%d", k);
+        if (vr::VROverlay()->CreateOverlay(key, key, &mark[k]) != vr::VROverlayError_None)
+            continue;
+        vr::VROverlay()->SetOverlayRaw(mark[k], magenta.data(), 32, 32, 4);
+        vr::VROverlay()->SetOverlayWidthInMeters(mark[k], 0.04f);
+        vr::VROverlay()->SetOverlaySortOrder(mark[k], 10);
+        const vr::HmdMatrix34_t at = { { { 1, 0, 0, marks[k][0] }, { 0, 1, 0, marks[k][1] }, { 0, 0, 1, marks[k][2] } } };
+        vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(mark[k], vr::k_unTrackedDeviceIndex_Hmd, &at);
+        vr::VROverlay()->ShowOverlay(mark[k]);
+    }
+    Sleep(500); // (let SteamVR fill them)
+    vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
+    vr::VRCompositor()->GetLastPoses(poses, vr::k_unMaxTrackedDeviceCount, nullptr, 0);
+    const vr::HmdMatrix34_t head = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    for (int e = 0; e < 2; ++e) {
+        if (!srv[e])
+            continue;
+        const vr::EVREye which = e ? vr::Eye_Right : vr::Eye_Left;
+        float L, R, T, B;
+        vr::VRSystem()->GetProjectionRaw(which, &L, &R, &T, &B);
+        const vr::HmdMatrix34_t e2h = vr::VRSystem()->GetEyeToHeadTransform(which);
+        const vr::HmdMatrix34_t toEye = Inverse(Mul(head, e2h)); // room -> eye
+        ComPtr<ID3D11Resource> res;
+        srv[e]->GetResource(&res);
+        ComPtr<ID3D11Texture2D> src;
+        res.As(&src);
+        D3D11_TEXTURE2D_DESC d{};
+        src->GetDesc(&d);
+        Log("test-mirror: eye %d: %ux%u format %d; raw L %.3f R %.3f T %.3f B %.3f; eye-to-head offset %.4f %.4f %.4f", e, d.Width, d.Height, d.Format,
+            L, R, T, B, e2h.m[0][3], e2h.m[1][3], e2h.m[2][3]);
+        D3D11_TEXTURE2D_DESC sd = d;
+        sd.MipLevels = sd.ArraySize = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.MiscFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device->CreateTexture2D(&sd, nullptr, &staging)))
+            continue;
+        context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, src.Get(), 0, nullptr);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+            continue;
+        const int w = static_cast<int>(d.Width), h = static_cast<int>(d.Height);
+        const bool bgra = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        std::vector<uint32_t> px(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y) {
+            const uint32_t* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch);
+            for (int x = 0; x < w; ++x) {
+                uint32_t c = row[x];
+                if (bgra)
+                    c = (c & 0xff00ff00u) | ((c & 0xff) << 16) | ((c >> 16) & 0xff);
+                px[static_cast<size_t>(y) * w + x] = c | 0xff000000u;
+            }
+        }
+        context->Unmap(staging.Get(), 0);
+        auto cross = [&](float u, float v, uint32_t color) {
+            const int cx = static_cast<int>(u * w), cy = static_cast<int>(v * h);
+            for (int k = -40; k <= 40; ++k)
+                for (int t = -2; t <= 2; ++t) {
+                    if (cx + k >= 0 && cx + k < w && cy + t >= 0 && cy + t < h)
+                        px[static_cast<size_t>(cy + t) * w + cx + k] = color;
+                    if (cx + t >= 0 && cx + t < w && cy + k >= 0 && cy + k < h)
+                        px[static_cast<size_t>(cy + k) * w + cx + t] = color;
+                }
+        };
+        { // every magenta run down the middle column (the squares), top to bottom
+            const vr::HmdMatrix34_t he = Inverse(e2h);
+            const float qx = he.m[0][3], qz = -1.5f + he.m[2][3]; // (the squares' column, seen from this eye)
+            const int x = static_cast<int>((qx / -qz - L) / (R - L) * w);
+            int start = -1;
+            for (int y = 0; y <= h; ++y) {
+                const uint32_t c = y < h ? px[static_cast<size_t>(y) * w + x] : 0;
+                const bool on = (c & 0xff) > 200 && ((c >> 8) & 0xff) < 60 && ((c >> 16) & 0xff) > 200;
+                if (on && start < 0)
+                    start = y;
+                if (!on && start >= 0) {
+                    Log("test-mirror: eye %d: square from y %d to %d (middle %d, v %.4f)", e, start, y - 1, (start + y - 1) / 2, (start + y - 1) * 0.5 / h);
+                    start = -1;
+                }
+            }
+        }
+        cross((0 - L) / (R - L), B / (B - T), 0xff00ffffu); // straight ahead: yellow
+        const vr::HmdMatrix34_t headToEye = Inverse(e2h);
+        for (int k = 0; k < 3; ++k) {
+            float q[3];
+            for (int r = 0; r < 3; ++r)
+                q[r] = headToEye.m[r][0] * marks[k][0] + headToEye.m[r][1] * marks[k][1] + headToEye.m[r][2] * marks[k][2] + headToEye.m[r][3];
+            const float u = (q[0] / -q[2] - L) / (R - L), v = (B + q[1] / q[2]) / (B - T);
+            const int pxu = static_cast<int>(u * w), pxv = static_cast<int>(v * h);
+            double sx = 0, sy = 0;
+            int n = 0;
+            for (int y = std::max(0, pxv - 400); y < std::min(h, pxv + 400); ++y)
+                for (int x = std::max(0, pxu - 400); x < std::min(w, pxu + 400); ++x) {
+                    const uint32_t c = px[static_cast<size_t>(y) * w + x];
+                    if ((c & 0xff) > 200 && ((c >> 8) & 0xff) < 60 && ((c >> 16) & 0xff) > 200)
+                        sx += x, sy += y, ++n;
+                }
+            if (n)
+                Log("test-mirror: eye %d: mark %d predicted px %d, %d; found px %.0f, %.0f (%d px) -> off by %.0f, %.0f", e, k, pxu, pxv, sx / n, sy / n, n,
+                    sx / n - pxu, sy / n - pxv);
+            else
+                Log("test-mirror: eye %d: mark %d predicted px %d, %d; not found", e, k, pxu, pxv);
+            cross(u, v, 0xffffffffu); // white: where the square should be
+        }
+        for (int role = 1; role <= 2; ++role) {
+            const vr::TrackedDeviceIndex_t i = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(static_cast<vr::ETrackedControllerRole>(role));
+            if (i >= vr::k_unMaxTrackedDeviceCount || !poses[i].bPoseIsValid)
+                continue;
+            const vr::HmdMatrix34_t& c = poses[i].mDeviceToAbsoluteTracking;
+            float q[3];
+            for (int r = 0; r < 3; ++r)
+                q[r] = toEye.m[r][0] * c.m[0][3] + toEye.m[r][1] * c.m[1][3] + toEye.m[r][2] * c.m[2][3] + toEye.m[r][3];
+            if (q[2] > -1e-3f)
+                continue;
+            const float u = (q[0] / -q[2] - L) / (R - L), v = (B + q[1] / q[2]) / (B - T);
+            Log("test-mirror: eye %d: %s controller at u %.3f v %.3f", e, role == 1 ? "left" : "right", u, v);
+            cross(u, v, role == 1 ? 0xffff00ffu : 0xff00ff00u); // left magenta, right green
+        }
+        const std::string png = EncodePng(px, w, h);
+        std::ofstream f(dir / (e ? L"mirror_right.png" : L"mirror_left.png"), std::ios::binary);
+        f.write(png.data(), static_cast<std::streamsize>(png.size()));
+        vr::VRCompositor()->ReleaseMirrorTextureD3D11(srv[e]);
+    }
+    for (vr::VROverlayHandle_t m : mark)
+        if (m)
+            vr::VROverlay()->DestroyOverlay(m);
+    vr::VR_Shutdown();
+    return true;
 }
 
 bool Camera::TestRender(const fs::path& dir)

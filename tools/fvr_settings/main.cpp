@@ -100,6 +100,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         photo::Camera cam;
         return cam.TestRender(dir) ? 0 : 2;
     }
+    if (const size_t tm = a.find(L"--test-mirror"); tm != std::wstring::npos) {
+        std::wstring dir = a.substr(tm + 13);
+        dir.erase(0, dir.find_first_not_of(L" \""));
+        dir.erase(dir.find_last_not_of(L" \"") + 1);
+        OpenLog(L"fvr_mirror_test.log");
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        return photo::TestMirror(dir) ? 0 : 2;
+    }
     if (const size_t tb = a.find(L"--test-bundled"); tb != std::wstring::npos) {
         // --test-bundled <bundled folder>: starts the add-on host with that bundled folder (user folder: FVR_ADDONS_DIR) and logs what it did.
         OpenLog(L"fvr_bundled_test.log");

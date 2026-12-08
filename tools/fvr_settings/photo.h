@@ -29,6 +29,8 @@
 
 namespace photo {
 
+bool TestMirror(const std::filesystem::path& dir); // --test-mirror (see photo.cpp)
+
 struct Input
 {
     bool valid[2] = {};                    // each controller tracked
@@ -111,6 +113,12 @@ private:
 
     enum class Phase { Idle, Framing, Capturing, Done } m_phase = Phase::Idle;
     double m_since = 0, m_last = 0, m_captureAt = 0, m_flashAt = -100, m_photoAt = -100;
+    // SteamVR's mirror images of each eye, held from the start of framing to the picture: SteamVR
+    // only keeps them up to date while someone holds them, so asking at the shutter got the image
+    // from the last time (black the first time, the previous photo after that).
+    ID3D11ShaderResourceView* m_mirror[2] = {};
+    double m_mirrorSince = 0;
+    void HoldMirror(bool on, double now);
     float m_still = 0;
     float m_steady[2][3] = {}; // hand positions with the jitter smoothed out (in the room)
     float m_was[2][3] = {};
@@ -133,7 +141,9 @@ private:
     bool m_keeping = false;            // Keep pressed: shrinking away
     double m_keepAt = 0;
     double m_deleteArmedUntil = 0;
-    float m_triggerWas[2] = { 1, 1 };
+    bool m_triggerReady[2] = {};     // (let go below 30% since the last pull)
+    int m_hoverButton[2] = {};       // the photo button each laser was last on (1 Delete, 2 Keep)
+    double m_hoverAt[2] = { -1, -1 };
     int m_holder = -1;                 // the hand holding it
     vr::HmdMatrix34_t m_grabOffset{};  // hand -> photo while held
     bool m_placed = false;             // grabbed at least once: stays where it was let go

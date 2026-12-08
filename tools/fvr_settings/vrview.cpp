@@ -18,7 +18,7 @@ cbuffer C : register(b0)
 {
     float4 rect;           // eye modes: the part of the eye image to show
     float4 eyeRows[6];     // steadycam: camera -> left eye rotation (rows 0-2), right eye (3-5)
-    float4 eyeTan[2];      // each eye's image edges as tangents: left, right, top, bottom (top < 0)
+    float4 eyeTan[2];      // each eye's image edges as OpenVR raw tangents: left, right, top (= the downward edge), bottom (= upward)
     float4 view;           // steadycam: tan of half the view's width, height
 };
 Texture2D tex : register(t0);
@@ -42,7 +42,9 @@ float2 Project(float3 d, float4 t, out float weight)
     if (d.z > -1e-4)
         return float2(0, 0);
     const float2 tanXY = float2(d.x / -d.z, d.y / d.z); // (right, down)
-    const float2 uv = (tanXY - t.xz) / (t.yw - t.xz);
+    // (OpenVR's "top" (t.z) is the DOWNWARD edge and "bottom" (t.w) the upward one, so the
+    // picture's top row is t.w.)
+    const float2 uv = float2((tanXY.x - t.x) / (t.y - t.x), (tanXY.y + t.w) / (t.w - t.z));
     const float2 edge = min(uv, 1 - uv);
     weight = saturate(min(edge.x, edge.y) / 0.03);
     return uv;
