@@ -55,6 +55,14 @@ public:
     // Next encoded frame will be a keyframe (a receiver joined or lost data).
     void RequestKeyframe() { m_keyframeRequested = true; }
 
+    // The headset isn't showing our picture (its own menu / boundary editor / asleep): skip
+    // encoding until it's back, then start with a keyframe (any thread).
+    void SetPaused(bool paused)
+    {
+        if (m_paused.exchange(paused) && !paused)
+            m_keyframeRequested = true;
+    }
+    bool Paused() const { return m_paused.load(); }
 
     // Writes the next `seconds` of video to a .h265 file. Returns the path, or an error message.
     std::string StartRecording(double seconds);
@@ -121,6 +129,7 @@ private:
     std::condition_variable m_queueCv;
     std::deque<int> m_queue;
     std::atomic<bool> m_keyframeRequested{ true };
+    std::atomic<bool> m_paused{ false };
     std::atomic<uint32_t> m_pendingBitrate{ 0 };
 
     std::mutex m_callbackMutex;

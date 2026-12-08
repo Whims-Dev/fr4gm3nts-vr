@@ -108,6 +108,8 @@ private:
     std::wstring m_appApkPath;
     uint32_t m_appVersionCode = 0;
     std::string m_appUpdateState; // for StatsLines: "", "sending", "sent <code>", "failed" (under m_peerMutex)
+    proto::HeadsetPerf m_perf{};   // under m_peerMutex
+    double m_perfTime = -1;          // when m_perf arrived (VsyncClock), -1 = never
     proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f }; // under m_peerMutex
 
     std::atomic<uint32_t> m_frameIndex{ 0 };

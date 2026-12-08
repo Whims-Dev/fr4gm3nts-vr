@@ -5,6 +5,7 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <wincodec.h>
+#include <d3dcompiler.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,13 +30,17 @@ namespace {
 constexpr int kFinderSize = 1024;     // the viewfinder's texture: the frame is drawn into its top-left corner, square pixels
 constexpr int kRingSize = 256;        // the hold-still ring's own texture (sharp however big the frame is)
 constexpr float kShowAfter = 0.2f;    // seconds in the pose before the outline shows (no flicker while grabbing)
-constexpr float kCountAfter = 1.0f;   // ...and before the countdown circle starts (user: not straight away)
+constexpr float kCountAfter = 1.0f;   // held still this long before the countdown circle starts (user: not straight away)
+constexpr float kMoveReset = 0.1f;    // moving for this long = adjusting the frame: countdown gone, the wait starts over
 constexpr float kStillSpeed = 0.12f;  // m/s: slower than this counts as still
-constexpr float kPhotoTime = 3.2f;    // the photo card's time in front of you
+constexpr float kPhotoTime = 4.2f;    // the photo card's time in front of you (developed for the last ~1.5 s of it)
+constexpr float kDevelopTime = 2.4f;  // the picture coming up out of the dark, after the flash
 constexpr float kThrowSpeed = 1.4f;   // m/s: let go faster than this = thrown
 constexpr float kFlyTime = 3.0f;      // longest it flies before bursting in the air (it bursts where it lands)
 constexpr float kBurstTime = 0.8f;    // the burst's length
-constexpr int kBurstSize = 640;       // the burst's texture
+constexpr int kBurstSize = 832;       // the burst's texture (2026-12-08: 640 at up to 4 m wide was blurry)
+constexpr float kBurstScale = 0.55f;  // the burst's size and the pieces' speeds, vs the first version (user: too big)
+constexpr float kBurstPx = kBurstSize / 640.0f; // pixel-sized details (lines, sparks) keep their look
 constexpr int kStarBins = 2048;       // a starburst's radius, looked up by angle
 constexpr unsigned kTriggerTouch = 1u << 6;
 constexpr unsigned kThumbTouches = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 8); // A/B (X/Y), stick, thumbrest
@@ -417,6 +422,8 @@ bool Camera::Init(ID3D11Device* device, ID3D11DeviceContext* context)
 {
     m_device = device;
     m_context = context;
+    if (!BuildCompose())
+        Log("photo: couldn't build the card shader (the photo shows without developing)");
     D3D11_TEXTURE2D_DESC td{};
     td.Width = td.Height = kFinderSize;
     td.MipLevels = td.ArraySize = 1;
@@ -616,13 +623,37 @@ void Camera::DrawViewfinder(const Rect& r, float progress, float flash)
 }
 
 // The hold-still ring: a dark track filling green clockwise from the top, with a soft dark disc
-// behind it so it reads on bright scenes.
+// behind it so it reads on bright scenes. Before the countdown (progress 0): a crosshair marking
+// the middle of the frame (user, 2026-12-08).
 void Camera::DrawRing(float progress)
 {
     if (std::fabs(progress - m_ringDrawn) < 0.002f)
         return;
     m_ringDrawn = progress;
     const int n = kRingSize;
+    if (progress <= 0) {
+        // A small thin + (a camera's center mark), with a soft dark edge for bright scenes.
+        const float c = n * 0.5f, gap = 0.0f, len = n * 0.2f, half = n * 0.008f, edge = n * 0.018f;
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) {
+                const float x = std::fabs(i + 0.5f - c), y = std::fabs(j + 0.5f - c);
+                // Distance to the nearest arm: along an axis, between gap and len.
+                const auto arm = [&](float along, float across) {
+                    const float out = along < gap ? gap - along : along > len ? along - len : 0.0f;
+                    return std::sqrt(out * out + across * across);
+                };
+                const float d = std::min(arm(x, y), arm(y, x));
+                const float line = Clamp01(half - d + 0.5f);
+                const float shadow = Clamp01(half + edge - d) * 0.45f;
+                const float a = line + shadow * (1 - line);
+                const float k = a > 0 ? line / a : 0;
+                m_ringPixels[static_cast<size_t>(j) * n + i] = Pack(246 * k, 243 * k, 255 * k, a);
+            }
+        m_context->UpdateSubresource(m_ringTex.Get(), 0, nullptr, m_ringPixels.data(), n * 4, 0);
+        vr::Texture_t tex{ m_ringTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+        vr::VROverlay()->SetOverlayTexture(m_ring, &tex);
+        return;
+    }
     const float c = n * 0.5f, R = n * 0.34f, T = n * 0.085f; // ring radius and thickness, pixels
     const float end = progress * 6.2831853f;
     for (int j = 0; j < n; ++j)
@@ -943,12 +974,24 @@ void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
     td.MipLevels = td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT; // (the Delete button's look changes)
+    td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     const D3D11_SUBRESOURCE_DATA init{ card.data(), static_cast<UINT>(tw * 4), 0 };
-    m_photoTex.Reset();
+    m_photoTex.Reset(), m_buttonsTex.Reset(), m_cardOutTex.Reset();
+    m_photoSrv.Reset(), m_buttonsSrv.Reset(), m_cardOutRtv.Reset();
     if (FAILED(m_device->CreateTexture2D(&td, &init, &m_photoTex)))
         return;
+    m_cardShown.assign(static_cast<size_t>(tw) * th, 0); // the buttons layer: clear but for the buttons
+    const D3D11_SUBRESOURCE_DATA clear{ m_cardShown.data(), static_cast<UINT>(tw * 4), 0 };
+    m_device->CreateTexture2D(&td, &clear, &m_buttonsTex);
+    D3D11_TEXTURE2D_DESC od = td;
+    od.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    m_device->CreateTexture2D(&od, nullptr, &m_cardOutTex);
+    if (m_buttonsTex && m_cardOutTex && m_composePs) {
+        m_device->CreateShaderResourceView(m_photoTex.Get(), nullptr, &m_photoSrv);
+        m_device->CreateShaderResourceView(m_buttonsTex.Get(), nullptr, &m_buttonsSrv);
+        m_device->CreateRenderTargetView(m_cardOutTex.Get(), nullptr, &m_cardOutRtv);
+    }
     m_card = std::move(card);
     m_cardW = tw, m_cardH = th;
     m_buttonR = std::max(16.0f, std::min(tw, th) * 0.085f);
@@ -957,12 +1000,14 @@ void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
     m_keeping = false;
     m_buttonState = -1;
     m_deleteArmedUntil = 0;
+    m_picX = b, m_picY = b, m_picW = w, m_picH = h;
+    m_developAt = m_last + 0.2; // (after the flash)
+    m_develop = 0;
+    m_developDrawn = -1;
     DrawCard(0);
     m_holder = -1;
     m_placed = m_flying = false;
     if (vr::VROverlay()) {
-        vr::Texture_t tex{ m_photoTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
-        vr::VROverlay()->SetOverlayTexture(m_photo, &tex);
         vr::VROverlay()->SetOverlayTexelAspect(m_photo, 1.0f);
     }
     m_photoShown = true;
@@ -1010,6 +1055,8 @@ bool Camera::Update(const Input& in, double now)
             m_phase = Phase::Framing;
             m_since = now;
             m_still = 0;
+            m_moving = 0;
+            m_countFrom = now + kCountAfter;
         }
         break;
     case Phase::Framing:
@@ -1018,8 +1065,17 @@ bool Camera::Update(const Input& in, double now)
             break;
         }
         m_rect = r;
-        if (now - m_since > kCountAfter)
-            m_still = speed < kStillSpeed ? m_still + dt : std::max(0.0f, m_still - 3 * dt);
+        // Adjusting the frame (moving for a moment) empties the countdown and restarts the wait, so
+        // the circle only comes back after the hands are still again for kCountAfter. A brief wobble
+        // only pauses it. (2026-12-08: the wait used to count from the pose's start only, and the
+        // circle drained and refilled while adjusting, so it kept flashing.)
+        m_moving = speed < kStillSpeed ? 0.0f : m_moving + dt;
+        if (m_moving > kMoveReset) {
+            m_still = 0;
+            m_countFrom = now + kCountAfter;
+        } else if (speed < kStillSpeed && now >= m_countFrom) {
+            m_still += dt;
+        }
         progress = Clamp01(m_still / std::max(0.1f, m_set.hold));
         if (progress >= 1) { // the picture, a moment after the outline is gone (so it isn't in it)
             m_phase = Phase::Capturing;
@@ -1076,9 +1132,34 @@ bool Camera::Update(const Input& in, double now)
         vr::VROverlay()->HideOverlay(m_finder);
         m_finderShown = false;
     }
-    if (framing && progress > 0) { // the ring, in the middle, its own size (sharp)
-        DrawRing(progress);
+    // In the middle of the frame, its own size (sharp): the crosshair while framing, the countdown
+    // ring once it runs. The ring fades out when the countdown is reset or the pose ends (user,
+    // 2026-12-08), then the crosshair fades back in. Gone at once for the picture itself.
+    const int want = !framing ? 0 : progress > 0 ? 2 : 1;
+    if (m_phase == Phase::Capturing) {
+        m_ringMode = 0;
+        m_ringAlpha = 0;
+    } else if (want == m_ringMode || (want == 2 && m_ringMode == 1) || m_ringMode == 0) {
+        if (want != m_ringMode) {
+            m_ringAlpha = want == 2 ? 1.0f : 0.0f; // the ring takes over from the crosshair at once
+            m_ringDrawn = -1;                      // (redraw: a nearly empty ring is close to "0")
+        }
+        m_ringMode = want;
+        m_ringAlpha = std::min(1.0f, m_ringAlpha + dt / 0.15f);
+        if (want == 2)
+            m_ringHeld = progress;
+    } else { // leaving: fade what's shown, then switch
+        m_ringAlpha -= dt / (m_ringMode == 2 ? 0.25f : 0.12f);
+        if (m_ringAlpha <= 0) {
+            m_ringAlpha = 0;
+            m_ringMode = want;
+            m_ringDrawn = -1;
+        }
+    }
+    if (m_ringMode != 0 && m_ringAlpha > 0) {
+        DrawRing(m_ringMode == 2 ? m_ringHeld : 0.0f);
         PlaceOnHead(m_ring, m_rect, 0.002f, 0.032f * m_rect.depth / 0.34f);
+        vr::VROverlay()->SetOverlayAlpha(m_ring, m_ringAlpha * m_ringAlpha * (3 - 2 * m_ringAlpha));
         if (!m_ringShown) {
             vr::VROverlay()->ShowOverlay(m_ring);
             m_ringShown = true;
@@ -1095,23 +1176,143 @@ bool Camera::Update(const Input& in, double now)
     return framing;
 }
 
+// The card as shown, on the GPU: the plain card with its picture developed (comes up out of a dark
+// blue-grey murk, brighter parts first, colour last, like an instant photo), the buttons over it.
+static const char kComposeShader[] = R"(
+Texture2D card : register(t0);
+Texture2D buttons : register(t1);
+cbuffer P : register(b0) { float4 pic; float4 dev; }; // the picture's x0 y0 x1 y1 (pixels); dev.x 0..1
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    int3 at = int3(pos.xy, 0);
+    float4 c = card.Load(at);
+    float k = dev.x;
+    if (k < 1 && pos.x >= pic.x && pos.y >= pic.y && pos.x < pic.z && pos.y < pic.w) {
+        float lum = dot(c.rgb, float3(0.299, 0.587, 0.114));
+        float a = saturate(k * 1.35 - (1 - lum) * 0.35);
+        a = a * a * (3 - 2 * a);
+        float3 col = lerp(lum.xxx, c.rgb, k * k);
+        c.rgb = lerp(float3(38, 41, 44) / 255.0, col, a);
+    }
+    float4 b = buttons.Load(at); // premultiplied
+    return float4(c.rgb * (1 - b.a) + b.rgb, c.a);
+}
+)";
+
+bool Camera::BuildCompose()
+{
+    ComPtr<ID3DBlob> vsb, psb, errors;
+    if (FAILED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vsb, &errors)) ||
+        FAILED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &psb, &errors))) {
+        Log("photo: card shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        return false;
+    }
+    D3D11_BUFFER_DESC cb{};
+    cb.ByteWidth = 32;
+    cb.Usage = D3D11_USAGE_DEFAULT;
+    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    return SUCCEEDED(m_device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &m_composeVs)) &&
+           SUCCEEDED(m_device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &m_composePs)) &&
+           SUCCEEDED(m_device->CreateBuffer(&cb, nullptr, &m_composeCb));
+}
+
+void Camera::ComposeCard()
+{
+    m_developDrawn = m_develop;
+    ID3D11Texture2D* shown = m_photoTex.Get(); // (no shader: the plain card, no buttons)
+    if (m_cardOutRtv && m_photoSrv && m_buttonsSrv) {
+        const float p[8] = { static_cast<float>(m_picX), static_cast<float>(m_picY), static_cast<float>(m_picX + m_picW), static_cast<float>(m_picY + m_picH),
+                             m_develop, 0, 0, 0 };
+        m_context->UpdateSubresource(m_composeCb.Get(), 0, nullptr, p, 0, 0);
+        ID3D11RenderTargetView* rtv = m_cardOutRtv.Get();
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        m_context->OMSetDepthStencilState(nullptr, 0);
+        m_context->RSSetState(nullptr);
+        const D3D11_VIEWPORT vp{ 0, 0, static_cast<float>(m_cardW), static_cast<float>(m_cardH), 0, 1 };
+        m_context->RSSetViewports(1, &vp);
+        m_context->IASetInputLayout(nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(m_composeVs.Get(), nullptr, 0);
+        m_context->PSSetShader(m_composePs.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* srv[2] = { m_photoSrv.Get(), m_buttonsSrv.Get() };
+        m_context->PSSetShaderResources(0, 2, srv);
+        ID3D11Buffer* cbuf = m_composeCb.Get();
+        m_context->PSSetConstantBuffers(0, 1, &cbuf);
+        m_context->Draw(3, 0);
+        ID3D11ShaderResourceView* none[2] = {};
+        m_context->PSSetShaderResources(0, 2, none);
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        shown = m_cardOutTex.Get();
+    }
+    if (vr::VROverlay() && m_photo != vr::k_ulOverlayHandleInvalid) { // (handed over again: see DrawBurst)
+        vr::Texture_t tex{ shown, vr::TextureType_DirectX, vr::ColorSpace_Auto };
+        vr::VROverlay()->SetOverlayTexture(m_photo, &tex);
+    }
+}
+
+std::vector<uint32_t> Camera::ReadCard()
+{
+    std::vector<uint32_t> out;
+    if (!m_cardOutTex)
+        return out;
+    D3D11_TEXTURE2D_DESC td{};
+    m_cardOutTex->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, &staging)))
+        return out;
+    m_context->CopyResource(staging.Get(), m_cardOutTex.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
+        return out;
+    out.resize(static_cast<size_t>(m_cardW) * m_cardH);
+    for (int y = 0; y < m_cardH; ++y)
+        memcpy(&out[static_cast<size_t>(y) * m_cardW], static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch, m_cardW * 4);
+    m_context->Unmap(staging.Get(), 0);
+    return out;
+}
+
 // The photo with its Delete button on the top-right corner of the picture: a dark disc with a
 // bin on it; pointed at, the disc goes coral; armed (pressed once), coral with a white ring.
 void Camera::DrawCard(int state)
 {
-    if (state == m_buttonState || m_card.empty() || !m_photoTex)
+    if (m_card.empty() || !m_photoTex)
         return;
+    if (state == m_buttonState) {
+        if (m_develop != m_developDrawn)
+            ComposeCard();
+        return;
+    }
     m_buttonState = state;
-    m_cardShown = m_card;
+    // The buttons layer: cleared round both buttons (all it ever draws on), drawn, and just those
+    // two squares sent to the GPU.
+    const float clearExt = m_buttonR * 1.08f * 1.55f + 6;
+    const int bx0[2] = { static_cast<int>(m_buttonX - clearExt), static_cast<int>(m_keepX - clearExt) };
+    const int by0[2] = { static_cast<int>(m_buttonY - clearExt), static_cast<int>(m_keepY - clearExt) };
+    const int bsz = static_cast<int>(clearExt * 2) + 2;
+    D3D11_BOX boxes[2];
+    for (int i = 0; i < 2; ++i) {
+        const int x0 = std::clamp(bx0[i], 0, m_cardW), y0 = std::clamp(by0[i], 0, m_cardH);
+        const int x1 = std::clamp(bx0[i] + bsz, 0, m_cardW), y1 = std::clamp(by0[i] + bsz, 0, m_cardH);
+        boxes[i] = { static_cast<UINT>(x0), static_cast<UINT>(y0), 0, static_cast<UINT>(x1), static_cast<UINT>(y1), 1 };
+        for (int y = y0; y < y1; ++y)
+            std::fill_n(&m_cardShown[static_cast<size_t>(y) * m_cardW + x0], x1 - x0, 0u);
+    }
     const float R = m_buttonR, cx = m_buttonX, cy = m_buttonY;
     const bool hot = state & 1, armed = state & 2, keepHot = state & 4;
     const float scale = armed ? 1.08f : 1.0f, Rd = R * scale;
     auto blend = [&](int x, int y, float r, float g, float b, float a) {
         if (x < 0 || y < 0 || x >= m_cardW || y >= m_cardH || a <= 0)
             return;
-        uint32_t& c = m_cardShown[static_cast<size_t>(y) * m_cardW + x];
+        uint32_t& c = m_cardShown[static_cast<size_t>(y) * m_cardW + x]; // (premultiplied)
         const float k = 1 - a;
-        c = Pack((c & 0xff) * k + r * a, (c >> 8 & 0xff) * k + g * a, (c >> 16 & 0xff) * k + b * a, (c >> 24) / 255.0f);
+        c = Pack((c & 0xff) * k + r * a, (c >> 8 & 0xff) * k + g * a, (c >> 16 & 0xff) * k + b * a, (c >> 24) / 255.0f * k + a);
     };
     // Under and around a button: a soft shadow below it and (lit) a glow ring; on it, a light rim
     // and a little gloss across its top. `d` is the distance from its middle, `py` how far below it.
@@ -1195,11 +1396,11 @@ void Camera::DrawCard(int state)
                     blend(x, y, 166, 230, 0, ink);
             }
     }
-    m_context->UpdateSubresource(m_photoTex.Get(), 0, nullptr, m_cardShown.data(), m_cardW * 4, 0);
-    if (vr::VROverlay() && m_photo != vr::k_ulOverlayHandleInvalid) { // (handed over again: see DrawBurst)
-        vr::Texture_t tex{ m_photoTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
-        vr::VROverlay()->SetOverlayTexture(m_photo, &tex);
-    }
+    if (m_buttonsTex)
+        for (const D3D11_BOX& bx : boxes)
+            if (bx.right > bx.left && bx.bottom > bx.top)
+                m_context->UpdateSubresource(m_buttonsTex.Get(), 0, &bx, &m_cardShown[static_cast<size_t>(bx.top) * m_cardW + bx.left], m_cardW * 4, 0);
+    ComposeCard();
 }
 
 // The photo card: pops out toward you, stays, then fades. Grabbed, it follows the hand; let go
@@ -1219,6 +1420,8 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
             vr::VROverlay()->HideOverlay(m_burst);
             m_burstShown = false;
         } else {
+            FaceBurst(in.head);
+            vr::VROverlay()->SetOverlayTransformAbsolute(m_burst, vr::TrackingUniverseStanding, &m_burstPose);
             DrawBurst(t);
         }
     }
@@ -1228,6 +1431,10 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         return;
     }
     const float t = static_cast<float>(now - m_photoAt);
+    // Developing: redrawn on the GPU every frame until done.
+    m_develop = Clamp01(static_cast<float>(now - m_developAt) / kDevelopTime);
+    if (m_develop != m_developDrawn)
+        ComposeCard();
     if (m_keeping) { // Keep: shrinks, rises a little and fades (0.35 s)
         const float k = Clamp01(static_cast<float>(now - m_keepAt) / 0.35f), e = k * k;
         if (k >= 1) {
@@ -1540,21 +1747,14 @@ void Camera::StartBurst(const Input& in, double now)
         return;
     // Facing the head, upright.
     const float p[3] = { m_photoPose.m[0][3], m_photoPose.m[1][3], m_photoPose.m[2][3] };
-    float z[3] = { in.head.m[0][3] - p[0], in.head.m[1][3] - p[1], in.head.m[2][3] - p[2] };
-    float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
-    if (zl < 1e-3f)
-        z[0] = 0, z[1] = 0, z[2] = 1, zl = 1;
-    for (float& c : z)
-        c /= zl;
-    float x[3] = { z[2], 0, -z[0] }; // up x z
-    const float xl = std::max(1e-3f, std::sqrt(x[0] * x[0] + x[2] * x[2]));
-    x[0] /= xl, x[2] /= xl;
-    const float y[3] = { z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0] };
-    m_burstPose = { { { x[0], y[0], z[0], p[0] }, { x[1], y[1], z[1], p[1] }, { x[2], y[2], z[2], p[2] } } };
-    m_burstSize = std::clamp(m_photoW * 6.5f, 1.7f, 4.0f);
+    m_burstPose.m[0][3] = p[0], m_burstPose.m[1][3] = p[1], m_burstPose.m[2][3] = p[2];
+    FaceBurst(in.head);
+    const float x[3] = { m_burstPose.m[0][0], m_burstPose.m[1][0], m_burstPose.m[2][0] };
+    const float y[3] = { m_burstPose.m[0][1], m_burstPose.m[1][1], m_burstPose.m[2][1] };
+    m_burstSize = std::clamp(m_photoW * 6.5f * kBurstScale, 0.9f, 2.2f);
     m_burstAt = now;
     // Its pieces: the photo cut into a grid, each flying out from the middle (and a little on
-    // along the throw), tumbling.
+    // along the throw), some toward you and some away, tumbling over in 3D.
     if (m_impact) // (hit the floor: it stops there, the pieces kick up off it)
         m_vel[1] = 0;
     const float vx = m_vel[0] * x[0] + m_vel[1] * x[1] + m_vel[2] * x[2], vy = m_vel[0] * y[0] + m_vel[1] * y[1] + m_vel[2] * y[2];
@@ -1569,12 +1769,18 @@ void Camera::StartBurst(const Input& in, double now)
             pc.y = m_photoH * 0.5f - (r + 0.5f) * ph;
             const float d = std::max(0.02f, std::sqrt(pc.x * pc.x + pc.y * pc.y));
             const float out = 0.45f + 0.55f * (0.5f + 0.5f * Noise(seed));
-            pc.vx = pc.x / d * out + Noise(seed) * 0.2f + vx * 0.1f;
-            pc.vy = m_impact ? std::abs(pc.y) / d * out * 0.8f + 0.9f + Noise(seed) * 0.3f
-                             : pc.y / d * out + Noise(seed) * 0.2f + vy * 0.1f + 0.35f;
-            pc.angle = Noise(seed) * 0.3f;
-            pc.spin = Noise(seed) * 9.0f;
-            pc.size = std::max(pw, ph);
+            pc.vx = (pc.x / d * out + Noise(seed) * 0.2f + vx * 0.1f) * kBurstScale;
+            pc.vy = (m_impact ? std::abs(pc.y) / d * out * 0.8f + 0.9f + Noise(seed) * 0.3f
+                              : pc.y / d * out + Noise(seed) * 0.2f + vy * 0.1f + 0.35f) * kBurstScale;
+            pc.z = 0;
+            pc.vz = (0.25f + 0.75f * Noise(seed)) * kBurstScale * 1.2f; // (more toward you than away)
+            pc.angle = Noise(seed) * 0.25f;
+            pc.spin = (Noise(seed) < 0 ? -1.0f : 1.0f) * (5.0f + 7.0f * (0.5f + 0.5f * Noise(seed)));
+            // A tumbling axis: mostly in the plane (so it flips over and shows its back), some twist.
+            float ax[3] = { Noise(seed), Noise(seed), Noise(seed) * 0.5f };
+            const float al = std::max(1e-3f, std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]));
+            for (int i = 0; i < 3; ++i)
+                pc.axis[i] = ax[i] / al;
             pc.u0 = c * m_cardW / cols, pc.u1 = (c + 1) * m_cardW / cols;
             pc.v0 = r * m_cardH / rows, pc.v1 = (r + 1) * m_cardH / rows;
             m_pieces.push_back(pc);
@@ -1600,7 +1806,7 @@ void Camera::StartBurst(const Input& in, double now)
         sp.x = sp.y = 0;
         sp.vx = std::cos(a) * v, sp.vy = std::sin(a) * v;
         sp.life = 0.3f + 0.4f * (0.5f + 0.5f * Noise(seed));
-        sp.size = 5.0f + 6.0f * (0.5f + 0.5f * Noise(seed));
+        sp.size = (5.0f + 6.0f * (0.5f + 0.5f * Noise(seed))) * kBurstPx;
         sp.color = sparkColors[i % 4];
         m_sparks.push_back(sp);
     }
@@ -1610,7 +1816,7 @@ void Camera::StartBurst(const Input& in, double now)
         ry.angle = 6.2831853f * (i + 0.5f * Noise(seed)) / 18.0f;
         ry.speed = m_starSize * (2.4f + 1.6f * (0.5f + 0.5f * Noise(seed)));
         ry.length = m_starSize * (0.35f + 0.45f * (0.5f + 0.5f * Noise(seed)));
-        ry.width = 2.5f + 3.5f * (0.5f + 0.5f * Noise(seed));
+        ry.width = (2.5f + 3.5f * (0.5f + 0.5f * Noise(seed))) * kBurstPx;
         ry.color = i % 3 == 0 ? Pack(255, 214, 90, 1) : Pack(255, 255, 255, 1);
         m_rays.push_back(ry);
     }
@@ -1633,6 +1839,25 @@ void Camera::StartBurst(const Input& in, double now)
         vr::VROverlay()->ShowOverlay(m_burst);
     }
     m_burstShown = true;
+}
+
+// The burst faces the head, upright (it's drawn flat, so turning with the head keeps it from
+// showing that); its pieces are drawn in perspective from the head's distance.
+void Camera::FaceBurst(const vr::HmdMatrix34_t& head)
+{
+    const float p[3] = { m_burstPose.m[0][3], m_burstPose.m[1][3], m_burstPose.m[2][3] };
+    float z[3] = { head.m[0][3] - p[0], head.m[1][3] - p[1], head.m[2][3] - p[2] };
+    float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+    if (zl < 1e-3f)
+        z[0] = 0, z[1] = 0, z[2] = 1, zl = 1;
+    m_burstDist = std::max(0.4f, zl);
+    for (float& c : z)
+        c /= zl;
+    float x[3] = { z[2], 0, -z[0] }; // up x z
+    const float xl = std::max(1e-3f, std::sqrt(x[0] * x[0] + x[2] * x[2]));
+    x[0] /= xl, x[2] /= xl;
+    const float y[3] = { z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0] };
+    m_burstPose = { { { x[0], y[0], z[0], p[0] }, { x[1], y[1], z[1], p[1] }, { x[2], y[2], z[2], p[2] } } };
 }
 
 // A starburst outline: spikes round the circle at uneven angles, each tip its own length (some
@@ -1739,7 +1964,7 @@ void Camera::DrawBurst(float t)
     const float px0 = half; // (the middle, in pixels)
     // A white shockwave ring racing out and thinning (first 0.3 s).
     if (t < 0.3f) {
-        const float s = t / 0.3f, rad = m_starSize * ppm * (0.5f + 0.98f * (1 - (1 - s) * (1 - s))), th = 14.0f * (1 - s) + 2.0f;
+        const float s = t / 0.3f, rad = m_starSize * ppm * (0.5f + 0.98f * (1 - (1 - s) * (1 - s))), th = (14.0f * (1 - s) + 2.0f) * kBurstPx;
         const int r0 = std::min(static_cast<int>(rad + th) + 2, static_cast<int>(half));
         for (int j = -r0; j < r0; ++j)
             for (int i = -r0; i < r0; ++i) {
@@ -1793,26 +2018,89 @@ void Camera::DrawBurst(float t)
                 }
             }
     }
-    // The pieces: each a little square of the photo, turned, moving out and falling.
-    for (const Piece& pc : m_pieces) {
-        const float cx = pc.x + pc.vx * t, cy = pc.y + pc.vy * t - 1.6f * t * t, ang = pc.angle + pc.spin * t;
-        const float ca = std::cos(ang), sa = std::sin(ang);
+    // The pieces: each a little card of the photo tumbling over in 3D, flying out (toward you or
+    // away) and falling; drawn in perspective from the head (nearer = bigger), lit from above
+    // (darker as it turns away, a glint as it faces the light), its light back showing when it
+    // flips; farthest first.
+    {
+        const float D = m_burstDist;
+        float L[3] = { -0.35f, 0.75f, 0.55f };
+        const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+        for (float& c : L)
+            c /= ll;
+        std::vector<int> order(m_pieces.size());
+        for (size_t i = 0; i < order.size(); ++i)
+            order[i] = static_cast<int>(i);
+        auto zAt = [&](const Piece& pc) { return std::min(pc.z + pc.vz * t, D * 0.45f); };
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return zAt(m_pieces[a]) < zAt(m_pieces[b]); });
         const float shrink = 1.0f - 0.35f * Clamp01(t / kBurstTime);
-        const float hw = (pc.u1 - pc.u0) / static_cast<float>(m_cardW) * m_photoW * 0.5f * shrink;
-        const float hh = (pc.v1 - pc.v0) / static_cast<float>(m_cardH) * m_photoH * 0.5f * shrink;
-        const float ext = (std::fabs(ca) * hw + std::fabs(sa) * hh) * ppm + 1, eyt = (std::fabs(sa) * hw + std::fabs(ca) * hh) * ppm + 1;
-        const float pcx = half + cx * ppm, pcy = half - cy * ppm;
-        for (int py = static_cast<int>(pcy - eyt); py <= static_cast<int>(pcy + eyt); ++py)
-            for (int px = static_cast<int>(pcx - ext); px <= static_cast<int>(pcx + ext); ++px) {
-                const float dx = (px + 0.5f - pcx) / ppm, dy = -(py + 0.5f - pcy) / ppm; // metres, y up
-                const float lx = ca * dx + sa * dy, ly = -sa * dx + ca * dy;           // into the piece
-                if (std::fabs(lx) > hw || std::fabs(ly) > hh)
-                    continue;
-                const int u = std::clamp(pc.u0 + static_cast<int>((lx / hw * 0.5f + 0.5f) * (pc.u1 - pc.u0)), 0, m_cardW - 1);
-                const int v = std::clamp(pc.v0 + static_cast<int>((0.5f - ly / hh * 0.5f) * (pc.v1 - pc.v0)), 0, m_cardH - 1);
-                const uint32_t c = m_card[static_cast<size_t>(v) * m_cardW + u];
-                over(px, py, static_cast<float>(c & 0xff), static_cast<float>(c >> 8 & 0xff), static_cast<float>(c >> 16 & 0xff), fade);
+        for (int idx : order) {
+            const Piece& pc = m_pieces[idx];
+            const float C[3] = { pc.x + pc.vx * t, pc.y + pc.vy * t - 1.6f * kBurstScale * t * t, zAt(pc) };
+            // Its sides: x and y turned by `ang` about `axis` (Rodrigues).
+            const float ang = pc.angle + pc.spin * t, ca = std::cos(ang), sa = std::sin(ang);
+            auto turn = [&](const float v[3], float o[3]) {
+                const float* k = pc.axis;
+                const float kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+                const float kx[3] = { k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0] };
+                for (int i = 0; i < 3; ++i)
+                    o[i] = v[i] * ca + kx[i] * sa + k[i] * kv * (1 - ca);
+            };
+            const float ex[3] = { 1, 0, 0 }, ey[3] = { 0, 1, 0 };
+            float U[3], V[3];
+            turn(ex, U);
+            turn(ey, V);
+            float nrm[3] = { U[1] * V[2] - U[2] * V[1], U[2] * V[0] - U[0] * V[2], U[0] * V[1] - U[1] * V[0] };
+            const float hw = (pc.u1 - pc.u0) / static_cast<float>(m_cardW) * m_photoW * 0.5f * shrink;
+            const float hh = (pc.v1 - pc.v0) / static_cast<float>(m_cardH) * m_photoH * 0.5f * shrink;
+            // Which side faces the head, and how it's lit.
+            const float toEye[3] = { -C[0], -C[1], D - C[2] };
+            const bool back = nrm[0] * toEye[0] + nrm[1] * toEye[1] + nrm[2] * toEye[2] < 0;
+            if (back)
+                for (float& c : nrm)
+                    c = -c;
+            const float nl = std::max(0.0f, nrm[0] * L[0] + nrm[1] * L[1] + nrm[2] * L[2]);
+            const float el = std::max(1e-3f, std::sqrt(toEye[0] * toEye[0] + toEye[1] * toEye[1] + toEye[2] * toEye[2]));
+            float H[3] = { L[0] + toEye[0] / el, L[1] + toEye[1] / el, L[2] + toEye[2] / el };
+            const float hl = std::max(1e-3f, std::sqrt(H[0] * H[0] + H[1] * H[1] + H[2] * H[2]));
+            const float nh = std::max(0.0f, (nrm[0] * H[0] + nrm[1] * H[1] + nrm[2] * H[2]) / hl);
+            const float shade = 0.5f + 0.5f * nl, glint = std::pow(nh, 24.0f) * 0.55f;
+            // On screen: the corners seen from the head (0,0,D), onto the burst's plane.
+            float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+            for (int k = 0; k < 4; ++k) {
+                const float sx = k & 1 ? hw : -hw, sy = k & 2 ? hh : -hh;
+                const float P[3] = { C[0] + U[0] * sx + V[0] * sy, C[1] + U[1] * sx + V[1] * sy, C[2] + U[2] * sx + V[2] * sy };
+                const float f = D / std::max(0.05f, D - P[2]);
+                minX = std::min(minX, P[0] * f), maxX = std::max(maxX, P[0] * f);
+                minY = std::min(minY, P[1] * f), maxY = std::max(maxY, P[1] * f);
             }
+            const int x0 = std::max(0, static_cast<int>(half + minX * ppm) - 1), x1 = std::min(kBurstSize - 1, static_cast<int>(half + maxX * ppm) + 1);
+            const int y0 = std::max(0, static_cast<int>(half - maxY * ppm) - 1), y1 = std::min(kBurstSize - 1, static_cast<int>(half - minY * ppm) + 1);
+            for (int py = y0; py <= y1; ++py)
+                for (int px = x0; px <= x1; ++px) {
+                    // The ray from the head through this pixel, onto the piece.
+                    const float d[3] = { (px + 0.5f - half) / ppm, -(py + 0.5f - half) / ppm, -D };
+                    const float den = d[0] * nrm[0] + d[1] * nrm[1] + d[2] * nrm[2];
+                    if (std::fabs(den) < 1e-5f)
+                        continue;
+                    const float k = (C[0] * nrm[0] + C[1] * nrm[1] + (C[2] - D) * nrm[2]) / den;
+                    const float q[3] = { d[0] * k - C[0], d[1] * k - C[1], D + d[2] * k - C[2] };
+                    const float lx = q[0] * U[0] + q[1] * U[1] + q[2] * U[2], ly = q[0] * V[0] + q[1] * V[1] + q[2] * V[2];
+                    if (std::fabs(lx) > hw || std::fabs(ly) > hh)
+                        continue;
+                    float r, g, b;
+                    if (back) { // its back: plain light paper (a dark one vanished against a dark room)
+                        r = 226, g = 221, b = 236;
+                    } else {
+                        const int u = std::clamp(pc.u0 + static_cast<int>((lx / hw * 0.5f + 0.5f) * (pc.u1 - pc.u0)), 0, m_cardW - 1);
+                        const int v = std::clamp(pc.v0 + static_cast<int>((0.5f - ly / hh * 0.5f) * (pc.v1 - pc.v0)), 0, m_cardH - 1);
+                        const uint32_t c = m_card[static_cast<size_t>(v) * m_cardW + u];
+                        r = static_cast<float>(c & 0xff), g = static_cast<float>(c >> 8 & 0xff), b = static_cast<float>(c >> 16 & 0xff);
+                    }
+                    r = std::min(255.0f, r * shade + 255 * glint), g = std::min(255.0f, g * shade + 255 * glint), b = std::min(255.0f, b * shade + 255 * glint);
+                    over(px, py, r, g, b, fade);
+                }
+        }
     }
     // Sparks: short bright streaks.
     for (const Spark& sp : m_sparks) {
@@ -1824,7 +2112,7 @@ void Camera::DrawBurst(float t)
             const float tt = std::max(0.0f, t - k * 0.014f), slow = tt * (1 - 0.45f * tt / std::max(0.01f, sp.life));
             const float x = sp.vx * slow, y = sp.vy * slow - 0.8f * tt * tt;
             const int px = static_cast<int>(half + x * ppm), py = static_cast<int>(half - y * ppm);
-            const float size = k == 0 ? sp.size * (0.6f + 0.4f * a) : 1.6f;
+            const float size = k == 0 ? sp.size * (0.6f + 0.4f * a) : 1.6f * kBurstPx;
             const float aa = k == 0 ? a : a * 0.5f * (1 - k / 6.0f);
             const int r0 = static_cast<int>(size) + 1;
             for (int j = -r0; j <= r0; ++j)
@@ -2017,6 +2305,7 @@ bool Camera::TestRender(const fs::path& dir)
         return false;
     m_device = device.Get();
     m_context = context.Get();
+    BuildCompose();
     D3D11_TEXTURE2D_DESC bd{};
     bd.Width = bd.Height = kBurstSize;
     bd.MipLevels = bd.ArraySize = 1;
@@ -2038,11 +2327,19 @@ bool Camera::TestRender(const fs::path& dir)
         }
     ShowPhoto(px, w, h);
     bool ok = true;
+    for (int k = 0; k <= 4; ++k) { // developing: 0, 25, 50, 75, 100%
+        m_develop = k / 4.0f;
+        DrawCard(0);
+        const std::string png = EncodePng(ReadCard(), m_cardW, m_cardH);
+        std::ofstream f(dir / ("develop_" + std::to_string(k * 25) + ".png"), std::ios::binary);
+        f.write(png.data(), static_cast<std::streamsize>(png.size()));
+        ok = ok && f.good();
+    }
     const char* names[] = { "card_plain", "card_delete_hot", "card_delete_armed", "card_delete_armed_hot", "card_keep_hot" };
     const int states[] = { 0, 1, 2, 3, 4 };
     for (int i = 0; i < 5; ++i) {
         DrawCard(states[i]);
-        const std::string png = EncodePng(m_cardShown, m_cardW, m_cardH);
+        const std::string png = EncodePng(ReadCard(), m_cardW, m_cardH);
         std::ofstream f(dir / (std::string(names[i]) + ".png"), std::ios::binary);
         f.write(png.data(), static_cast<std::streamsize>(png.size()));
         ok = ok && f.good();

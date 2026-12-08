@@ -401,6 +401,14 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
             m_cb.onStatus(status);
         break;
     }
+    case proto::ControlType::HeadsetPerf: {
+        if (size < sizeof(proto::HeadsetPerf))
+            return;
+        std::lock_guard l(m_peerMutex);
+        std::memcpy(&m_perf, payload, sizeof(m_perf));
+        m_perfTime = VsyncClock::Now();
+        break;
+    }
     case proto::ControlType::StreamFeedback: {
         if (size < sizeof(proto::StreamFeedback))
             return;
@@ -570,9 +578,13 @@ std::string NetworkServer::StatsLines()
     uint32_t ip;
     bool streaming;
     proto::HeadsetStatus status;
+    proto::HeadsetPerf perf;
+    bool perfFresh;
     std::string appUpdate;
     {
         std::lock_guard l(m_peerMutex);
+        perf = m_perf;
+        perfFresh = m_perfTime >= 0 && now - m_perfTime < 3.0;
         appUpdate = m_appUpdateState;
         name = m_clientName;
         ip = m_clientIp;
@@ -587,8 +599,17 @@ std::string NetworkServer::StatsLines()
         bytes * 8.0 / elapsed / 1e6, tracking / elapsed, static_cast<unsigned long long>(errors),
         ip != 0 && status.headsetBattery >= 0 ? status.headsetBattery * 100.0f : -1.0f, status.headsetCharging ? 1 : 0,
         ip != 0 ? status.wifiLinkMbps : 0.0f, ip != 0 ? status.wifiFrequencyMhz : 0.0f, ip != 0 ? status.wifiRssiDbm : 0.0f);
+    // The headset's own load (HeadsetPerf, ~1/s): left out when it stopped coming (older app,
+    // disconnected, or our app in the background).
+    char hp[512] = "";
+    if (ip != 0 && perfFresh)
+        snprintf(hp, sizeof(hp),
+            "hsDisplayHz=%.0f\nhsAppFps=%.1f\nhsVideoFps=%.1f\nhsAppGpuMs=%.2f\nhsAppCpuMs=%.2f\nhsCompGpuMs=%.2f\n"
+            "hsGpuPct=%.1f\nhsCpuPct=%.1f\nhsDecodeMs=%.1f\nhsPoseAgeMs=%.1f\nhsDropped=%u\n",
+            perf.displayHz, perf.appFps, perf.videoFps, perf.appGpuMs, perf.appCpuMs, perf.compositorGpuMs, perf.gpuPercent,
+            perf.cpuPercent, perf.decodeMs, perf.poseAgeMs, perf.droppedFrames);
     // The Quest app update this PC carries, and how sending it went (sending / sent <code> / failed).
-    return std::string(b) + "questAppVersion=" + std::to_string(m_appVersionCode) + "\nquestAppUpdate=" + appUpdate + "\n" + QuestAppLines();
+    return std::string(b) + hp + "questAppVersion=" + std::to_string(m_appVersionCode) + "\nquestAppUpdate=" + appUpdate + "\n" + QuestAppLines();
 }
 
 std::string NetworkServer::QuestAppLines() const

@@ -150,7 +150,8 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
         right->SetBattery(s.controllerBattery[1]);
     };
     cb.onFeedback = [this](const proto::StreamFeedback& fb) { OnStreamFeedback(fb); };
-    cb.onDisconnect = [hmd, left, right] {
+    cb.onDisconnect = [hmd, left, right, sink] {
+        sink->SetPaused(false); // a new connection starts streaming right away
         hmd->OnHeadsetDisconnected();
         left->MarkDisconnected();
         right->MarkDisconnected();
@@ -518,6 +519,14 @@ std::string DeviceProvider::TuneLines()
 
 void DeviceProvider::OnStreamFeedback(const proto::StreamFeedback& fb)
 {
+    const bool background = (fb.flags & proto::FeedbackInBackground) != 0;
+    if (background != m_sink->Paused()) {
+        m_sink->SetPaused(background);
+        Log("headset %s: %s", background ? "left our app (its menu, boundary editor or asleep)" : "is back in our app",
+            background ? "encoding paused" : "encoding again from a keyframe");
+    }
+    if (background)
+        return; // no frames on purpose: not a reason to change the bitrate
     {
         std::lock_guard l(m_autoRate.mutex);
         const double t = VsyncClock::Now();

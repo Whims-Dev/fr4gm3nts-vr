@@ -303,7 +303,7 @@ void FrameSink::EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeU
     if (m_preview)
         m_preview->Show(m_device.Get(), m_context.Get(), slot.texture.Get());
 
-    if (m_encoderFailed)
+    if (m_encoderFailed || m_paused)
         return;
 
     slot.frameId = frameId;

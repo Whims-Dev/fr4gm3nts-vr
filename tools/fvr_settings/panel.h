@@ -410,7 +410,7 @@ struct Ui
         if (link.statsVersion == recorded)
             return;
         recorded = link.statsVersion;
-        for (const char* key : { "sendFps", "mbps", "encodeMs", "trackingHz" }) {
+        for (const char* key : { "sendFps", "mbps", "encodeMs", "trackingHz", "hsGpuPct", "hsAppFps", "hsDecodeMs" }) {
             std::vector<float>& h = history[key];
             h.push_back(link.StatF(key));
             if (h.size() > kHistory)

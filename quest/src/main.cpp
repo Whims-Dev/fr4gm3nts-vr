@@ -161,6 +161,9 @@ private:
     double m_sleptAt = -1;        // the screen went off soon after that (-1 = it didn't)
     double m_awakeSince = -1;     // the screen is on again since
     double m_wakeCheckAt = 0;
+    double m_spaceChangedAt = -1; // last XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING
+    static constexpr int kDefaultEyeSizePercent = 0; // no cap: below full size the sharp center gets resampled and goes soft (2026-12-08)
+    int m_eyeSizePercent = kDefaultEyeSizePercent; // eye image cap, % of the recommended size (RenderFrame)
     int m_returnTries = 0;
     bool m_interactive = true;
     std::atomic<bool> m_updateNow{ false }; // a required app update arrived (network thread -> Run)
@@ -173,6 +176,15 @@ private:
     bool m_hasFaceTracking = false;
     bool m_hasLocalDimming = false;
     bool m_hasPerfSettings = false;
+    // Headset load for the PC panel's Overview (XR_META_performance_metrics; SendPerfIfDue).
+    bool m_hasPerfMetrics = false;
+    PFN_xrQueryPerformanceMetricsCounterMETA m_queryPerf = nullptr;
+    XrPath m_perfAppGpu = XR_NULL_PATH, m_perfAppCpu = XR_NULL_PATH, m_perfCompGpu = XR_NULL_PATH;
+    XrPath m_perfGpuUtil = XR_NULL_PATH, m_perfCpuUtil = XR_NULL_PATH, m_perfDropped = XR_NULL_PATH;
+    double m_perfAt = 0;
+    uint64_t m_perfFrameStart = 0;
+    uint32_t m_perfPictures = 0;
+    int64_t m_lastDropped = -1;
     bool m_hasThreadSettings = false;
     bool m_hasBatteryState = false; // XR_EXT_interaction_profile_battery_state_display
     int m_compositorFilter = DefaultCompositorFilter(); // 0 none, 1 sharpening, 2 super sampling + sharpening
@@ -189,6 +201,9 @@ private:
     void RequestPerformance();
     double m_lastStatusTime = -1e9;
     void SendStatusIfDue();
+    void StartPerfMetrics();
+    void SendPerfIfDue(bool newPicture);
+    float QueryPerf(XrPath path);
     float m_refreshRate = 90.0f;
 
     std::array<XrViewConfigurationView, 2> m_viewConfig{};
@@ -235,6 +250,7 @@ private:
     bool m_capturing = false;
     int m_testHold = 3;          // test switches (see CheckCaptureRequest)
     bool m_rightEyeFirst = false;
+    bool m_noSharpen = false; // test switch "nosharpen 1": skip our sharpening (measure its GPU cost)
 #ifdef FVR_TEST_CAPTURE
     bool m_bothSticksWere = false; // (the capture shortcut)
     int m_captureCount = 0;        // controller captures so far (names cycle _1 .. _6)
@@ -280,6 +296,108 @@ void StartControllerBatteryRead()
 }
 
 // Battery to the PC every 30 s (SteamVR and the settings panel show it).
+void App::StartPerfMetrics()
+{
+    if (!m_hasPerfMetrics)
+        return;
+    PFN_xrSetPerformanceMetricsStateMETA setState = nullptr;
+    xrGetInstanceProcAddr(m_instance, "xrSetPerformanceMetricsStateMETA", reinterpret_cast<PFN_xrVoidFunction*>(&setState));
+    xrGetInstanceProcAddr(m_instance, "xrQueryPerformanceMetricsCounterMETA", reinterpret_cast<PFN_xrVoidFunction*>(&m_queryPerf));
+    XrPerformanceMetricsStateMETA state{ XR_TYPE_PERFORMANCE_METRICS_STATE_META };
+    state.enabled = XR_TRUE;
+    const XrResult r = setState ? setState(m_session, &state) : XR_ERROR_FUNCTION_UNSUPPORTED;
+    if (XR_FAILED(r)) {
+        LOGW("performance metrics: not available (%d)", r);
+        m_queryPerf = nullptr;
+        return;
+    }
+    if (m_perfAppGpu == XR_NULL_PATH) {
+        const auto path = [&](const char* s) {
+            XrPath p = XR_NULL_PATH;
+            xrStringToPath(m_instance, s, &p);
+            return p;
+        };
+        m_perfAppGpu = path("/perfmetrics_meta/app/gpu_frametime");
+        m_perfAppCpu = path("/perfmetrics_meta/app/cpu_frametime");
+        m_perfCompGpu = path("/perfmetrics_meta/compositor/gpu_frametime");
+        m_perfGpuUtil = path("/perfmetrics_meta/device/gpu_utilization");
+        m_perfCpuUtil = path("/perfmetrics_meta/device/cpu_utilization_average");
+        m_perfDropped = path("/perfmetrics_meta/compositor/dropped_frame_count");
+        // Once: every counter this headset offers, for later additions.
+        PFN_xrEnumeratePerformanceMetricsCounterPathsMETA enumPaths = nullptr;
+        xrGetInstanceProcAddr(m_instance, "xrEnumeratePerformanceMetricsCounterPathsMETA", reinterpret_cast<PFN_xrVoidFunction*>(&enumPaths));
+        uint32_t n = 0;
+        if (enumPaths && XR_SUCCEEDED(enumPaths(m_instance, 0, &n, nullptr)) && n > 0) {
+            std::vector<XrPath> paths(n);
+            enumPaths(m_instance, n, &n, paths.data());
+            std::string list;
+            for (XrPath p : paths) {
+                char name[XR_MAX_PATH_LENGTH];
+                uint32_t len = 0;
+                if (XR_SUCCEEDED(xrPathToString(m_instance, p, sizeof(name), &len, name)))
+                    list += std::string(list.empty() ? "" : ", ") + name;
+            }
+            LOGI("performance metrics: %s", list.c_str());
+        }
+    }
+}
+
+// < 0 = not available. Percentages come as 0..100.
+float App::QueryPerf(XrPath path)
+{
+    if (!m_queryPerf || path == XR_NULL_PATH)
+        return -1.0f;
+    XrPerformanceMetricsCounterMETA c{ XR_TYPE_PERFORMANCE_METRICS_COUNTER_META };
+    if (XR_FAILED(m_queryPerf(m_session, path, &c)))
+        return -1.0f;
+    if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_FLOAT_VALUE_VALID_BIT_META)
+        return c.floatValue;
+    if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_UINT_VALUE_VALID_BIT_META)
+        return static_cast<float>(c.uintValue);
+    return -1.0f;
+}
+
+void App::SendPerfIfDue(bool newPicture)
+{
+    if (newPicture)
+        ++m_perfPictures;
+    const double now = NowUs() / 1e6;
+    if (m_perfAt <= 0) {
+        m_perfAt = now;
+        m_perfFrameStart = m_frameCount;
+        return;
+    }
+    const double elapsed = now - m_perfAt;
+    if (elapsed < 1.0)
+        return;
+    proto::HeadsetPerf p{};
+    p.displayHz = m_refreshRate;
+    p.appFps = static_cast<float>((m_frameCount - m_perfFrameStart) / elapsed);
+    p.videoFps = static_cast<float>(m_perfPictures / elapsed);
+    p.appGpuMs = QueryPerf(m_perfAppGpu);
+    p.appCpuMs = QueryPerf(m_perfAppCpu);
+    p.compositorGpuMs = QueryPerf(m_perfCompGpu);
+    p.gpuPercent = QueryPerf(m_perfGpuUtil);
+    p.cpuPercent = QueryPerf(m_perfCpuUtil);
+    p.decodeMs = m_decoder.IsStarted() ? m_decoder.DecodeMs() : -1.0f;
+    p.poseAgeMs = m_frameAgeEmaUs > 0 ? static_cast<float>(m_frameAgeEmaUs / 1000.0) : -1.0f;
+    // The compositor's count is a running total: send what's new since the last report.
+    const float dropped = QueryPerf(m_perfDropped);
+    if (dropped >= 0) {
+        const int64_t total = static_cast<int64_t>(dropped);
+        p.droppedFrames = m_lastDropped >= 0 && total >= m_lastDropped ? static_cast<uint32_t>(total - m_lastDropped) : 0;
+        m_lastDropped = total;
+    }
+    if (m_frameCount % 900 < 90) // about every 10 s: the raw numbers, to check the units
+        LOGI("perf: %.0f Hz, app %.1f fps, video %.1f fps, app GPU %.2f ms CPU %.2f ms, compositor GPU %.2f ms, GPU %.1f%%, CPU %.1f%%, decode %.1f ms, pose age %.1f ms, dropped %u",
+            p.displayHz, p.appFps, p.videoFps, p.appGpuMs, p.appCpuMs, p.compositorGpuMs, p.gpuPercent, p.cpuPercent, p.decodeMs,
+            p.poseAgeMs, p.droppedFrames);
+    m_net.SendPerf(p);
+    m_perfAt = now;
+    m_perfFrameStart = m_frameCount;
+    m_perfPictures = 0;
+}
+
 void App::SendStatusIfDue()
 {
     const double now = NowUs() / 1e6;
@@ -329,10 +447,12 @@ void App::CheckCaptureRequest()
         }
     }
     // Test switches for the left-eye seam (2026-12-07): a file "test_switches" with lines
-    // "hold N" (pictures kept before handing one back, 1-4, default 3), "fences 0|1" (GPU fences
-    // on the decoder handoff), "rightfirst 0|1" (draw the right eye first). No file = defaults.
+    // "hold N" (pictures kept before handing one back, 1-4, default 3), "fences 0|1" (default 1; GPU fences
+    // on the decoder handoff), "rightfirst 0|1" (draw the right eye first), "eyesize P" (eye images capped at P% of the
+    // headset's recommended size, default 0 = no cap), "nosharpen 1", "rgbpass 0|1" (default
+    // 1: convert each picture to RGB once, see Renderer::ConvertVideo). No file = defaults.
     if (m_frameCount % 90 == 0) {
-        int hold = 3, fences = 0, rightFirst = 0;
+        int hold = 3, fences = 1, rightFirst = 0, eyeSize = kDefaultEyeSizePercent, noSharpen = 0, rgbPass = 1; // fences on by default (2026-12-08): they fixed the dark-area blocks
         if (FILE* f = fopen((m_captureDir + "/test_switches").c_str(), "r")) {
             char key[32];
             int value = 0;
@@ -343,10 +463,29 @@ void App::CheckCaptureRequest()
                     fences = value;
                 else if (!strcmp(key, "rightfirst"))
                     rightFirst = value;
+                else if (!strcmp(key, "eyesize"))
+                    eyeSize = value;
+                else if (!strcmp(key, "nosharpen"))
+                    noSharpen = value;
+                else if (!strcmp(key, "rgbpass"))
+                    rgbPass = value;
             }
             fclose(f);
         }
         hold = std::clamp(hold, 1, 4);
+        eyeSize = eyeSize <= 0 ? 0 : std::clamp(eyeSize, 50, 300);
+        if ((rgbPass != 0) != m_renderer.RgbPass()) {
+            m_renderer.SetRgbPass(rgbPass != 0);
+            LOGI("test switches: RGB copy pass %s", rgbPass ? "on" : "off");
+        }
+        if ((noSharpen != 0) != m_noSharpen) {
+            m_noSharpen = noSharpen != 0;
+            LOGI("test switches: our sharpening %s", m_noSharpen ? "OFF" : "as set on the PC");
+        }
+        if (eyeSize != m_eyeSizePercent) {
+            m_eyeSizePercent = eyeSize;
+            LOGI("test switches: eye size cap %d%% of recommended%s", eyeSize, eyeSize ? "" : " (off)");
+        }
         const bool useFences = fences != 0 && m_renderer.HasFences();
         if (hold != m_testHold || useFences != m_decoder.Fences() || (rightFirst != 0) != m_rightEyeFirst) {
             m_testHold = hold;
@@ -466,6 +605,9 @@ bool App::InitOpenXr()
     m_hasFaceTracking = has(XR_FB_FACE_TRACKING2_EXTENSION_NAME);
     if (m_hasFaceTracking)
         enabled.push_back(XR_FB_FACE_TRACKING2_EXTENSION_NAME);
+    m_hasPerfMetrics = has(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+    if (m_hasPerfMetrics)
+        enabled.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
     m_hasPerfSettings = has(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
     if (m_hasPerfSettings)
         enabled.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
@@ -635,6 +777,7 @@ void App::PollXrEvents()
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(xrBeginSession(m_session, &bi))) {
                     m_sessionRunning = true;
+                    StartPerfMetrics();
                     if (m_hasRefreshRate) {
                         PFN_xrRequestDisplayRefreshRateFB setRate = nullptr;
                         xrGetInstanceProcAddr(m_instance, "xrRequestDisplayRefreshRateFB",
@@ -650,12 +793,31 @@ void App::PollXrEvents()
                 m_stoppedAt = NowSeconds();
                 m_sleptAt = m_awakeSince = -1;
                 m_returnTries = 0;
+                // Seen 2026-12-08: the headset sleeps with us still running; on wake it re-sends the
+                // play space, then ~3 s later stops us and puts its black placeholder in front. So a
+                // stop right after a play-space change means "sent away by a wake", not "the user left".
+                if (m_spaceChangedAt >= 0 && m_stoppedAt - m_spaceChangedAt < 6.0) {
+                    LOGI("wake: stopped %.1f s after a play-space change: coming back if not given the display",
+                        m_stoppedAt - m_spaceChangedAt);
+                    m_sleptAt = m_awakeSince = m_stoppedAt;
+                }
                 TrySelfUpdate(m_app, UpdateWhen::Leaving); // the app was left: a waiting silent update goes in now
             } else if (m_state == XR_SESSION_STATE_EXITING || m_state == XR_SESSION_STATE_LOSS_PENDING) {
                 m_exit = true;
             }
         } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
             m_exit = true;
+        } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            // The floor / boundary was edited (or the view recentered). If that happened while
+            // we were sent away, the editor may drop the user at Home: come back like after a wake.
+            LOGI("wake: play space changed (%s)", m_sessionRunning ? "while in front" : "while away");
+            m_spaceChangedAt = NowSeconds();
+            if (!m_sessionRunning && m_stoppedAt >= 0) {
+                m_sleptAt = m_awakeSince = NowSeconds();
+                m_returnTries = 0;
+            }
+        } else {
+            LOGI("xr event %d", static_cast<int>(ev.type));
         }
         ev = { XR_TYPE_EVENT_DATA_BUFFER };
     }
@@ -838,6 +1000,21 @@ void App::RenderFrame()
         eyeW = static_cast<int32_t>(m_decoder.Width() / 2);
         eyeH = static_cast<int32_t>(m_decoder.Height());
     }
+    // Never draw bigger than the panel: the compositor scales anything larger down anyway, so the
+    // extra pixels are only GPU work, and that load makes the Quest Pro's compositor show its
+    // diagonal "X" seam (2026-12-08: 2122x2246 per eye from a 1.3 foveation density; our draw took
+    // 5.5 ms of 11.1). The runtime's recommended size is 0.8 of the panel (Pro: 1440x1584 vs
+    // 1800x1920; Quest 2 and 3 alike), so the cap is 1.25x recommended.
+    {
+        const float k = m_eyeSizePercent / 100.0f; // (test switch "eyesize"; 0 = no cap)
+        const float recW = k * static_cast<float>(m_viewConfig[0].recommendedImageRectWidth);
+        const float recH = k * static_cast<float>(m_viewConfig[0].recommendedImageRectHeight);
+        const float fit = k <= 0 ? 1.0f : std::min({ 1.0f, recW > 0 ? recW / eyeW : 1.0f, recH > 0 ? recH / eyeH : 1.0f });
+        if (fit < 1.0f) {
+            eyeW = (static_cast<int32_t>(eyeW * fit) + 1) & ~1;
+            eyeH = (static_cast<int32_t>(eyeH * fit) + 1) & ~1;
+        }
+    }
     static const proto::EyeFoveation kNoFoveation{ 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f };
     if (m_swapchains[0].handle == XR_NULL_HANDLE || m_swapchains[0].width != eyeW || m_swapchains[0].height != eyeH)
         CreateSwapchains(eyeW, eyeH);
@@ -846,6 +1023,7 @@ void App::RenderFrame()
     const bool gotPicture = m_decoder.IsStarted() && m_decoder.AcquireLatest(&img);
     m_renderer.GpuWait(img.acquireFence); // (fences on: drawing waits until the decoder has finished it)
     if (gotPicture && m_renderer.SetVideoBuffer(img.buffer)) {
+        m_renderer.ConvertVideo(static_cast<int>(m_decoder.Width()), static_cast<int>(m_decoder.Height()));
         m_haveVideo = true;
         m_lastVideoFrameUs = NowUs();
         m_lastVideoIndex = img.frameIndex;
@@ -932,7 +1110,9 @@ void App::RenderFrame()
         const bool connected = m_net.GetState() == NetClient::State::Connected;
         const float* idle = m_net.ReceivingUpdate() || m_updateNow ? updating : (connected ? waiting : searching);
 
-        const proto::HeadsetSettings look = m_net.Settings(); // sharpening + color from the PC
+        proto::HeadsetSettings look = m_net.Settings(); // sharpening + color from the PC
+        if (m_noSharpen)
+            look.sharpening = 0.0f;
         // Undo this picture's packing exactly as the PC did it: rebuilt from the centers it
         // sent with the frame (the sharp area follows the eyes, so it changes per frame).
         proto::EyeFoveation frameFov[2] = { kNoFoveation, kNoFoveation };
@@ -1017,6 +1197,7 @@ void App::RenderFrame()
     ++m_frameCount;
     CheckCaptureRequest();
     SendStatusIfDue();
+    SendPerfIfDue(gotPicture);
 
     XrFrameEndInfo ei{ XR_TYPE_FRAME_END_INFO };
     // Local dimming is decided per frame. Auto asks for nothing and leaves it to the headset.
@@ -1102,8 +1283,20 @@ void App::CheckWakeReturn()
             const bool failed = env->ExceptionCheck();
             if (failed)
                 env->ExceptionClear();
-            LOGI("wake: still not given the display %.1f s after waking: asked to come back to the front (try %d%s)", now - m_awakeSince,
-                m_returnTries, failed ? ", refused" : "");
+            // Android silently ignores the request from a paused app unless it may draw overlays
+            // (the system log then says "Background activity launch blocked"/"Abort background activity starts").
+            jclass settingsCls = env->FindClass("android/provider/Settings");
+            bool overlay = false;
+            if (settingsCls && !env->ExceptionCheck()) {
+                jmethodID can = env->GetStaticMethodID(settingsCls, "canDrawOverlays", "(Landroid/content/Context;)Z");
+                if (can && !env->ExceptionCheck())
+                    overlay = env->CallStaticBooleanMethod(settingsCls, can, act);
+                env->DeleteLocalRef(settingsCls);
+            }
+            if (env->ExceptionCheck())
+                env->ExceptionClear();
+            LOGI("wake: still not given the display %.1f s after waking: asked to come back to the front (try %d%s, overlay permission %s)",
+                now - m_awakeSince, m_returnTries, failed ? ", refused" : "", overlay ? "yes" : "NO");
             env->DeleteLocalRef(intent);
             env->DeleteLocalRef(intentCls);
         }
@@ -1118,6 +1311,10 @@ void App::Run()
         if (m_exit)
             break;
         PollXrEvents();
+        // The PC stops encoding while we aren't shown at all (asleep, sent away, another app or
+        // editor): the headset needs its power for those. Behind the Quest menu (VISIBLE) we keep
+        // streaming: the picture stays live there, drawn at half size (see RenderFrame).
+        m_net.SetBackground(!m_sessionRunning);
         if (!m_sessionRunning)
             CheckWakeReturn();
         if (m_updateNow.exchange(false))

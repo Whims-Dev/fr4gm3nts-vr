@@ -54,6 +54,9 @@ public:
     bool Fences() const { return m_fences; }
     void SetDrawFence(int fd); // taken over; signals when the last frame's drawing is done
 
+    // Recent average time from handing a frame to the decoder to the decoded picture (any thread).
+    float DecodeMs() const { return m_decodeMsAvg.load(); }
+
 private:
     void ThreadMain();
     bool ConfigureFromKeyframe(const ReceivedFrame& keyframe);
@@ -93,6 +96,7 @@ private:
     uint64_t m_statsStartUs = 0;
     uint32_t m_decoded = 0;
     uint64_t m_decodeLatencyUsTotal = 0;
+    std::atomic<float> m_decodeMsAvg{ 0.0f };
     uint64_t m_submitTimeUs[kMetaRing] = {};
 };
 

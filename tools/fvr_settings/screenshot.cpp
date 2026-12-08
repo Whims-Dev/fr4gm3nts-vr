@@ -27,7 +27,11 @@ static void FillDemo(DriverLink& link, int step)
         { "headsetBattery", "73" }, { "headsetCharging", "0" }, { "wifiLinkMbps", "1201" }, { "wifiMhz", "5220" },
         { "wifiRssi", "-49" }, { "tuneState", "2" }, { "tuneRun", "1" }, { "tuneMaxOkMbps", "180" }, { "tuneFailedAtMbps", "200" },
         { "tuneRecommendedMbps", "155" }, { "tuneEncodeMs", "7.9" }, { "tuneRttMs", "4" }, { "renderFps", "61" },
-        { "frameWaitMs", "9.4" }, { "gpuPriority", "high" }, { "videoLostRecent", "6" }, { "autoBitrate", "1" } };
+        { "frameWaitMs", "9.4" }, { "gpuPriority", "high" }, { "videoLostRecent", "6" }, { "autoBitrate", "1" },
+        { "hsDisplayHz", "90" }, { "hsAppFps", std::to_string(89.8f + wobble * 0.2f) }, { "hsVideoFps", "89.9" },
+        { "hsAppGpuMs", std::to_string(4.0f + wobble * 0.2f) }, { "hsAppCpuMs", "1.2" }, { "hsCompGpuMs", "1.2" },
+        { "hsGpuPct", std::to_string(49.0f + wobble * 2.0f) }, { "hsCpuPct", "38" }, { "hsDecodeMs", std::to_string(11.5f + wobble) },
+        { "hsPoseAgeMs", "47" }, { "hsDropped", "0" } };
     if (g_demoHealthy) {
         link.stats["renderFps"] = "90";
         link.stats["frameWaitMs"] = "0.4";

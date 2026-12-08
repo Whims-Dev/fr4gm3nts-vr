@@ -1157,6 +1157,44 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
         DualCard("face", "FACE & EYES", "Eyes", link.StatB("eyes"), "Face", link.StatB("face"), "tracking", "off", cardW);
     }
 
+    // The headset's own load (sent by newer Quest apps about once a second while streaming).
+    if (!link.Stat("hsGpuPct").empty()) {
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        const float hz = link.StatF("hsDisplayHz") > 0 ? link.StatF("hsDisplayHz") : refresh;
+        const float frameMs = 1000.0f / hz;
+        // GPU: the whole headset's load. Past ~60% the Quest Pro's compositor starts showing a
+        // diagonal seam now and then (2026-12-08), so warn early.
+        const float gpu = link.StatF("hsGpuPct"), appGpu = link.StatF("hsAppGpuMs");
+        snprintf(v, sizeof(v), gpu >= 0 ? "%.0f" : "-", gpu);
+        char gpuTag[48] = "";
+        if (appGpu >= 0)
+            snprintf(gpuTag, sizeof(gpuTag), "app %.1f of %.1f ms", appGpu, frameMs);
+        const ImVec4& gpuColor = gpu < 0 ? col::Line : gpu < 60 ? col::Good : gpu < 80 ? col::Warn : col::Bad;
+        StatCard("hsgpu", "HEADSET GPU", v, "%", gpuColor, cardW, &ui.history["hsGpuPct"], appGpu >= 0 ? gpuTag : nullptr,
+            appGpu >= 0 && appGpu > frameMs * 0.5f ? &col::Warn : &col::Good);
+        ImGui::SameLine(0, gap);
+        // Frames the headset showed from us, and any it had to repeat.
+        const float appFps = link.StatF("hsAppFps");
+        const int dropped = static_cast<int>(link.StatF("hsDropped"));
+        snprintf(v, sizeof(v), "%.0f", appFps);
+        char frameTag[48];
+        if (dropped > 0)
+            snprintf(frameTag, sizeof(frameTag), "%d repeated", dropped);
+        else
+            snprintf(frameTag, sizeof(frameTag), "of %.0f Hz", hz);
+        StatCard("hsfps", "HEADSET FRAMES", v, "fps", appFps >= hz - 3 ? col::Good : appFps >= hz * 0.75f ? col::Warn : col::Bad, cardW,
+            &ui.history["hsAppFps"], frameTag, dropped > 0 ? &col::Warn : &col::Good);
+        ImGui::SameLine(0, gap);
+        // Decoding the video on the headset, and the whole trip (head pose -> picture on screen).
+        const float dec = link.StatF("hsDecodeMs"), age = link.StatF("hsPoseAgeMs");
+        snprintf(v, sizeof(v), dec >= 0 ? "%.1f" : "-", dec);
+        char latTag[48] = "";
+        if (age >= 0)
+            snprintf(latTag, sizeof(latTag), "latency %.0f ms", age);
+        StatCard("hsdec", "DECODE TIME", v, "ms", dec < 0 ? col::Line : dec < 15 ? col::Accent2 : dec < 25 ? col::Warn : col::Bad, cardW,
+            &ui.history["hsDecodeMs"], age >= 0 ? latTag : nullptr, age >= 0 && age > 80 ? &col::Warn : &col::Good);
+    }
+
     ImGui::Dummy(ImVec2(0, 8 * S()));
     if (GhostButton("Open VR View")) {
         // Same exe in VR View mode (SteamVR's own VR View stays black with our headset).

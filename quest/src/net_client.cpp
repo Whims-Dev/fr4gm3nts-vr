@@ -223,6 +223,12 @@ void NetClient::SendStatus(const proto::HeadsetStatus& status)
         SendControl(proto::ControlType::HeadsetStatus, &status, sizeof(status));
 }
 
+void NetClient::SendPerf(const proto::HeadsetPerf& perf)
+{
+    if (m_state.load() == State::Connected)
+        SendControl(proto::ControlType::HeadsetPerf, &perf, sizeof(perf));
+}
+
 void NetClient::RequestKeyframe()
 {
     const uint64_t now = NowUs();
@@ -439,7 +445,8 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
             m_lastPingUs = now;
         }
         if (m_state.load() == State::Connected && now - m_lastFeedbackUs > 500000) {
-            proto::StreamFeedback fb{ m_feedbackOk, m_feedbackLost, m_lastRttMs, 0 };
+            proto::StreamFeedback fb{ m_feedbackOk, m_feedbackLost, m_lastRttMs,
+                m_background.load() ? uint32_t(proto::FeedbackInBackground) : 0u };
             SendControl(proto::ControlType::StreamFeedback, &fb, sizeof(fb));
             m_feedbackOk = m_feedbackLost = 0;
             m_lastFeedbackUs = now;
@@ -465,6 +472,24 @@ void NetClient::HandleVideoPacket(const uint8_t* data, int size)
 {
     if (size < static_cast<int>(sizeof(proto::VideoPacketHeader)) || data[0] != static_cast<uint8_t>(proto::StreamType::Video))
         return;
+    if (m_background.load()) {
+        // Not shown anyway, and decoding costs the headset what its own menus need.
+        // (An older PC keeps sending; a newer one stops within ~0.5 s.)
+        if (!m_droppingVideo) {
+            LOGI("net: app in the background, dropping video");
+            m_droppingVideo = true;
+        }
+        m_partials.clear();
+        return;
+    }
+    if (m_droppingVideo) {
+        // The PC skipped frames on purpose: don't count the gap as lost, just wait for a keyframe.
+        LOGI("net: app in front again, waiting for a keyframe");
+        m_droppingVideo = false;
+        m_newestDone = -1;
+        m_waitingForKeyframe = true;
+        RequestKeyframe();
+    }
     proto::VideoPacketHeader h;
     std::memcpy(&h, data, sizeof(h));
     if (static_cast<int64_t>(h.frameIndex) <= m_newestDone || h.packetCount == 0 || h.packetIndex >= h.packetCount)

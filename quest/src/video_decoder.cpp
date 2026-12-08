@@ -226,8 +226,12 @@ void VideoDecoder::ThreadMain()
                 {
                     std::lock_guard l(m_metaMutex);
                     const int slot = index % kMetaRing;
-                    if (m_metaIndex[slot] == index)
-                        m_decodeLatencyUsTotal += NowUs() - m_submitTimeUs[slot];
+                    if (m_metaIndex[slot] == index) {
+                        const uint64_t us = NowUs() - m_submitTimeUs[slot];
+                        m_decodeLatencyUsTotal += us;
+                        const float ms = us / 1000.0f, prev = m_decodeMsAvg.load();
+                        m_decodeMsAvg = prev <= 0 ? ms : prev * 0.95f + ms * 0.05f;
+                    }
                 }
                 ++m_decoded;
                 AMediaCodec_releaseOutputBuffer(m_codec, static_cast<size_t>(out), true);

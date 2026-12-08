@@ -28,6 +28,13 @@ public:
     // Points the video texture at a decoded picture (cheap: no copy).
     bool SetVideoBuffer(AHardwareBuffer* buffer);
 
+    // After a new SetVideoBuffer: converts the picture to an RGB texture once, so the eye draws
+    // read cheap RGB instead of converting YUV on every read. Returns false when the pass is off
+    // (then DrawEye reads the decoder's picture directly).
+    bool ConvertVideo(int width, int height);
+    void SetRgbPass(bool on) { m_useRgbPass = on; if (!on) m_rgbReady = false; }
+    bool RgbPass() const { return m_useRgbPass; }
+
     // Draws into `target` (a swapchain GL texture). eye 0 samples the left half of
     // the video, eye 1 the right half. Without video, clears to `clearColor`.
     void DrawEye(GLuint target, int width, int height, int eye, bool haveVideo, const float clearColor[3],
@@ -57,16 +64,22 @@ private:
     EGLContext m_context = EGL_NO_CONTEXT;
     EGLSurface m_surface = EGL_NO_SURFACE;
 
-    GLuint m_program = 0;
-    GLint m_uRect = -1;
-    GLint m_uLinearize = -1;
-    GLint m_uFovX = -1;
-    GLint m_uFovY = -1;
-    GLint m_uTexel = -1;
-    GLint m_uSharpen = -1;
-    GLint m_uColorOn = -1;
-    GLint m_uColor = -1;
-    GLint m_uShowFovea = -1;
+    struct EyeProgram
+    {
+        GLuint program = 0;
+        GLint uRect = -1, uLinearize = -1, uFovX = -1, uFovY = -1, uTexel = -1, uSharpen = -1, uColorOn = -1,
+              uColor = -1, uShowFovea = -1;
+    };
+    bool BuildEyeProgram(EyeProgram* p, const char* header);
+    EyeProgram m_direct;  // reads the decoder's picture (YUV, converted on every read)
+    EyeProgram m_fromRgb; // reads the RGB copy (ConvertVideo)
+    GLuint m_convertProgram = 0;
+    GLint m_uInvSize = -1;
+    GLuint m_rgbTexture = 0;
+    GLuint m_rgbFbo = 0;
+    int m_rgbWidth = 0, m_rgbHeight = 0;
+    bool m_useRgbPass = true;
+    bool m_rgbReady = false;
     GLuint m_vao = 0;
     GLuint m_videoTexture = 0;
     AHardwareBuffer* m_boundBuffer = nullptr;

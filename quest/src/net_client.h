@@ -57,10 +57,15 @@ public:
     void Start(const proto::Hello& hello, FrameHandler onFrame, HapticHandler onHaptic);
     void Stop();
 
+    // Our app isn't showing (session not running): tell the PC to stop sending video and drop
+    // whatever still arrives. Back in front: the next frame waits for a keyframe (any thread).
+    void SetBackground(bool background) { m_background = background; }
+
     State GetState() const { return m_state.load(); }
     bool GetStreamConfig(proto::StreamConfig* out);
     proto::HeadsetSettings Settings(); // from the PC's settings panel (neutral until it sends some)
     void SendStatus(const proto::HeadsetStatus& status); // battery etc.; dropped when not connected
+    void SendPerf(const proto::HeadsetPerf& perf);       // headset load, ~1/s; dropped when not connected
     std::string PcName();
 
     // Any thread.
@@ -86,6 +91,8 @@ private:
     std::string m_updateDir;
     UpdateHandler m_onUpdate;
     std::atomic<bool> m_receivingUpdate{ false };
+    std::atomic<bool> m_background{ false };
+    bool m_droppingVideo = false; // network thread: m_background was seen, resync frame numbers after
     FILE* m_updateFile = nullptr; // update.apk.part while one arrives (session thread)
     uint32_t m_updateNext = 0;    // the offset the next piece must start at
     std::thread m_thread;

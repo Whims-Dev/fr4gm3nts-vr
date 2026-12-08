@@ -64,6 +64,25 @@ enum class ControlType : uint16_t
     HeadsetStatus = 8,   // headset -> PC, HeadsetStatus: on connect and every ~30 s
     StreamFeedback = 9,  // headset -> PC, StreamFeedback: every ~0.5 s while streaming
     AppUpdate = 10,      // PC -> headset, AppUpdateChunk + bytes: a newer Quest app, in order
+    HeadsetPerf = 11,    // headset -> PC, HeadsetPerf: about once a second while connected (older PCs ignore it)
+};
+
+// How hard the headset itself is working (XR_META_performance_metrics + the app's own counters),
+// for the settings panel's Overview. Any value < 0 = unknown on this headset.
+struct HeadsetPerf
+{
+    float displayHz;       // the headset's refresh rate
+    float appFps;          // frames our app handed the headset per second
+    float videoFps;        // decoded video pictures per second
+    float appGpuMs;        // our app's GPU time per frame
+    float appCpuMs;        // our app's CPU time per frame
+    float compositorGpuMs; // the headset compositor's GPU time per frame
+    float gpuPercent;      // whole-headset GPU load, 0..100
+    float cpuPercent;      // whole-headset CPU load (average core), 0..100
+    float decodeMs;        // video: handed to the decoder -> decoded
+    float poseAgeMs;       // how old the head pose behind the shown picture is (total latency)
+    uint32_t droppedFrames; // frames the compositor had to repeat since the last report
+    uint32_t reserved;
 };
 
 // The Quest app (an APK) the PC carries, sent in pieces when it is newer than both
@@ -120,7 +139,14 @@ struct StreamFeedback
     uint32_t framesOk;   // complete frames since the last feedback
     uint32_t framesLost; // frames that never arrived whole (Wi-Fi loss)
     float rttMs;         // control-channel round trip, 0 = unknown
-    uint32_t reserved;
+    uint32_t flags;      // StreamFeedbackFlags (0 from older apps)
+};
+
+enum StreamFeedbackFlags : uint32_t
+{
+    // Our app isn't showing (the Quest menu, the boundary / floor editor, another app, asleep).
+    // The PC stops encoding until it's cleared, then starts again with a keyframe.
+    FeedbackInBackground = 1 << 0,
 };
 
 // Battery and similar slow-changing headset state.
@@ -441,6 +467,7 @@ static_assert(sizeof(DiscoveryAnnounce) == 74);
 static_assert(sizeof(ControlHeader) == 8);
 static_assert(sizeof(Hello) == 124);
 static_assert(sizeof(AppUpdateChunk) == 16);
+static_assert(sizeof(HeadsetPerf) == 48);
 static_assert(sizeof(EyeFoveation) == 32);
 static_assert(sizeof(StreamConfig) == 132);
 static_assert(sizeof(VideoPacketHeader) == 32);

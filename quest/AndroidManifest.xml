@@ -22,6 +22,10 @@
     <uses-feature android:name="oculus.software.eye_tracking" android:required="false" />
     <uses-feature android:name="oculus.software.face_tracking" android:required="false" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Coming back to the front after a sleep / boundary edit (main.cpp CheckWakeReturn): Android
+         blocks a paused app from starting its own activity unless it holds this. Granted over USB
+         with "adb shell appops set com.fragmentsvr.client SYSTEM_ALERT_WINDOW allow". -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Updating itself without a cable (java/.../SelfUpdate.java). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Lets later self-updates skip the Install tap (Android allows it for an app updating itself,

@@ -22,10 +22,34 @@ void main() {
 }
 )";
 
-const char* kFragmentShader = R"(#version 300 es
+// The eye shader is built twice: reading the decoder's picture directly (samplerExternalOES, every
+// read converts YUV to RGB) or reading the RGB copy made by kConvertShader (sampler2D, cheap reads).
+const char* kExternalHeader = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+#define VIDEO_SAMPLER samplerExternalOES
+)";
+const char* kRgbHeader = R"(#version 300 es
+precision highp float;
+#define VIDEO_SAMPLER sampler2D
+)";
+
+// Converts a new decoded picture to RGB once (one read per video pixel), into a texture of the
+// same size and orientation: the eye shader's 3 sharpening reads then cost little. Reading the
+// YUV picture 3 times per eye pixel at the panel's size was most of our GPU time (2026-12-08).
+const char* kConvertShader = R"(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 uniform samplerExternalOES uVideo;
+uniform vec2 uInvSize; // 1 / video size
+out vec4 outColor;
+void main() {
+    outColor = vec4(texture(uVideo, gl_FragCoord.xy * uInvSize).rgb, 1.0);
+}
+)";
+
+const char* kFragmentShader = R"(
+uniform VIDEO_SAMPLER uVideo;
 uniform int uLinearize;
 uniform vec4 uRect; // this eye's part of the video: x offset, y offset, x scale, y scale
 uniform vec4 uFovX; // foveation (fvr::proto::FoveateAxis): srcStart, srcEnd, encStart, encEnd
@@ -97,10 +121,11 @@ void main() {
 }
 )";
 
-GLuint Compile(GLenum type, const char* src)
+GLuint Compile(GLenum type, const char* src, const char* header = nullptr)
 {
     GLuint s = glCreateShader(type);
-    glShaderSource(s, 1, &src, nullptr);
+    const char* parts[2] = { header ? header : "", src };
+    glShaderSource(s, 2, parts, nullptr);
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
@@ -115,6 +140,38 @@ GLuint Compile(GLenum type, const char* src)
 }
 
 } // namespace
+
+bool Renderer::BuildEyeProgram(EyeProgram* p, const char* header)
+{
+    GLuint vs = Compile(GL_VERTEX_SHADER, kVertexShader);
+    GLuint fs = Compile(GL_FRAGMENT_SHADER, kFragmentShader, header);
+    if (!vs || !fs)
+        return false;
+    p->program = glCreateProgram();
+    glAttachShader(p->program, vs);
+    glAttachShader(p->program, fs);
+    glLinkProgram(p->program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(p->program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        LOGE("shader link failed");
+        return false;
+    }
+    p->uRect = glGetUniformLocation(p->program, "uRect");
+    p->uLinearize = glGetUniformLocation(p->program, "uLinearize");
+    p->uFovX = glGetUniformLocation(p->program, "uFovX");
+    p->uFovY = glGetUniformLocation(p->program, "uFovY");
+    p->uTexel = glGetUniformLocation(p->program, "uTexel");
+    p->uSharpen = glGetUniformLocation(p->program, "uSharpen");
+    p->uColorOn = glGetUniformLocation(p->program, "uColorOn");
+    p->uColor = glGetUniformLocation(p->program, "uColor");
+    p->uShowFovea = glGetUniformLocation(p->program, "uShowFovea");
+    glUseProgram(p->program);
+    glUniform1i(glGetUniformLocation(p->program, "uVideo"), 0);
+    return true;
+}
 
 bool Renderer::Init()
 {
@@ -160,33 +217,29 @@ bool Renderer::Init()
         return false;
     }
 
-    GLuint vs = Compile(GL_VERTEX_SHADER, kVertexShader);
-    GLuint fs = Compile(GL_FRAGMENT_SHADER, kFragmentShader);
-    if (!vs || !fs)
+    if (!BuildEyeProgram(&m_direct, kExternalHeader) || !BuildEyeProgram(&m_fromRgb, kRgbHeader))
         return false;
-    m_program = glCreateProgram();
-    glAttachShader(m_program, vs);
-    glAttachShader(m_program, fs);
-    glLinkProgram(m_program);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    GLint linked = 0;
-    glGetProgramiv(m_program, GL_LINK_STATUS, &linked);
-    if (!linked) {
-        LOGE("shader link failed");
-        return false;
+    {
+        GLuint vs = Compile(GL_VERTEX_SHADER, kVertexShader);
+        GLuint fs = Compile(GL_FRAGMENT_SHADER, kConvertShader);
+        if (!vs || !fs)
+            return false;
+        m_convertProgram = glCreateProgram();
+        glAttachShader(m_convertProgram, vs);
+        glAttachShader(m_convertProgram, fs);
+        glLinkProgram(m_convertProgram);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        GLint linked = 0;
+        glGetProgramiv(m_convertProgram, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            LOGE("convert shader link failed");
+            return false;
+        }
+        m_uInvSize = glGetUniformLocation(m_convertProgram, "uInvSize");
+        glUseProgram(m_convertProgram);
+        glUniform1i(glGetUniformLocation(m_convertProgram, "uVideo"), 0);
     }
-    m_uRect = glGetUniformLocation(m_program, "uRect");
-    m_uLinearize = glGetUniformLocation(m_program, "uLinearize");
-    m_uFovX = glGetUniformLocation(m_program, "uFovX");
-    m_uFovY = glGetUniformLocation(m_program, "uFovY");
-    m_uTexel = glGetUniformLocation(m_program, "uTexel");
-    m_uSharpen = glGetUniformLocation(m_program, "uSharpen");
-    m_uColorOn = glGetUniformLocation(m_program, "uColorOn");
-    m_uColor = glGetUniformLocation(m_program, "uColor");
-    m_uShowFovea = glGetUniformLocation(m_program, "uShowFovea");
-    glUseProgram(m_program);
-    glUniform1i(glGetUniformLocation(m_program, "uVideo"), 0);
 
     glGenVertexArrays(1, &m_vao);
     glGenTextures(1, &m_videoTexture);
@@ -214,8 +267,13 @@ void Renderer::Shutdown()
         glDeleteTextures(1, &m_videoTexture);
     if (m_vao)
         glDeleteVertexArrays(1, &m_vao);
-    if (m_program)
-        glDeleteProgram(m_program);
+    for (GLuint prog : { m_direct.program, m_fromRgb.program, m_convertProgram })
+        if (prog)
+            glDeleteProgram(prog);
+    if (m_rgbFbo)
+        glDeleteFramebuffers(1, &m_rgbFbo);
+    if (m_rgbTexture)
+        glDeleteTextures(1, &m_rgbTexture);
     eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (m_surface != EGL_NO_SURFACE)
         eglDestroySurface(m_display, m_surface);
@@ -327,6 +385,54 @@ GLuint Renderer::FramebufferFor(GLuint texture)
     return fbo;
 }
 
+bool Renderer::ConvertVideo(int width, int height)
+{
+    m_rgbReady = false;
+    if (!m_useRgbPass || width <= 0 || height <= 0)
+        return false;
+    if (width != m_rgbWidth || height != m_rgbHeight) {
+        if (m_rgbFbo)
+            glDeleteFramebuffers(1, &m_rgbFbo);
+        if (m_rgbTexture)
+            glDeleteTextures(1, &m_rgbTexture);
+        glGenTextures(1, &m_rgbTexture);
+        glBindTexture(GL_TEXTURE_2D, m_rgbTexture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &m_rgbFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_rgbFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_rgbTexture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            LOGE("RGB copy framebuffer incomplete: drawing straight from the video");
+            m_useRgbPass = false;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return false;
+        }
+        m_rgbWidth = width;
+        m_rgbHeight = height;
+        LOGI("RGB copy of the video: %dx%d", width, height);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, m_rgbFbo);
+    glViewport(0, 0, width, height);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glUseProgram(m_convertProgram);
+    glUniform2f(m_uInvSize, 1.0f / width, 1.0f / height);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_videoTexture);
+    glBindVertexArray(m_vao);
+    const GLenum discard = GL_COLOR_ATTACHMENT0;
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard); // every pixel is rewritten: don't load the old ones
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    m_rgbReady = true;
+    return true;
+}
+
 void Renderer::DrawEye(GLuint target, int width, int height, int eye, bool haveVideo, const float clearColor[3],
     bool targetIsSrgb, const proto::EyeFoveation& fov, int videoWidth, int videoHeight, const proto::HeadsetSettings& look)
 {
@@ -340,19 +446,24 @@ void Renderer::DrawEye(GLuint target, int width, int height, int eye, bool haveV
         glClearColor(clearColor[0], clearColor[1], clearColor[2], 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
     } else {
-        glUseProgram(m_program);
-        glUniform4f(m_uRect, eye == 0 ? 0.0f : 0.5f, 0.0f, 0.5f, 1.0f);
-        glUniform1i(m_uLinearize, targetIsSrgb ? 1 : 0);
-        glUniform4f(m_uFovX, fov.srcStartX, fov.srcEndX, fov.encStartX, fov.encEndX);
-        glUniform4f(m_uFovY, fov.srcStartY, fov.srcEndY, fov.encStartY, fov.encEndY);
-        glUniform2f(m_uTexel, videoWidth > 0 ? 1.0f / videoWidth : 0.0f, videoHeight > 0 ? 1.0f / videoHeight : 0.0f);
-        glUniform1f(m_uSharpen, look.sharpening);
+        const bool rgb = m_useRgbPass && m_rgbReady;
+        const EyeProgram& p = rgb ? m_fromRgb : m_direct;
+        glUseProgram(p.program);
+        glUniform4f(p.uRect, eye == 0 ? 0.0f : 0.5f, 0.0f, 0.5f, 1.0f);
+        glUniform1i(p.uLinearize, targetIsSrgb ? 1 : 0);
+        glUniform4f(p.uFovX, fov.srcStartX, fov.srcEndX, fov.encStartX, fov.encEndX);
+        glUniform4f(p.uFovY, fov.srcStartY, fov.srcEndY, fov.encStartY, fov.encEndY);
+        glUniform2f(p.uTexel, videoWidth > 0 ? 1.0f / videoWidth : 0.0f, videoHeight > 0 ? 1.0f / videoHeight : 0.0f);
+        glUniform1f(p.uSharpen, look.sharpening);
         const bool neutral = look.gamma == 1.0f && look.brightness == 0.0f && look.contrast == 1.0f && look.saturation == 1.0f;
-        glUniform1i(m_uColorOn, neutral ? 0 : 1);
-        glUniform4f(m_uColor, look.gamma, look.brightness, look.contrast, look.saturation);
-        glUniform1i(m_uShowFovea, (look.debugFlags & proto::DebugShowFovea) ? 1 : 0);
+        glUniform1i(p.uColorOn, neutral ? 0 : 1);
+        glUniform4f(p.uColor, look.gamma, look.brightness, look.contrast, look.saturation);
+        glUniform1i(p.uShowFovea, (look.debugFlags & proto::DebugShowFovea) ? 1 : 0);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_videoTexture);
+        if (rgb)
+            glBindTexture(GL_TEXTURE_2D, m_rgbTexture);
+        else
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_videoTexture);
         glBindVertexArray(m_vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }

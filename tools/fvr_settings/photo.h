@@ -89,6 +89,7 @@ private:
     void ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h);
     void UpdatePhoto(const Input& in, double now, float dt);
     void StartBurst(const Input& in, double now);
+    void FaceBurst(const vr::HmdMatrix34_t& head); // turn it to face the head (keeps its place)
     void DrawBurst(float t);
     void DeleteSaved();
     void DrawCard(int state); // the photo with its buttons; bits: 1 Delete pointed at, 2 Delete armed, 4 Keep pointed at
@@ -98,6 +99,17 @@ private:
     vr::VROverlayHandle_t m_finder = vr::k_ulOverlayHandleInvalid, m_photo = vr::k_ulOverlayHandleInvalid, m_ring = vr::k_ulOverlayHandleInvalid,
                           m_burst = vr::k_ulOverlayHandleInvalid;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_finderTex, m_photoTex, m_ringTex, m_burstTex;
+    // The photo card as shown: the plain card (m_photoTex) developed and with the buttons layer
+    // over it, drawn on the GPU (the photo is ~3 million pixels: too slow on the CPU 30x a second).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_buttonsTex, m_cardOutTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_photoSrv, m_buttonsSrv;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_cardOutRtv;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> m_composeVs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> m_composePs;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_composeCb;
+    bool BuildCompose();
+    void ComposeCard(); // m_photoTex + develop + m_buttonsTex -> m_cardOutTex (and hands it to the overlay)
+    std::vector<uint32_t> ReadCard(); // m_cardOutTex back (for --test-photo)
     // Where each laser is on the photo: a pointer dot like the cards' (its own small overlay per
     // hand; pink, periwinkle on a button). UpdatePhoto says where; ShowDots shows / hides them.
     vr::VROverlayHandle_t m_dot[2] = { vr::k_ulOverlayHandleInvalid, vr::k_ulOverlayHandleInvalid };
@@ -110,6 +122,9 @@ private:
     std::vector<uint32_t> m_pixels, m_ringPixels;
     float m_ringDrawn = -1; // progress the ring texture shows
     bool m_ringShown = false;
+    int m_ringMode = 0;       // what the ring overlay shows: 0 nothing, 1 the crosshair, 2 the countdown ring
+    float m_ringAlpha = 0;    // fades the countdown ring out (and the crosshair in/out)
+    float m_ringHeld = 0;     // the countdown progress kept on screen while it fades out
 
     enum class Phase { Idle, Framing, Capturing, Done } m_phase = Phase::Idle;
     double m_since = 0, m_last = 0, m_captureAt = 0, m_flashAt = -100, m_photoAt = -100;
@@ -120,6 +135,8 @@ private:
     double m_mirrorSince = 0;
     void HoldMirror(bool on, double now);
     float m_still = 0;
+    float m_moving = 0;     // how long the hands have been moving (framing)
+    double m_countFrom = 0; // the countdown may run from here (restarted by moving)
     float m_steady[2][3] = {}; // hand positions with the jitter smoothed out (in the room)
     float m_was[2][3] = {};
     bool m_finderShown = false, m_photoShown = false;
@@ -133,9 +150,13 @@ private:
     // with its border (for the burst's pieces).
     vr::HmdMatrix34_t m_photoPose{};
     float m_photoW = 0, m_photoH = 0;
-    std::vector<uint32_t> m_card, m_cardShown; // without / with the Delete button drawn on
+    std::vector<uint32_t> m_card, m_cardShown; // the plain card / just its buttons (premultiplied, clear elsewhere)
     int m_cardW = 0, m_cardH = 0;
     int m_buttonState = -1;            // as last drawn (DrawCard)
+    // Developing like an instant photo: the picture comes up out of a dark murk over kDevelopTime.
+    int m_picX = 0, m_picY = 0, m_picW = 0, m_picH = 0; // the picture inside the card (pixels)
+    double m_developAt = 0;            // when it came out
+    float m_develop = 1, m_developDrawn = -1; // 0 dark .. 1 done; as last drawn
     float m_buttonX = 0, m_buttonY = 0, m_buttonR = 0; // the Delete button, in the card's pixels
     float m_keepX = 0, m_keepY = 0;                    // the Keep button (same size)
     bool m_keeping = false;            // Keep pressed: shrinking away
@@ -159,8 +180,11 @@ private:
     bool m_burstShown = false;
     vr::HmdMatrix34_t m_burstPose{};
     float m_burstSize = 1.0f;
+    float m_burstDist = 1.0f;  // the head's distance from it (the pieces are drawn in perspective from there)
     double m_burstAt = 0;
-    struct Piece { float x, y, vx, vy, angle, spin, size; int u0, v0, u1, v1; };
+    // A piece: where (its plane's metres, z toward the head), how fast, and how it tumbles (turning
+    // `spin` rad/s about its own `axis`).
+    struct Piece { float x, y, z, vx, vy, vz, angle, spin, axis[3]; int u0, v0, u1, v1; };
     struct Spark { float x, y, vx, vy, life, size; uint32_t color; };
     struct Ray { float angle, speed, length, width; uint32_t color; }; // speed lines shooting out
     std::vector<Ray> m_rays;
