@@ -24,9 +24,9 @@
                    {
                        "file":  "vrchat_survive_the_night.lua",
                        "name":  "Survive the Night",
-                       "version":  "1.11",
+                       "version":  "1.12",
                        "description":  "Time until dawn or nightfall, the game\u0027s clock, and whether Uncanny is on you.",
-                       "sha256":  "21841f33ca57841744450075147f60416660afc910297cf7f4fae7250a7fb325"
+                       "sha256":  "ec5766b7f7efae958e9ace48003c34f0959e648cb66f3f5afaca84de298e5d50"
                    }
                ]
 }

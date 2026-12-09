@@ -10,12 +10,17 @@
 -- countdown follows the log: a day starts with "[GameManager] Spawning treasure" (that line
 -- also comes right after you join, which is skipped), and Uncanny's "LEAVE -> ROAM" (nightfall) and
 -- "... -> LEAVE" (dawn) lines sync it too, when they're logged. Until one is seen it guesses from the real-clock
--- schedule and says "about" (2026-12-08 22:22 join: the guess was ~2 game hours out).
+-- schedule and says "about" (2026-12-08 22:22 join: the guess was ~2 game hours out; 2026-12-09 12:37 join:
+-- 1:08 out). While it's guessing, two buttons move the guess 15 game minutes at a time, to match the clock in the
+-- world; the first dawn or nightfall in the log still takes over.
 -- Uncanny: who has it. "[UncannyMonster] Ownership -> <name>" hops between players almost only at
 -- night (713 night vs 4 day on Dec 8), so it seems to go to whoever it's hunting (or is nearest);
 -- "Taking the monster over from X" is you claiming it. Only its owner runs its AI, so while it's
 -- yours the log also has its moves: "STALK LURK -> APPROACH", "ROAM -> STALK", "INVESTIGATE -> ...".
 -- Your name comes from "[UncannyMonster] STATUS local=<you>#N ...". Shown at night only.
+-- When the player who has it leaves, VRChat hands it to someone else in the same second (2026-12-09 13:55:27:
+-- Lyssia00 left, "Ownership -> <you>", then no moves at all): that's a handover, not a hunt, so it's not shown
+-- (from 1.12; if it then moves on you, the move lines show it).
 -- (Other monsters aren't shown: Lanky only shows in the log when he grabs someone, so it can't be
 -- told reliably whether he's out. Removed in 1.6 at the user's request.)
 -- (The flare timer was removed in 1.8 at the user's request: firing isn't logged, so it was an
@@ -24,7 +29,7 @@
 addon = {
     name = "Survive the Night",
     description = "Time until dawn or nightfall, the game's clock, and whether Uncanny is on you.",
-    version = "1.11",
+    version = "1.12",
     requires = "vrchat",
 }
 
@@ -40,6 +45,7 @@ local DAY_LENGTH = 828     -- 13:48, then night until the next day
 -- The game's own clock runs 24 hours per 30-minute cycle (0.8 game minutes a second). Read in game:
 -- 11:15 at 3:45 into a day, night at about 19:20 -> dawn is about 8:16. Shown so it can be checked.
 local GAME_DAWN = 8 * 60 + 16 -- game minutes
+local NUDGE = 15 * PERIOD / 1440 -- a button press: 15 game minutes, in real seconds
 
 local TIMER = "#D8D4F0"
 local GOLD = "#F5BE4F"
@@ -52,16 +58,19 @@ local joined_at = nil
 local held_at = nil         -- a dawn that disagreed with day_at, waiting for a second opinion
 local running_at = nil      -- his last STATUS / sync / pulse line (only at night)
 local day_at = nil         -- a day start seen in the log (nil: not yet, guessing)
+local guess_at = DAY_START  -- the guessed day start while day_at is nil (the buttons move it)
 local me = nil              -- your name, as Uncanny's STATUS lines give it
 local owner, owner_at = nil, nil -- who has Uncanny, and since when
 local move, move_at = nil, nil   -- its latest move while you had it
+local left_name, left_at = nil, nil -- the last player to leave (an owner leaving hands Uncanny on)
+local HANDOVER = 3           -- an ownership change this soon after its owner left is a handover
 
 local MOVES = { ["SEEK COVER"] = "hiding", LURK = "lurking", APPROACH = "coming at you", RETREAT = "backing off",
     STAND = "standing still", ROAM = "roaming", STALK = "stalking you", INVESTIGATE = "investigating", LEAVE = "leaving" }
 
 -- Where `t` falls: is it night, how long until the change, and when this night began.
 local function phase(t)
-    local into = (t - (day_at or DAY_START)) % PERIOD
+    local into = (t - (day_at or guess_at)) % PERIOD
     if into < DAY_LENGTH then
         return false, DAY_LENGTH - into, nil
     end
@@ -70,6 +79,7 @@ end
 
 local function reset()
     day_at, held_at, running_at = nil, nil, nil
+    guess_at = DAY_START
     owner, owner_at, move, move_at = nil, nil, nil, nil
     hud.clear()
 end
@@ -100,6 +110,11 @@ local function handle_log(message, time)
         return
     end
     if not here then
+        return
+    end
+    local gone = message:match("^%[Behaviour%] OnPlayerLeft (.-) %(usr_")
+    if gone then
+        left_name, left_at = gone, time
         return
     end
     if message:find("^%[GameManager%] Spawning treasure") then
@@ -138,6 +153,10 @@ local function handle_log(message, time)
         end
         name = rest:match("^Ownership %-> (.+)$")
         if name or rest:find("^Taking the monster over") then
+            if name and left_at and time - left_at <= HANDOVER and (not owner or left_name == owner) then
+                owner, owner_at, move = nil, nil, nil -- its owner left: passed on, not hunting anyone
+                return
+            end
             name = name or me or "you"
             if name ~= owner then owner, owner_at, move = name, time, nil end
             return
@@ -183,7 +202,7 @@ function on_update()
         { text = game_clock(left), size = 3.0, color = TIMER },
     }
     -- The countdown is in game hours:minutes, like the game's clock; the real time left goes below.
-    local into = (now - (day_at or DAY_START)) % PERIOD
+    local into = (now - (day_at or guess_at)) % PERIOD
     local span = night and (PERIOD - DAY_LENGTH) or DAY_LENGTH
     -- (Each "stats" line also has a plain `text`: panels before 0.1.13 don't know the style and show that.)
     local game_now = game_clock(GAME_DAWN / GAME_RATE + into, true)
@@ -202,5 +221,19 @@ function on_update()
             lines[#lines + 1] = { text = "Uncanny is after " .. owner, style = "stats", size = 0.8, color = PERI, chips = { "Uncanny is after|" .. owner } }
         end
     end
+    -- Still guessing: let the clock be lined up with the one in the world.
+    if not day_at then
+        lines[#lines + 1] = { text = "Clock +15 min", style = "button", id = "later", size = 0.7 }
+        lines[#lines + 1] = { text = "Clock -15 min", style = "button", id = "earlier", size = 0.7 }
+    end
     hud.set(lines)
+end
+
+function on_button(id)
+    -- A later clock = the day started earlier.
+    if id == "later" then
+        guess_at = guess_at - NUDGE
+    elseif id == "earlier" then
+        guess_at = guess_at + NUDGE
+    end
 end
