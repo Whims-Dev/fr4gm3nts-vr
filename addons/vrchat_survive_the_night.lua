@@ -24,7 +24,7 @@
 addon = {
     name = "Survive the Night",
     description = "Time until dawn or nightfall, the game's clock, and whether Uncanny is on you.",
-    version = "1.10",
+    version = "1.11",
     requires = "vrchat",
 }
 
@@ -34,6 +34,7 @@ local PERIOD = 1800        -- a day and a night
 -- 22:26:30 = dawn 22:06:13). Add-ons can't save anything between sessions, so it's the latest seen.
 local DAY_START = 375
 local JOIN_GRACE = 60      -- treasure lines this soon after joining are the join, not a day (seen 10-33 s after)
+local NIGHT_QUIET = 120    -- no running Uncanny lines this long = it was day
 local RESYNC = 20          -- once synced, a treasure line this close to the expected dawn nudges it
 local DAY_LENGTH = 828     -- 13:48, then night until the next day
 -- The game's own clock runs 24 hours per 30-minute cycle (0.8 game minutes a second). Read in game:
@@ -49,6 +50,7 @@ local PERI = "#8F9BFF"
 local here = false
 local joined_at = nil
 local held_at = nil         -- a dawn that disagreed with day_at, waiting for a second opinion
+local running_at = nil      -- his last STATUS / sync / pulse line (only at night)
 local day_at = nil         -- a day start seen in the log (nil: not yet, guessing)
 local me = nil              -- your name, as Uncanny's STATUS lines give it
 local owner, owner_at = nil, nil -- who has Uncanny, and since when
@@ -67,7 +69,7 @@ local function phase(t)
 end
 
 local function reset()
-    day_at, held_at = nil, nil
+    day_at, held_at, running_at = nil, nil, nil
     owner, owner_at, move, move_at = nil, nil, nil, nil
     hud.clear()
 end
@@ -110,8 +112,17 @@ local function handle_log(message, time)
         local rest = message:sub(18)
         -- His LEAVE moves are the instance's day and night, logged by everyone (owner or not):
         -- "LEAVE -> ROAM" only ever at nightfall, exactly DAY_LENGTH after dawn, and "<move> -> LEAVE" at dawn
-        -- (all 13 in the Dec 7-8 logs, three schedules). Not every night logs them. His other lines can't be
-        -- used: "Ownership -> X" also comes by day, when people join or leave.
+        -- (all 13 in the Dec 7-8 logs, three schedules). Not every night logs them.
+        -- His running lines (STATUS, Received sync, Sending pulse) only come at night: the first one after a
+        -- quiet day is nightfall, exactly DAY_LENGTH after dawn (all 18 in the Dec 7-8 logs; 23:46:37 = dawn
+        -- 23:32:49 + 13:48 in instance 04242, which logged no LEAVE). Right after joining at night they just
+        -- start (seen ~16 s in), so not then. "Ownership -> X" can't be used: it also comes by day.
+        if rest:find("^STATUS ") or rest:find("^Received sync") or rest:find("^Sending pulse") then
+            if (not running_at or time - running_at > NIGHT_QUIET) and not (joined_at and time - joined_at < JOIN_GRACE) then
+                sync(time - DAY_LENGTH)
+            end
+            running_at = time
+        end
         if rest == "LEAVE -> ROAM" then
             sync(time - DAY_LENGTH)
             return
