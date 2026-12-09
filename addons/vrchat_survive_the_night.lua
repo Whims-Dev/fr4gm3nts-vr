@@ -21,6 +21,11 @@
 -- When the player who has it leaves, VRChat hands it to someone else in the same second (2026-12-09 13:55:27:
 -- Lyssia00 left, "Ownership -> <you>", then no moves at all): that's a handover, not a hunt, so it's not shown
 -- (from 1.12; if it then moves on you, the move lines show it).
+-- What it's doing comes to everyone every ~2 s at night: "Received sync: pulse N, state S, pos (...)" (and the owner's
+-- "Sending pulse N, state S"). Matched against the owner's move lines (Dec 8-9 logs): 0 = ROAM, 1 = STALK (LURK,
+-- APPROACH, STAND, SEEK COVER), 2 = INVESTIGATE, 3 = LEAVE. It changes hands almost only in state 1, so it goes to
+-- whoever it stalks. From 1.13 "on you / "after X" needs state 1; otherwise it says what it's doing (2026-12-09 14:58: it
+-- had gone to Sprinki while stalking, then investigated, and the watch still said "after Sprinki").
 -- (Other monsters aren't shown: Lanky only shows in the log when he grabs someone, so it can't be
 -- told reliably whether he's out. Removed in 1.6 at the user's request.)
 -- (The flare timer was removed in 1.8 at the user's request: firing isn't logged, so it was an
@@ -29,7 +34,7 @@
 addon = {
     name = "Survive the Night",
     description = "Time until dawn or nightfall, the game's clock, and whether Uncanny is on you.",
-    version = "1.12",
+    version = "1.13",
     requires = "vrchat",
 }
 
@@ -64,6 +69,9 @@ local owner, owner_at = nil, nil -- who has Uncanny, and since when
 local move, move_at = nil, nil   -- its latest move while you had it
 local left_name, left_at = nil, nil -- the last player to leave (an owner leaving hands Uncanny on)
 local HANDOVER = 3           -- an ownership change this soon after its owner left is a handover
+local state, state_at = nil, nil -- what Uncanny is doing (0 roam, 1 stalk, 2 investigate, 3 leave), from the sync lines
+local STATE_FRESH = 10        -- seconds a state line counts for
+local STATES = { [0] = "Roaming", [2] = "Investigating", [3] = "Leaving" }
 
 local MOVES = { ["SEEK COVER"] = "hiding", LURK = "lurking", APPROACH = "coming at you", RETREAT = "backing off",
     STAND = "standing still", ROAM = "roaming", STALK = "stalking you", INVESTIGATE = "investigating", LEAVE = "leaving" }
@@ -81,6 +89,7 @@ local function reset()
     day_at, held_at, running_at = nil, nil, nil
     guess_at = DAY_START
     owner, owner_at, move, move_at = nil, nil, nil, nil
+    state, state_at = nil, nil
     hud.clear()
 end
 
@@ -137,6 +146,8 @@ local function handle_log(message, time)
                 sync(time - DAY_LENGTH)
             end
             running_at = time
+            local st = rest:match("^Received sync: pulse %d+, state (%d+)") or rest:match("^Sending pulse %d+, state (%d+)")
+            if st then state, state_at = tonumber(st), time end
         end
         if rest == "LEAVE -> ROAM" then
             sync(time - DAY_LENGTH)
@@ -149,6 +160,9 @@ local function handle_log(message, time)
         local name = rest:match("^STATUS local=(.-)#%d+ ")
         if name then
             me = name
+            -- Who has it right now, every ~2 s (catches up after joining, and after a handover).
+            local has = rest:match(" owner=(.-)#%d+ ")
+            if has and has ~= owner then owner, owner_at, move = has, time, nil end
             return
         end
         name = rest:match("^Ownership %-> (.+)$")
@@ -211,8 +225,13 @@ function on_update()
         "Game clock|" .. game_now,
         "Real time|" .. clock(left) .. "|" .. string.format("%.3f", 1 - left / span),
     } }
-    -- Uncanny: on you (and what it's doing), or who it's after. Only from an owner change this night.
-    if night and owner and owner_at and owner_at >= started - 5 then
+    -- Uncanny: on you (and what it's doing), who it's after, or what it's doing instead. Goes by its state when
+    -- the sync lines are coming; without them, by an owner change this night (as before 1.13).
+    local fresh = state and now - state_at < STATE_FRESH
+    if night and fresh and state ~= 1 then
+        local doing = STATES[state] or "Around"
+        lines[#lines + 1] = { text = "Uncanny is " .. doing:lower(), style = "stats", size = 0.8, color = PINK, chips = { "Uncanny is|" .. doing } }
+    elseif night and owner and (fresh or (owner_at and owner_at >= started - 5)) then
         local mine = owner == "you" or owner == me
         if mine then
             local doing = move and (move:sub(1, 1):upper() .. move:sub(2)) or "Hunting you"
