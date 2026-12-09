@@ -8,8 +8,9 @@
 -- on Dec 7-8 the instances ran on the real clock (day from hh:03:28 and hh:33:28), but a
 -- "New Monster Update" instance on Dec 8 started its day at 12:36:15, 2:47 later. So the
 -- countdown follows the log: a day starts with "[GameManager] Spawning treasure" (that line
--- also comes right after you join, which is skipped). Until one is seen it guesses from the
--- real-clock schedule and says "about".
+-- also comes right after you join, which is skipped), and Uncanny's "LEAVE -> ROAM" (nightfall) and
+-- "... -> LEAVE" (dawn) lines sync it too, when they're logged. Until one is seen it guesses from the real-clock
+-- schedule and says "about" (2026-12-08 22:22 join: the guess was ~2 game hours out).
 -- Uncanny: who has it. "[UncannyMonster] Ownership -> <name>" hops between players almost only at
 -- night (713 night vs 4 day on Dec 8), so it seems to go to whoever it's hunting (or is nearest);
 -- "Taking the monster over from X" is you claiming it. Only its owner runs its AI, so while it's
@@ -23,13 +24,16 @@
 addon = {
     name = "Survive the Night",
     description = "Time until dawn or nightfall, the game's clock, and whether Uncanny is on you.",
-    version = "1.8",
+    version = "1.10",
     requires = "vrchat",
 }
 
 local PERIOD = 1800        -- a day and a night
-local DAY_START = 208      -- the real-clock guess: hh:03:28, in seconds into the half hour
-local JOIN_GRACE = 30      -- a treasure line this soon after joining is the join, not a day
+-- The real-clock guess: hh:06:15 and hh:36:15, in seconds into the half hour. The group instance (96194) ran
+-- on hh:03:28 on Dec 7 and early Dec 8, then on hh:06:15 from Dec 8 12:36 on (the 22:22 join: game 0:30 at
+-- 22:26:30 = dawn 22:06:13). Add-ons can't save anything between sessions, so it's the latest seen.
+local DAY_START = 375
+local JOIN_GRACE = 60      -- treasure lines this soon after joining are the join, not a day (seen 10-33 s after)
 local RESYNC = 20          -- once synced, a treasure line this close to the expected dawn nudges it
 local DAY_LENGTH = 828     -- 13:48, then night until the next day
 -- The game's own clock runs 24 hours per 30-minute cycle (0.8 game minutes a second). Read in game:
@@ -44,6 +48,7 @@ local PERI = "#8F9BFF"
 
 local here = false
 local joined_at = nil
+local held_at = nil         -- a dawn that disagreed with day_at, waiting for a second opinion
 local day_at = nil         -- a day start seen in the log (nil: not yet, guessing)
 local me = nil              -- your name, as Uncanny's STATUS lines give it
 local owner, owner_at = nil, nil -- who has Uncanny, and since when
@@ -62,9 +67,28 @@ local function phase(t)
 end
 
 local function reset()
-    day_at = nil
+    day_at, held_at = nil, nil
     owner, owner_at, move, move_at = nil, nil, nil, nil
     hud.clear()
+end
+
+-- A dawn seen in the log. Once synced, only one close to the expected dawn nudges it.
+-- A dawn seen in the log. Once synced, one close to the expected dawn nudges it; one that disagrees is held,
+-- and if the next one agrees with it instead, that wins (so a wrong sync can't stick: 2026-12-08 23:08:22 a
+-- second join treasure line, 33 s after joining, was taken for dawn and real dawns were then ignored).
+local function near(a, b)
+    local off = (a - b) % PERIOD
+    return math.min(off, PERIOD - off) <= RESYNC
+end
+
+local function sync(dawn)
+    if day_at and not near(dawn, day_at) then
+        if not (held_at and near(dawn, held_at)) then
+            held_at = dawn
+            return
+        end
+    end
+    day_at, held_at = dawn, nil
 end
 
 local function handle_log(message, time)
@@ -77,20 +101,25 @@ local function handle_log(message, time)
         return
     end
     if message:find("^%[GameManager%] Spawning treasure") then
-        if joined_at and time - joined_at < JOIN_GRACE then
-            return
+        if not (joined_at and time - joined_at < JOIN_GRACE) then
+            sync(time)
         end
-        if day_at then -- synced already: only a line close to the expected dawn counts
-            local off = (time - day_at) % PERIOD
-            if math.min(off, PERIOD - off) > RESYNC then
-                return
-            end
-        end
-        day_at = time
         return
     end
     if message:find("^%[UncannyMonster%] ") then
         local rest = message:sub(18)
+        -- His LEAVE moves are the instance's day and night, logged by everyone (owner or not):
+        -- "LEAVE -> ROAM" only ever at nightfall, exactly DAY_LENGTH after dawn, and "<move> -> LEAVE" at dawn
+        -- (all 13 in the Dec 7-8 logs, three schedules). Not every night logs them. His other lines can't be
+        -- used: "Ownership -> X" also comes by day, when people join or leave.
+        if rest == "LEAVE -> ROAM" then
+            sync(time - DAY_LENGTH)
+            return
+        end
+        if rest:find(" %-> LEAVE$") then
+            sync(time)
+            return
+        end
         local name = rest:match("^STATUS local=(.-)#%d+ ")
         if name then
             me = name

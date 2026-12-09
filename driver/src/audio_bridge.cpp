@@ -360,11 +360,16 @@ void AudioBridge::CaptureThread()
         while (m_running && !reopen) {
             Sleep(2);
             UINT32 next = 0;
-            while (SUCCEEDED(capture->GetNextPacketSize(&next)) && next > 0) {
+            // A failed call means the stream is gone (Windows audio restarted, the device was turned off or
+            // its format changed): open it again, like the mic does. (2026-12-08: after an audio service
+            // restart this loop kept polling a dead stream, and the headset got no game sound until SteamVR
+            // restarted.)
+            HRESULT streamHr = S_OK;
+            while (SUCCEEDED(streamHr = capture->GetNextPacketSize(&next)) && next > 0) {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
-                if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr)))
+                if (FAILED(streamHr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr)))
                     break;
                 const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                 const float volume = m_gameVolume.load();
@@ -384,6 +389,14 @@ void AudioBridge::CaptureThread()
                 }
                 m_gameLevel.Add(blockPeak, blockSquares, frames);
                 capture->ReleaseBuffer(frames);
+            }
+            if (FAILED(streamHr)) {
+                Log("audio: game sound stream lost (0x%08lx), reopening", static_cast<unsigned long>(streamHr));
+                pending.clear();
+                for (int i = 0; i < 5 && m_running; ++i) // give Windows audio a moment to come back
+                    Sleep(100);
+                FindSteamDevices(true); // device ids can change when it does
+                break;
             }
 
             size_t offset = 0;
