@@ -127,6 +127,7 @@ listen to its events.
 | `"badge"` | A tinted pill with a dot, for events. `{ text = "Helicopter called", size = 0.8, style = "badge", color = "#5CE0EB" }` |
 | `"chips"` | A row of outlined pills from a list, wrapping as needed. `{ style = "chips", chips = { "The Rock", "The Baby ×2" }, size = 0.7, color = "#F5BE4F" }` |
 | `"meter"` | The text, then a bar of `max` segments with `value` of them lit. `change` (e.g. `2` or `-3`) highlights the ones just gained or lost. `{ text = "Health 8", style = "meter", value = 8, max = 10, change = -2, color = "#6BE38A" }` |
+| `"stats"` | Side-by-side tiles (up to 4), one per entry in `chips` written `"Label|value|fraction"`: small capitals over a bold value, and with a fraction (0 to 1) a slim bar along the bottom. For secondary timers. `{ style = "stats", chips = { "Game clock|13:40", "Real time|7:03|0.42" }, color = "#8F9BFF" }` |
 | `"button"` | A pill you press: point at it with the other controller and pull the trigger, and your `on_button(id)` runs. `{ text = "People", style = "button", id = "people", size = 0.7 }` |
 | `"item"` | A list row: an `icon` dot (`"+"` green, `"-"` red, or a short symbol), the text, and `right` at the far end. `{ text = "Sprinki", style = "item", icon = "+", right = "2m", size = 0.8 }` |
 | `hud.clear()` | Removes this add-on's lines. The wrist display hides when no add-on shows anything. |

@@ -1,5 +1,6 @@
 #include "addons.h"
 #include "netutil.h"
+#include "updater.h"
 
 #include <lua.hpp>
 
@@ -312,7 +313,7 @@ struct Api
                 lua_getfield(L, -1, "style");
                 if (lua_type(L, -1) == LUA_TSTRING) {
                     const std::string style = lua_tostring(L, -1);
-                    if (style == "label" || style == "badge" || style == "chips" || style == "meter" || style == "button" || style == "item")
+                    if (style == "label" || style == "badge" || style == "chips" || style == "meter" || style == "button" || style == "item" || style == "stats")
                         line.style = style;
                 }
                 lua_pop(L, 1);
@@ -593,6 +594,22 @@ void RecordInstalledHash(const fs::path& folder, const std::string& file, const 
     WriteHashes(folder, h);
 }
 
+// The `version = "..."` in an add-on's addon table ("" if there isn't one).
+static std::string AddonVersion(const std::string& text)
+{
+    const size_t at = text.find("addon = {");
+    if (at == std::string::npos)
+        return "";
+    const size_t end = text.find("\n}", at);
+    const size_t v = text.find("version", at);
+    if (v == std::string::npos || (end != std::string::npos && v > end))
+        return "";
+    const size_t q1 = text.find('"', v), q2 = q1 == std::string::npos ? q1 : text.find('"', q1 + 1);
+    if (q2 == std::string::npos || text.find('\n', v) < q1)
+        return "";
+    return text.substr(q1 + 1, q2 - q1 - 1);
+}
+
 void Host::Start(const fs::path& bundled)
 {
     m_folder = KnownFolder(FOLDERID_Documents) / "FragmentsVR" / "Add-ons";
@@ -654,6 +671,13 @@ void Host::Start(const fs::path& bundled)
                     hashesChanged = true;
                 }
             } else if (it != hashes.end() && it->second == userHash) {
+                // Only for a NEWER bundled copy: one installed from the store (or by hand) may be
+                // ahead of what this build shipped with.
+                const std::string vb = AddonVersion(ReadFile(e.path())), vm = AddonVersion(ReadFile(mine));
+                if (!vb.empty() && !vm.empty() && !Updater::IsNewer(vb, vm)) {
+                    Log("add-ons: kept " + name + " " + vm + " (the bundled copy is " + vb + ")");
+                    continue;
+                }
                 fs::copy_file(e.path(), mine, fs::copy_options::overwrite_existing, ec);
                 if (!ec) {
                     it->second = bundledHash;

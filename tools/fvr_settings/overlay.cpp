@@ -938,9 +938,29 @@ int RunOverlay()
             // Panels open side by side: the first ahead, the next to its right, then its left.
             if (opened && ui.wrist.cards[card].floating)
                 placeInFront(card, slot == 0 ? 0.0f : slot == 1 ? 0.45f : -0.45f);
-            if (opened && !ui.wrist.cards[card].floating && ui.wrist.cards[kCardStats].open && !ui.wrist.cards[kCardStats].floating) {
-                ui.wrist.cards[kCardStats].open = false;
-                saveWrist();
+            // One opening on the wrist puts every other wrist card away (they share the spot), like
+            // opening a card from the watch does: the soundboard, Now playing, the performance card,
+            // and other add-ons' panels (each told once its turn-off has played).
+            if (opened && !ui.wrist.cards[card].floating) {
+                bool changed = false;
+                for (int j = 0; j < kCardCount; ++j) {
+                    if (j == card || ui.wrist.cards[j].floating || !ui.wrist.cards[j].open || IsFreeCard(j))
+                        continue;
+                    if (IsAddonCard(j)) {
+                        const int other = j - kCardAddon;
+                        if (addonHost.PanelAt(other).panel && !addonClosePending[other]) {
+                            addonClosePending[other] = true;
+                            g_cardCloseAt[j] = media::SteadyNow();
+                        }
+                        continue;
+                    }
+                    if (cardRt[j].shown)
+                        g_cardCloseAt[j] = media::SteadyNow(); // switches off like an old TV
+                    ui.wrist.cards[j].open = false;
+                    changed = true;
+                }
+                if (changed)
+                    saveWrist();
             }
         }
         // The Files card: opened in front of you by whoever needs a file (the soundboard's "+" pad
@@ -1645,6 +1665,14 @@ int RunOverlay()
                 } else {
                     const int k = i - 1;
                     WristSettings::Card& c = ui.wrist.cards[k];
+                    if (k == kCardSound && button == 0) { // the soundboard's "+": add sounds (the Files card)
+                        Log("watch: soundboard card: add sounds");
+                        ui.soundFilesWanted = true;
+                        ui.cards[k].press = button;
+                        cardPressedAt = now;
+                        ++cardRt[k].version;
+                        continue;
+                    }
                     Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : "add-on",
                         button == 1 ? "closed" : c.floating ? "back on the wrist" : "popped out");
                     if (button == 1) {

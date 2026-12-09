@@ -40,6 +40,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         rest.erase(rest.find_last_not_of(L" \"") + 1);
         return RunRestartSteamVr(rest, gamePid);
     }
+    if (a.find(L"--test-crash") != std::wstring::npos) { // checks the crash report: log line + fvr_settings_crash.dmp
+        OpenLog(L"fvr_crash_test.log");
+        Log("test-crash: crashing on purpose");
+        *static_cast<volatile int*>(nullptr) = 1;
+        return 0;
+    }
     if (a.find(L"--vrview") != std::wstring::npos) {
         OpenLog(L"fvr_vrview.log");
         return RunVrView(inst);

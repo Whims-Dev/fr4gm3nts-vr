@@ -300,6 +300,16 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
                 s.headSec = 0.0f, s.tailSec = 0.05f;
             ui.sounds.push_back(s);
         }
+        if (const char* m = std::getenv("FVR_SHOT_SOUND_MORE")) { // N extra sounds (to check paging)
+            for (int i = 0, n = atoi(m); i < n; ++i) {
+                sb::SoundInfo x = ui.sounds[i % 7];
+                x.name = "Extra " + std::to_string(i + 1);
+                x.file = x.name + ".wav";
+                ui.sounds.push_back(x);
+            }
+        }
+        if (const char* pg = std::getenv("FVR_SHOT_SOUND_PAGE"))
+            ui.soundPage = atoi(pg);
         ui.soundState.index = 6;
         ui.soundState.progress = 0.58f;
         if (const char* m = std::getenv("FVR_SHOT_SOUND_LONG")) { // the playing sound N seconds long

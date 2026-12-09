@@ -1,6 +1,10 @@
 // Logging, fonts and style, PNG load/save (WIC).
 
 #include "panel.h"
+#include <dbghelp.h>
+#include <atomic>
+#include <csignal>
+#include <exception>
 
 namespace panel {
 
@@ -33,7 +37,89 @@ std::filesystem::path ExeDir()
 
 void OpenLog(const wchar_t* name)
 {
-    g_log = _wfsopen((ExeDir() / name).c_str(), L"w", _SH_DENYNO); // readable while we run
+    // The last run's log is kept as <name>.prev.log: after a crash, starting again would
+    // otherwise wipe the only record of it.
+    const std::filesystem::path path = ExeDir() / name;
+    std::filesystem::path prev = path;
+    prev.replace_extension(L".prev.log");
+    MoveFileExW(path.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+    g_log = _wfsopen(path.c_str(), L"w", _SH_DENYNO); // readable while we run
+    InstallCrashHandler();
+}
+
+// ---- crash reports: a minidump next to the exe and a last log line, so a crash can be found.
+static std::wstring g_dumpPath;
+static EXCEPTION_POINTERS* g_crashInfo = nullptr;
+static DWORD g_crashThread = 0;
+
+static DWORD WINAPI WriteDumpThread(void*) // (its own stack: the crash may be a stack overflow)
+{
+    HANDLE f = CreateFileW(g_dumpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return 1;
+    MINIDUMP_EXCEPTION_INFORMATION mei{ g_crashThread, g_crashInfo, FALSE };
+    const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules);
+    const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f, type, g_crashInfo ? &mei : nullptr, nullptr, nullptr);
+    CloseHandle(f);
+    return ok ? 0 : 1;
+}
+
+static void CrashReport(const char* what, EXCEPTION_POINTERS* info)
+{
+    static std::atomic<bool> once{ false };
+    if (once.exchange(true))
+        return;
+    if (g_log) { // (no Log(): its lock may be held by the thread that crashed)
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        void* at = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionAddress : nullptr;
+        const DWORD code = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0;
+        HMODULE mod = nullptr;
+        char modName[MAX_PATH] = "?";
+        if (at && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(at), &mod))
+            GetModuleFileNameA(mod, modName, MAX_PATH);
+        fprintf(g_log, "%02d:%02d:%02d.%03d CRASH: %s (code 0x%08lX at %p, %s+0x%llX, thread %lu), writing %ls\n", t.wHour, t.wMinute,
+            t.wSecond, t.wMilliseconds, what, code, at, modName,
+            static_cast<unsigned long long>(static_cast<const char*>(at) - reinterpret_cast<const char*>(mod)), GetCurrentThreadId(), g_dumpPath.c_str());
+        fflush(g_log);
+    }
+    g_crashInfo = info;
+    g_crashThread = GetCurrentThreadId();
+    if (HANDLE th = CreateThread(nullptr, 0, WriteDumpThread, nullptr, 0, nullptr)) {
+        WaitForSingleObject(th, 30000);
+        CloseHandle(th);
+    }
+}
+
+static LONG WINAPI OnUnhandled(EXCEPTION_POINTERS* info)
+{
+    CrashReport("unhandled exception", info);
+    return EXCEPTION_EXECUTE_HANDLER; // (ends the process)
+}
+
+static void CrashHere(const char* what)
+{
+    // A real context for the dump: raise and catch a structured exception here.
+    __try {
+        RaiseException(0xE0465652, 0, 0, nullptr); // 'FVR'
+    } __except (CrashReport(what, GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    TerminateProcess(GetCurrentProcess(), 3);
+}
+
+void InstallCrashHandler()
+{
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+    g_dumpPath = (ExeDir() / L"fvr_settings_crash.dmp").wstring();
+    SetUnhandledExceptionFilter(OnUnhandled);
+    std::set_terminate([] { CrashHere("std::terminate (an uncaught C++ exception)"); });
+    _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) { CrashHere("invalid parameter to a C runtime function"); });
+    _set_purecall_handler([] { CrashHere("pure virtual call"); });
+    signal(SIGABRT, [](int) { CrashHere("abort()"); });
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 }
 void SetupStyle(float baseSize)
 {

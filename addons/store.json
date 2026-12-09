@@ -20,6 +20,13 @@
                        "version":  "2.0",
                        "description":  "Time in the current instance, with the world\u0027s name, the instance type (Public, Friends+, Invite...) and how many people are in it. Its People button shows who joined and left (scroll it with the stick); its Alerts button lists friend requests, invites and boops as they arrive.",
                        "sha256":  "7ae6c67962a83dc584c2f3cd7061e1933cd24707f2c6a84026f3478471b9cab2"
+                   },
+                   {
+                       "file":  "vrchat_survive_the_night.lua",
+                       "name":  "Survive the Night",
+                       "version":  "1.8",
+                       "description":  "Time until dawn or nightfall, the game\u0027s clock, and whether Uncanny is on you.",
+                       "sha256":  "1f327e07b68510a51d43dbd33e93aa25c56663e1caecbb6c1a75d20523eebae7"
                    }
                ]
 }

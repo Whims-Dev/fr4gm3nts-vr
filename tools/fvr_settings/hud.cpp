@@ -391,6 +391,8 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
         }
         return h + 6 * s;
     }
+    // Room around tiles and chips: the same visible gap as between a label and the big timer under it.
+    constexpr float kStatsAbove = 10, kStatsBelow = 10, kChipsAbove = 14, kChipsBelow = 13;
     if (line.style == "chips") {
         // Outlined pills that wrap onto as many rows as needed, each row centered.
         const float padX = 22 * s, padY = 6 * s, gap = 10 * s; // roomy, so short words don't look squeezed
@@ -408,7 +410,7 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
             rowW += (rows.back().empty() ? 0 : gap) + w;
             rows.back().push_back({ &chip, w });
         }
-        float cy = y + 4 * s;
+        float cy = y + kChipsAbove * s;
         for (const auto& row : rows) {
             float total = 0;
             for (const auto& [chip, w] : row)
@@ -425,7 +427,60 @@ static float DrawHudLine(const addons::HudLine& line, ImDrawList* dl, float x, f
             }
             cy += chipH + gap;
         }
-        return cy - gap - y + 4 * s;
+        return cy - gap - y + kChipsBelow * s;
+    }
+    if (line.style == "stats") {
+        // Side-by-side tiles, one per chip "Label|value|fraction": small spaced caps over a bold value,
+        // and (with a fraction 0..1) a slim bar along the bottom with a glowing head.
+        const std::vector<std::string>& chips = line.chips.empty() ? std::vector<std::string>{ line.text } : line.chips;
+        const int n = std::clamp(static_cast<int>(chips.size()), 1, 4);
+        const float gap = 12 * s, rowW = std::min(width, 470.0f * s); // (one tile too: lines up under a row of them)
+        const float tileW = (rowW - gap * (n - 1)) / n;
+        const float labelPx = px * 0.62f, valuePx = px * 1.35f, spacing = labelPx * 0.18f;
+        const float labelH = g_fonts.semibold->CalcTextSizeA(labelPx, FLT_MAX, 0.0f, "A").y;
+        const float valueH = g_fonts.bold->CalcTextSizeA(valuePx, FLT_MAX, 0.0f, "0").y;
+        const float pad = 10 * s, barH = 5 * s;
+        const float tileH = pad + labelH + 2 * s + valueH * 0.92f + pad + barH + 4 * s;
+        if (dl) {
+            const ImVec4 c = line.color ? color : col::Accent2;
+            float tx = x + (width - rowW) * 0.5f;
+            const float ty = y + kStatsAbove * s;
+            for (int i = 0; i < n; ++i, tx += tileW + gap) {
+                std::string label = chips[i], value, frac;
+                if (const size_t bar = label.find('|'); bar != std::string::npos) {
+                    value = label.substr(bar + 1);
+                    label.resize(bar);
+                    if (const size_t bar2 = value.find('|'); bar2 != std::string::npos) {
+                        frac = value.substr(bar2 + 1);
+                        value.resize(bar2);
+                    }
+                }
+                for (char& ch : label)
+                    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                const ImVec2 a(tx, ty), b(tx + tileW, ty + tileH);
+                const float r = 14 * s;
+                // Like the battery chips: dark fill, the hand-inked pale outline.
+                dl->AddRectFilled(a, b, U32(col::Ink, 0.92f), r);
+                InkRect(dl, a, b, r, U32(col::Pale), 2.6f, 11 + i);
+                const float lw = SpacedTextWidth(g_fonts.semibold, labelPx, label, spacing);
+                AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(tx + (tileW - lw) * 0.5f, ty + pad), U32(col::Dim), label, spacing);
+                const ImVec2 vs = g_fonts.bold->CalcTextSizeA(valuePx, FLT_MAX, 0.0f, value.c_str());
+                dl->AddText(g_fonts.bold, valuePx, ImVec2(tx + (tileW - vs.x) * 0.5f, ty + pad + labelH + 2 * s - valueH * 0.08f), U32(c),
+                    value.c_str());
+                const ImVec2 ba(tx + 14 * s, b.y - pad - barH + 2 * s), bb(b.x - 14 * s, ba.y + barH);
+                if (!frac.empty()) { // (no fraction: no bar at all, not an empty track)
+                    dl->AddRectFilled(ba, bb, U32(col::Track), barH * 0.5f);
+                    const float f = std::clamp(static_cast<float>(atof(frac.c_str())), 0.0f, 1.0f);
+                    const float head = ba.x + (bb.x - ba.x) * f;
+                    if (head > ba.x + barH)
+                        dl->AddRectFilled(ba, ImVec2(head, bb.y), U32(c), barH * 0.5f);
+                    const ImVec2 hc(std::max(head, ba.x + barH * 0.5f), (ba.y + bb.y) * 0.5f);
+                    dl->AddCircleFilled(hc, barH * 1.9f, U32(c, 0.22f), 20);
+                    dl->AddCircleFilled(hc, barH * 0.95f, U32(col::Text), 16);
+                }
+            }
+        }
+        return kStatsAbove * s + tileH + kStatsBelow * s;
     }
     if (line.style == "meter") {
         // "Health 11" then a row of segments: just-gained ones glow, just-lost ones show as ghosts.
@@ -1269,10 +1324,7 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
             view.buttons[0] = ImVec4(0, 0, 0, 0);
             continue;
         }
-        if (i == 0 && kind == kCardSound) { // the soundboard sits on the wrist (play / pause and stop are by its progress bar)
-            view.buttons[0] = ImVec4(0, 0, 0, 0);
-            continue;
-        }
+
         view.buttons[i] = ImVec4(c.x - r - origin.x, c.y - r - origin.y, c.x + r - origin.x, c.y + r - origin.y);
         if (!dl)
             continue;
@@ -1280,7 +1332,10 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         dl->AddCircleFilled(c, r, U32(col::Text, pressed ? 0.3f : hover ? 0.16f : 0.06f), 28);
         dl->AddCircle(c, r, U32(col::Text, hover || pressed ? 0.85f : 0.35f), 28, hover || pressed ? 2.5f : 1.5f);
         const ImU32 ic = U32(col::Text, 0.9f);
-        if (i == 1) { // close: x
+        if (i == 0 && kind == kCardSound) { // the soundboard's add sounds: +
+            dl->AddLine(ImVec2(c.x - 7, c.y), ImVec2(c.x + 7, c.y), ic, 2.4f);
+            dl->AddLine(ImVec2(c.x, c.y - 7), ImVec2(c.x, c.y + 7), ic, 2.4f);
+        } else if (i == 1) { // close: x
             dl->AddLine(ImVec2(c.x - 6, c.y - 6), ImVec2(c.x + 6, c.y + 6), ic, 2.2f);
             dl->AddLine(ImVec2(c.x - 6, c.y + 6), ImVec2(c.x + 6, c.y - 6), ic, 2.2f);
         } else if (!floating) { // pop out: a frame with an arrow leaving it up and right
@@ -1346,6 +1401,11 @@ static float DrawSoundBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, Ui::Ca
     auto lit = [&](int i) { return view.mediaHover[0] == i || view.mediaHover[1] == i; };
     const float gap = 10, padW = (width - 3 * gap) / 4, padH = 78, radius = 18;
     const sb::PlayState& st = ui.soundState;
+    if (ui.sounds.empty() && dl) { // no pads to show: where to add some
+        const char* t = "No sounds yet: press + to add some";
+        const ImVec2 ts = g_fonts.regular->CalcTextSizeA(20, FLT_MAX, 0, t);
+        dl->AddText(g_fonts.regular, 20, ImVec2(p.x + (width - ts.x) * 0.5f, p.y + padH + gap * 0.5f - ts.y * 0.5f), U32(col::Dim), t);
+    }
     for (int i = 0; i < kSoundPads; ++i) {
         const ImVec2 a(p.x + (i % 4) * (padW + gap), p.y + (i / 4) * (padH + gap)), b(a.x + padW, a.y + padH);
         const int s = SoundPadIndex(ui, i);

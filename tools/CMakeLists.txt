@@ -68,7 +68,7 @@ target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_
 if(MSVC) # our own files only: ImGui keeps its default warning level
     set_source_files_properties(${FVR_SETTINGS_SOURCES} PROPERTIES COMPILE_OPTIONS "/W4")
 endif()
-target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dwmapi windowscodecs ole32 pdh shell32 windowsapp winhttp bcrypt mfplat mfreadwrite mfuuid winmm
+target_link_libraries(fvr_settings PRIVATE lua54 d3d11 dxgi d3dcompiler dbghelp dwmapi windowscodecs ole32 pdh shell32 windowsapp winhttp bcrypt mfplat mfreadwrite mfuuid winmm
     ${FRAGMENTS_THIRD_PARTY}/openvr/lib/win64/openvr_api.lib)
 set(FVR_SETTINGS_DIR ${FRAGMENTS_DRIVER_PACKAGE}/bin/win64)
 set_target_properties(fvr_settings PROPERTIES

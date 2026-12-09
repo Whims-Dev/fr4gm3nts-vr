@@ -419,14 +419,14 @@ struct Ui
     }
 };
 
-// The soundboard card's pads: 7 sounds a page; the 8th pad opens the sounds folder ("+"), or,
-// with more than 7 sounds, turns the page. SoundPadIndex: the sound on pad `pad`, or kPadAdd /
-// kPadMore / kPadNone.
+// The soundboard card's pads: up to 8 sounds; with more it pages, 7 sounds a page and the 8th pad
+// turns the page. (Adding sounds is the "+" in the card's header.)
+// SoundPadIndex: the sound on pad `pad`, or kPadMore / kPadNone (kPadAdd: no longer a pad).
 enum { kPadNone = -1, kPadAdd = -2, kPadMore = -3 };
 inline int SoundPages(const Ui& ui)
 {
-    const int n = static_cast<int>(ui.sounds.size());
-    return n <= kSoundPads - 1 ? 1 : (n + kSoundPads - 2) / (kSoundPads - 1);
+    const int n = static_cast<int>(ui.sounds.size()), per = kSoundPads - 1;
+    return n <= kSoundPads ? 1 : (n + per - 1) / per;
 }
 // Where on the soundboard card's progress bar / volume bar (its pointer target `r`) the pointer
 // at u is, 0..1: the targets reach a little past the bar's ends (10 / 8 px).
@@ -439,8 +439,8 @@ inline float SoundBarValue(const ImVec4& r, int target, float u)
 inline int SoundPadIndex(const Ui& ui, int pad)
 {
     const int n = static_cast<int>(ui.sounds.size()), per = kSoundPads - 1;
-    if (n <= per)
-        return pad < n ? pad : pad == n ? kPadAdd : kPadNone;
+    if (n <= kSoundPads)
+        return pad < n ? pad : kPadNone;
     if (pad == per)
         return kPadMore;
     const int s = (ui.soundPage % SoundPages(ui)) * per + pad;
@@ -479,6 +479,7 @@ struct Offscreen
 void Log(const char* fmt, ...);
 std::filesystem::path ExeDir();
 void OpenLog(const wchar_t* name);
+void InstallCrashHandler(); // (OpenLog calls it) minidump + log line on a crash
 void SetupStyle(float baseSize);
 ComPtr<ID3D11ShaderResourceView> LoadTexture(ID3D11Device* device, const std::filesystem::path& file, ImVec2* size);
 bool SavePng(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source, const std::filesystem::path& file);
