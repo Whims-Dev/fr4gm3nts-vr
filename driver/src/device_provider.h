@@ -75,6 +75,7 @@ private:
         double lastLoss = -1e9, lastRaise = -1e9;
         // Frames the headset reported lost, per ~10 s window (for the panel's troubleshooting).
         uint32_t lostWindow = 0, lostRecent = 0;
+        uint64_t lostTotal = 0; // since the driver started (the watch's "Dropped")
         double windowStart = 0;
     } m_autoRate;
     void OnStreamFeedback(const proto::StreamFeedback& fb);

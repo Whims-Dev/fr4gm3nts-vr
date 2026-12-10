@@ -141,6 +141,10 @@ listen to its events.
 | `fvr.format_duration(seconds)` | `"7:42"` or `"1:02:03"`. |
 | `fvr.replaying` | `true` while old log lines or events are being replayed to you (see above). |
 | `fvr.log(...)` | Writes to the panel's log file (`fvr_settings.log`), for debugging. |
+| `notify.kinds(list)` | Declares the kinds of notification this add-on posts (up to 12), each with its own "pop up" switch on the panel's Notifications page: `{ { id = "invite", label = "Invites", popup = true }, ... }`. `popup` is the default; the user's choice wins. Call it once, at the top. |
+| `notify.post(n)` | Puts a notification in the panel's list (and the add-on gets its own tab there). `n = { kind = "invite", title = "Sam invited you", body = "to Movie & Chill", detail = "small grey line", key = "invite:abc", tone = "problem", time = 1796848545, popup = false }`. Only `title` is needed. Posts with the same `key` merge into one (×2, ×3...). `tone = "problem"` tints it red. `time` is when it happened (default now). `popup = false` keeps this one in the list only. Its kind's switch decides whether it pops up in front of you; replayed posts never pop up. Up to 30 a minute. Returns `true` if it was taken. |
+| `notify.summary(lines)` | What this add-on says about now, shown above its kind switches on its tab (same lines as `hud.set`, up to 20). |
+| `notify.busy(reason)` | Says the user is in the middle of something (a chase, a round): new pop-ups wait (still listed) until `notify.busy(nil)`, unless the user turned "Wait while I'm busy" off. |
 
 Also available: Lua's `string`, `table`, `math`, `utf8` and `coroutine` libraries, and
 `os.time`, `os.clock`, `os.date` and `os.difftime`.

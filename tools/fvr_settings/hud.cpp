@@ -1,6 +1,9 @@
 // The wrist display and the watch's cards: add-on lines, the watch face, the performance card.
 
 #include "panel.h"
+#include "alerts.h"
+
+static constexpr float kPi = 3.14159265f;
 
 #include <cstdlib>
 #include <unordered_map>
@@ -912,6 +915,21 @@ static void DrawSoundboardIcon(ImDrawList* dl, ImVec2 c, float s, const ImVec4& 
             ImVec2(1, 1), U32(color));
 }
 
+// A bell, about `s` tall: a dome flaring into a rim, and the clapper under it.
+static void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
+{
+    const float u = s / 24.0f;
+    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
+    dl->PathArcTo(P(12, 9.5f), 6.2f * u, kPi, 2 * kPi, 16);
+    dl->PathLineTo(P(18.2f, 13));
+    dl->PathLineTo(P(20.5f, 17));
+    dl->PathLineTo(P(3.5f, 17));
+    dl->PathLineTo(P(5.8f, 13));
+    dl->PathFillConvex(color);
+    dl->PathArcTo(P(12, 18.6f), 2.6f * u, 0, kPi, 10);
+    dl->PathStroke(color, 0, 2.4f * u);
+}
+
 static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
 {
     const Ui::WatchState& w = ui.watch;
@@ -954,7 +972,8 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     {
         // The performance card's button, at the time row's right end: bars, lit while open.
         const float r = 27;
-        const ImVec2 c(p.x + width - r, (p.y + y) * 0.5f);
+        // (centred on the time's digits, so the date and its IN VR tag run clear under them)
+        const ImVec2 c(p.x + width - r, p.y + timePx * 0.405f); // (the digits' middle: drawn from p.y - 0.14 timePx, about 0.55 timePx down) // (the mic's glow ring stays inside the card)
         ui.watchButtons[3] = ImVec4(c.x - r, c.y - r, c.x + r, c.y + r);
         // Add-ons' round buttons (watch.buttons), just left of it: pressing one calls the
         // add-on's on_button(id). Up to 3, in add-on order.
@@ -991,6 +1010,22 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                     }
                     DrawRoundButton(dl, bc, r, col::Good, false, hover, pressed);
                     DrawMicIcon(dl, bc, 28, U32(col::Good), false, 0);
+                }
+            }
+        }
+        if (ui.alerts) { // notifications: a bell (lit while the list is open), a pink dot while any are new
+            const ImVec2 bc(left - 12 - r, c.y);
+            left = bc.x - r;
+            ui.watchButtons[kWatchAlerts] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
+            if (dl) {
+                const bool open = ui.wrist.cards[kCardAlerts].open, hover = ui.watchHover == kWatchAlerts, pressed = ui.watchPress == kWatchAlerts;
+                const ImVec4 tint = open ? col::Good : col::Text;
+                DrawRoundButton(dl, bc, r, tint, open, hover, pressed);
+                DrawBellIcon(dl, bc, 28, U32(tint));
+                if (ui.alerts->Unread() > 0) {
+                    const ImVec2 dot(bc.x + r * 0.62f, bc.y - r * 0.62f);
+                    dl->AddCircleFilled(dot, 8.5f, U32(kCardFill), 20);
+                    dl->AddCircleFilled(dot, 6.5f, U32(col::Accent), 20);
                 }
             }
         }
@@ -1284,9 +1319,13 @@ static float DrawStats(const Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     pair(0, y, "VRAM", a, s.vramTotalGb > 0 && s.vramUsedGb > s.vramTotalGb * 0.92f ? col::Warn : col::Text);
     pair(1, y, "RAM", b, s.ramTotalGb > 0 && s.ramUsedGb > s.ramTotalGb * 0.9f ? col::Warn : col::Text);
     y += rowH;
-    snprintf(a, sizeof(a), "%u", s.dropped);
+    // Dropped = frames that never reached your eyes. Frames the game was late with aren't in it:
+    // the headset re-shows (reprojects) the last one, so they count under Reprojected, the way
+    // Steam Link shows them.
+    const long long dropped = s.streamDropped >= 0 ? s.streamDropped : static_cast<long long>(s.steamvrDropped);
+    snprintf(a, sizeof(a), "%lld", dropped);
     snprintf(b, sizeof(b), "%.1f%%", s.reprojectedPct);
-    pair(0, y, "Dropped", a, s.dropped > 0 ? col::Warn : col::Text);
+    pair(0, y, "Dropped", a, dropped > 0 ? col::Warn : col::Text);
     pair(1, y, "Reprojected", b, col::Text);
     y += rowH - 6;
     return y - p.y;
@@ -1309,6 +1348,8 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         title = "FILES";
     if (kind == kCardPhoto)
         title = "PHOTO";
+    if (kind == kCardAlerts)
+        title = "NOTIFICATIONS";
     if (IsAddonCard(kind)) {
         const addons::Panel* panel = ui.addons ? ui.addons->PanelAt(kind - kCardAddon).panel : nullptr;
         title = panel ? panel->title : "";
@@ -1355,6 +1396,15 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         if (kind == kCardFiles && ui.files.IsOpen()) // what it's for, from whoever opened it ("Add a sound")
             dl->AddText(g_fonts.bold, 29, ImVec2(p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 20, cy - 29 * 0.64f),
                 U32(col::Text), ui.files.Req().title.c_str());
+        if (kind == kCardAlerts) {
+            const int unread = ui.alerts ? ui.alerts->Unread() : 0;
+            char what[48];
+            if (unread > 0)
+                snprintf(what, sizeof(what), "%d new", unread);
+            else
+                snprintf(what, sizeof(what), "All caught up");
+            dl->AddText(g_fonts.bold, 29, ImVec2(p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 20, cy - 29 * 0.64f), U32(col::Text), what);
+        }
         if (kind == kCardPhoto && ui.photoView.list.size() > 1) { // "3 of 12"
             char of[32];
             snprintf(of, sizeof(of), "%d of %d", ui.photoView.index + 1, static_cast<int>(ui.photoView.list.size()));
@@ -2550,8 +2600,427 @@ static float DrawPhotoBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
     return height;
 }
 
+// ---------------------------------------------------------------- notifications in VR
+// (alerts.h) The pop-up in front of you (kCardPopup) and the list card (kCardAlerts, the watch's bell).
+
+static ImVec4 AlertTint(const alerts::Alert& a)
+{
+    if (a.tone == alerts::Tone::Problem)
+        return col::Warn;
+    return a.source == alerts::Source::Windows ? col::Accent2 : a.source == alerts::Source::Apps ? col::Good : col::Pale;
+}
+
+// The app's tile: its first letter on the source's color (round: the chip's).
+static void DrawAlertTile(ImDrawList* dl, ImVec2 a, float s, const alerts::Alert& al, float alpha, bool round)
+{
+    const ImVec4 tint = AlertTint(al);
+    if (round)
+        dl->AddCircleFilled(ImVec2(a.x + s * 0.5f, a.y + s * 0.5f), s * 0.5f, U32(tint, alpha), 40);
+    else
+        dl->AddRectFilled(a, ImVec2(a.x + s, a.y + s), U32(tint, alpha), s * 0.24f);
+    std::string letter = "?";
+    if (!al.app.empty()) {
+        size_t n = 1;
+        while (n < al.app.size() && (static_cast<unsigned char>(al.app[n]) & 0xC0) == 0x80)
+            ++n;
+        letter = al.app.substr(0, n);
+        if (n == 1)
+            letter[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(letter[0])));
+    }
+    const float px = s * 0.5f;
+    const ImVec2 ts = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, letter.c_str());
+    dl->AddText(g_fonts.bold, px, ImVec2(a.x + (s - ts.x) * 0.5f, a.y + (s - ts.y) * 0.5f), U32(col::Ink, alpha), letter.c_str());
+}
+
+// The countdown: a faint full ring, and the time left as a periwinkle arc from the top, clockwise.
+static void DrawCountdownRing(ImDrawList* dl, ImVec2 c, float r, float left, float alpha)
+{
+    dl->AddCircle(c, r, U32(col::Text, 0.16f * alpha), 40, 3.5f);
+    if (left > 0.002f) {
+        dl->PathArcTo(c, r, -kPi * 0.5f, -kPi * 0.5f + 2 * kPi * std::min(1.0f, left), 40);
+        dl->PathStroke(U32(col::Accent2, alpha), 0, 3.5f);
+    }
+}
+
+// A pill button: inked outline (lime while pointed at), its label in the middle.
+static void DrawPillButton(ImDrawList* dl, ImVec2 a, ImVec2 b, const std::string& text, bool hover, bool pressed, float alpha, int seed, float px = 25)
+{
+    const float r = (b.y - a.y) * 0.5f;
+    dl->AddRectFilled(a, b, U32(col::Text, (pressed ? 0.3f : hover ? 0.14f : 0.0f) * alpha), r);
+    InkRect(dl, a, b, r, U32(hover || pressed ? col::Good : col::Pale, alpha), hover || pressed ? 3.4f : 2.6f, seed);
+    const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0, text.c_str());
+    dl->AddText(g_fonts.semibold, px, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), U32(col::Text, alpha), text.c_str());
+}
+
+// An on / off switch like the panel's: lime with an ink knob when on.
+static void DrawMiniSwitch(ImDrawList* dl, ImVec2 a, bool on, bool hover)
+{
+    const ImVec2 b(a.x + 66, a.y + 36);
+    dl->AddRectFilled(a, b, U32(on ? col::Good : col::Text, on ? 1.0f : 0.1f), 18);
+    if (hover)
+        dl->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(b.x + 3, b.y + 3), U32(col::Good), 21, 0, 2.5f);
+    const ImVec2 knob(on ? b.x - 18 : a.x + 18, a.y + 18);
+    dl->AddCircleFilled(knob, 13, U32(on ? col::Ink : col::Pale, on ? 1.0f : 0.8f), 28);
+}
+
+static std::string UpperAscii(std::string s)
+{
+    for (char& c : s)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// The pop-up: a chip low in your view (who it's from, the app, a countdown ring); pointed or
+// looked at, it opens into the card (the message, Mute the app for an hour, Open the list,
+// close with the ring around it). One overlay: the chip grows into the card inside it.
+static void DrawPopupWindow(Ui& ui)
+{
+    constexpr int kind = kCardPopup;
+    Ui::CardView& view = ui.cards[kind];
+    view.list = nullptr;
+    view.rect = view.buttons[0] = view.buttons[1] = ImVec4(0, 0, 0, 0);
+    std::fill(std::begin(view.media), std::end(view.media), ImVec4(0, 0, 0, 0));
+    const Ui::Popup& pop = ui.popup;
+    const alerts::Alert* al = ui.alerts && pop.id ? ui.alerts->Find(pop.id) : nullptr;
+    if (!ui.wrist.cards[kind].open || !al || pop.phase == Ui::Popup::None) {
+        g_cardAppearing[kind] = false;
+        return;
+    }
+    const ImVec2 origin(kCardX[kind], kCardY[kind]);
+    const float W = static_cast<float>(CardW(kind)), H = static_cast<float>(CardH(kind));
+    ImGui::SetNextWindowPos(origin);
+    ImGui::SetNextWindowSize(ImVec2(W, H));
+    ImGui::Begin("##card_popup", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    view.list = dl;
+    const double age = media::SteadyNow() - pop.phaseAt;
+    const bool hidden = ui.alerts->Get().hideText;
+    const std::string title = al->title.empty() ? al->app : al->title;
+
+    // The card's layout (measured first: the chip grows into it). Sizes: this card is ~0.62 mm a
+    // pixel, 0.85 m away, so 24 px is about the smallest that reads comfortably.
+    const float pad = 22, inner = 30, tile = 84, closeR = 28;
+    const float cardL = origin.x + pad, cardR = origin.x + W - pad;
+    const float textX = cardL + inner + tile + 26, textW = cardR - inner - (2 * closeR + 20) - textX;
+    const float labelPx = 20, titlePx = 40, bodyPx = 29, btnPx = 26, lineH = bodyPx * 1.22f;
+    const std::string body = hidden ? "Message hidden" : al->body;
+    const float bodyFull = body.empty() ? 0.0f : g_fonts.regular->CalcTextSizeA(bodyPx, FLT_MAX, textW, body.c_str()).y;
+    const float bodyH = std::min(bodyFull, 3 * lineH);
+    const float btnH = 60;
+    const float cardH = inner + labelPx + 10 + 46 + (bodyH > 0 ? 6 + bodyH : 0) + 24 + btnH + inner;
+    const float midY = origin.y + H * 0.5f;
+    const ImVec2 cardA(cardL, midY - cardH * 0.5f), cardB(cardR, midY + cardH * 0.5f);
+    const float chipW = 600, chipH = 110;
+    const ImVec2 chipA(origin.x + (W - chipW) * 0.5f, midY - chipH * 0.5f), chipB(chipA.x + chipW, chipA.y + chipH);
+
+    // How far it has grown (0 chip .. 1 card), how visible it is, and how far it has dropped.
+    auto easeOut = [](float t) { t = std::clamp(t, 0.0f, 1.0f); return 1 - (1 - t) * (1 - t) * (1 - t); };
+    float grow = 0, alpha = 1, drop = 0, scale = 1;
+    bool animating = false;
+    if (pop.phase == Ui::Popup::Chip) {
+        const float t = static_cast<float>(age / 0.22);
+        scale = 0.7f + 0.3f * easeOut(t);
+        alpha = std::min(1.0f, t * 1.5f);
+        animating = t < 1;
+    } else if (pop.phase == Ui::Popup::Card) {
+        const float t = static_cast<float>(age / 0.24);
+        grow = easeOut(t);
+        animating = t < 1;
+    } else { // Leaving: sinks a little and fades
+        const float t = std::min(1.0f, static_cast<float>(age / 0.3));
+        grow = pop.opened ? 1.0f : 0.0f;
+        alpha = 1 - t;
+        drop = 36 * t * t;
+        animating = true;
+    }
+    g_cardAppearing[kind] = animating; // (the overlay loop redraws every frame meanwhile)
+    auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+    const float cx = (chipA.x + chipB.x) * 0.5f;
+    ImVec2 a(lerp(chipA.x, cardA.x, grow), lerp(chipA.y, cardA.y, grow) + drop), b(lerp(chipB.x, cardB.x, grow), lerp(chipB.y, cardB.y, grow) + drop);
+    if (scale < 1) {
+        const float hw = (b.x - a.x) * 0.5f * scale, hh = (b.y - a.y) * 0.5f * scale, my = (a.y + b.y) * 0.5f;
+        a = ImVec2(cx - hw, my - hh);
+        b = ImVec2(cx + hw, my + hh);
+    }
+    const float radius = lerp(chipH * 0.5f, 30.0f, grow);
+    dl->AddRectFilled(a, b, U32(kCardFill, alpha), radius);
+    DrawTiled(dl, ui.texDots, a, b, 12.0f, U32(col::Pale, 0.09f * alpha), radius);
+    InkRect(dl, a, b, radius, U32(col::Pale, alpha), 3.6f, 3);
+    view.rect = ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y);
+
+    if (grow < 0.5f) { // the chip: who it's from, the app, the ring
+        const float f = alpha * (1 - grow * 2);
+        if (scale >= 0.999f) {
+            const float t = 74, my = (a.y + b.y) * 0.5f;
+            DrawAlertTile(dl, ImVec2(a.x + 18, my - t * 0.5f), t, *al, f, true);
+            const float tx = a.x + 18 + t + 20, tw = b.x - 84 - tx;
+            const std::string name = Ellipsize(g_fonts.bold, 33, title, tw);
+            dl->AddText(g_fonts.bold, 33, ImVec2(tx, my - 40), U32(col::Text, f), name.c_str());
+            std::string sub = al->app;
+            if (al->count > 1)
+                sub += " \xC2\xB7 \xC3\x97" + std::to_string(al->count);
+            sub += pop.eyes ? " \xC2\xB7 look to read" : " \xC2\xB7 point to read";
+            sub = Ellipsize(g_fonts.regular, 24, sub, tw);
+            dl->AddText(g_fonts.regular, 24, ImVec2(tx, my + 4), U32(col::Dim, f), sub.c_str());
+            DrawCountdownRing(dl, ImVec2(b.x - 48, my), 23, pop.ring, f);
+        }
+    } else { // the card
+        const float f = alpha * (grow * 2 - 1);
+        const float top = a.y + inner; // (still settling: follows the top edge)
+        dl->PushClipRect(a, b, true); // (still growing: nothing past its edge)
+        DrawAlertTile(dl, ImVec2(cardL + inner, top), tile, *al, f, false);
+        // DISCORD · Windows · 3 min
+        const std::string app = UpperAscii(al->app);
+        AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(textX, top), U32(col::Dim, f), app, labelPx * 0.16f);
+        const float x = textX + SpacedTextWidth(g_fonts.semibold, labelPx, app, labelPx * 0.16f) + 12;
+        std::string meta = "\xC2\xB7  ";
+        meta += al->source == alerts::Source::Windows ? "Windows  \xC2\xB7  " : al->source == alerts::Source::Apps ? "app  \xC2\xB7  " : "add-on  \xC2\xB7  ";
+        meta += alerts::Ago(al->time, static_cast<int64_t>(std::time(nullptr)));
+        dl->AddText(g_fonts.regular, 23, ImVec2(x, top - 3), U32(col::Dim, f), meta.c_str());
+        // Sprinki  [x3]
+        float y = top + labelPx + 10;
+        const std::string count = al->count > 1 ? "\xC3\x97" + std::to_string(al->count) : std::string();
+        const float countW = count.empty() ? 0.0f : g_fonts.bold->CalcTextSizeA(23, FLT_MAX, 0, count.c_str()).x + 22;
+        const std::string head = Ellipsize(g_fonts.bold, titlePx, title, textW - (countW > 0 ? countW + 14 : 0));
+        dl->AddText(g_fonts.bold, titlePx, ImVec2(textX, y - 4), U32(col::Text, f), head.c_str());
+        if (!count.empty()) { // a coral badge: it came this many times
+            const float bx = textX + g_fonts.bold->CalcTextSizeA(titlePx, FLT_MAX, 0, head.c_str()).x + 14, by = y + 6;
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + countW, by + 32), U32(col::Warn, f), 16);
+            dl->AddText(g_fonts.bold, 23, ImVec2(bx + 11, by + 3), U32(col::Ink, f), count.c_str());
+        }
+        y += 46;
+        if (bodyH > 0) {
+            y += 6;
+            dl->PushClipRect(ImVec2(textX - 2, y), ImVec2(textX + textW + 2, y + bodyH + 2), true);
+            dl->AddText(g_fonts.regular, bodyPx, ImVec2(textX, y), U32(hidden ? col::Dim : col::Text, f), body.c_str(), nullptr, textW);
+            dl->PopClipRect();
+            y += bodyH;
+        }
+        y += 24;
+        // [Mute Discord for 1 hour] [Open the list]                    2 more waiting
+        const bool live = pop.phase == Ui::Popup::Card && grow >= 0.999f;
+        auto lit = [&](int t) { return view.mediaHover[0] == t || view.mediaHover[1] == t || view.eyeHover == t; };
+        const std::string appShort = Ellipsize(g_fonts.semibold, btnPx, al->app, 220);
+        const std::string muteText = "Mute " + appShort + " for 1 hour", listText = "Open the list";
+        const float muteW = g_fonts.semibold->CalcTextSizeA(btnPx, FLT_MAX, 0, muteText.c_str()).x + 56;
+        const float listW = g_fonts.semibold->CalcTextSizeA(btnPx, FLT_MAX, 0, listText.c_str()).x + 56;
+        const ImVec2 m0(textX, y), m1(textX + muteW, y + btnH), l0(m1.x + 18, y), l1(m1.x + 18 + listW, y + btnH);
+        DrawPillButton(dl, m0, m1, muteText, lit(kPopupMute), view.mediaPress == kPopupMute, f, 11, btnPx);
+        DrawPillButton(dl, l0, l1, listText, lit(kPopupList), view.mediaPress == kPopupList, f, 12, btnPx);
+        if (pop.more > 0) { // the ones waiting behind it, at the end of the button row
+            const std::string more = std::to_string(pop.more) + " more waiting";
+            const float mw = g_fonts.regular->CalcTextSizeA(23, FLT_MAX, 0, more.c_str()).x;
+            if (cardR - inner - mw > l1.x + 20)
+                dl->AddText(g_fonts.regular, 23, ImVec2(cardR - inner - mw, y + (btnH - 23 * 1.2f) * 0.5f), U32(col::Dim, f), more.c_str());
+        }
+        // close, with the countdown ring around it
+        const ImVec2 cc(cardR - inner - closeR, top + closeR - 4);
+        const bool ch = lit(kPopupClose);
+        dl->AddCircleFilled(cc, closeR - 5, U32(col::Text, (view.mediaPress == kPopupClose ? 0.3f : ch ? 0.16f : 0.05f) * f), 32);
+        DrawCountdownRing(dl, cc, closeR, pop.ring, f);
+        if (ch)
+            dl->AddCircle(cc, closeR - 5, U32(col::Good, f), 32, 2.5f);
+        dl->AddLine(ImVec2(cc.x - 8, cc.y - 8), ImVec2(cc.x + 8, cc.y + 8), U32(col::Text, f), 2.8f);
+        dl->AddLine(ImVec2(cc.x - 8, cc.y + 8), ImVec2(cc.x + 8, cc.y - 8), U32(col::Text, f), 2.8f);
+        if (live) {
+            auto put = [&](int t, ImVec2 p0, ImVec2 p1) { view.media[t] = ImVec4(p0.x - origin.x, p0.y - origin.y, p1.x - origin.x, p1.y - origin.y); };
+            put(kPopupMute, m0, m1);
+            put(kPopupList, l0, l1);
+            put(kPopupClose, ImVec2(cc.x - closeR, cc.y - closeR), ImVec2(cc.x + closeR, cc.y + closeR));
+        }
+        dl->PopClipRect();
+    }
+    // Eye mode: a faint ring where your eyes are (it never hides the text: no fill), only while on it.
+    if (pop.eyes && view.eyeOn && pop.phase != Ui::Popup::Leaving) {
+        const ImVec2 e(origin.x + view.eye.x, origin.y + view.eye.y);
+        dl->AddCircle(e, 15, U32(col::Pale, 0.35f * alpha), 24, 2.0f);
+        dl->AddCircleFilled(e, 3.5f, U32(col::Pale, 0.45f * alpha), 12);
+    }
+    ImGui::End();
+}
+
+// The list card's body (under its NOTIFICATIONS header): All / Windows / Apps tabs and Clear all,
+// the newest notifications (as many as fit), a muted app with Unmute, and two switches.
+static float DrawAlertsBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float height, Ui::CardView& view, ImVec2 origin)
+{
+    if (!dl || !ui.alerts)
+        return height;
+    for (int t = 0; t < kListTargets; ++t)
+        view.media[t] = ImVec4(0, 0, 0, 0);
+    auto put = [&](int t, ImVec2 a, ImVec2 b) { view.media[t] = ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y); };
+    auto lit = [&](int t) { return view.mediaHover[0] == t || view.mediaHover[1] == t; };
+    const alerts::Store& store = *ui.alerts;
+    const alerts::Settings& set = store.Get();
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    auto inTab = [&](const alerts::Alert& a) {
+        return ui.alertsTab == 0 || (ui.alertsTab == 1 && a.source == alerts::Source::Windows) || (ui.alertsTab == 2 && a.source != alerts::Source::Windows);
+    };
+    int counts[3] = {};
+    for (const alerts::Alert& a : store.List()) {
+        ++counts[0];
+        ++counts[a.source == alerts::Source::Windows ? 1 : 2];
+    }
+    // (This card is ~0.62 mm a pixel, 0.75 m away: nothing under ~22 px.)
+    const float tabPx = 26, countPx = 21, titlePx = 28, linePx = 24, smallPx = 22;
+
+    // Tabs, and Clear all on the right, on one row.
+    float y = p.y + 4;
+    {
+        const char* names[3] = { "All", "Windows", "Apps" };
+        const float h = 58;
+        float tabW[3], stripW = 8;
+        for (int i = 0; i < 3; ++i) {
+            tabW[i] = g_fonts.semibold->CalcTextSizeA(tabPx, FLT_MAX, 0, names[i]).x + 10 +
+                      g_fonts.bold->CalcTextSizeA(countPx, FLT_MAX, 0, std::to_string(counts[i]).c_str()).x + 44;
+            stripW += tabW[i];
+        }
+        float x = p.x;
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x + stripW, y + h), U32(col::Text, 0.05f), h * 0.5f);
+        dl->AddRect(ImVec2(x, y), ImVec2(x + stripW, y + h), U32(col::Text, 0.18f), h * 0.5f, 0, 2.0f);
+        x += 4;
+        for (int i = 0; i < 3; ++i) {
+            const std::string n = std::to_string(counts[i]);
+            const float tw = g_fonts.semibold->CalcTextSizeA(tabPx, FLT_MAX, 0, names[i]).x;
+            const ImVec2 a(x, y + 4), b(x + tabW[i], y + h - 4);
+            const bool on = ui.alertsTab == i, hover = lit(kListTabs + i);
+            if (on)
+                dl->AddRectFilled(a, b, U32(col::Pale), (b.y - a.y) * 0.5f);
+            else if (hover)
+                dl->AddRectFilled(a, b, U32(col::Text, 0.12f), (b.y - a.y) * 0.5f);
+            const ImU32 ink = U32(on ? col::Ink : col::Text);
+            const float mid = y + h * 0.5f;
+            dl->AddText(g_fonts.semibold, tabPx, ImVec2(a.x + 22, mid - tabPx * 0.62f), ink, names[i]);
+            dl->AddText(g_fonts.bold, countPx, ImVec2(a.x + 22 + tw + 10, mid - countPx * 0.56f), on ? ink : U32(col::Dim), n.c_str());
+            put(kListTabs + i, a, b);
+            x = b.x;
+        }
+        const char* clear = "Clear all";
+        const float cw = g_fonts.semibold->CalcTextSizeA(25, FLT_MAX, 0, clear).x + 56;
+        const ImVec2 c0(p.x + width - cw, y), c1(p.x + width, y + h);
+        if (counts[0] > 0) {
+            DrawPillButton(dl, c0, c1, clear, lit(kListClear), view.mediaPress == kListClear, 1.0f, 21);
+            put(kListClear, c0, c1);
+        }
+        y += h + 12;
+    }
+
+    // The footer (at the bottom): a muted app, then the two switches.
+    const float switchesH = 104;
+    std::string mutedApp;
+    int64_t mutedUntil = 0;
+    for (const auto& [app, until] : set.mutedUntil)
+        if (until > now) {
+            mutedApp = app;
+            mutedUntil = until;
+            break;
+        }
+    const float mutedH = mutedApp.empty() ? 0.0f : 62.0f;
+    const float moreH = 36;
+    const float listBottom = p.y + height - switchesH - mutedH - 8;
+
+    // The rows, newest first: NEW (unread), then EARLIER. Each: tile, who / app, the message;
+    // on the right how long ago and, if it came more than once, x3 under it.
+    const float rowH = 90, labelH = 34;
+    int shown = 0, left = 0;
+    bool newLabel = false, earlierLabel = false;
+    for (const alerts::Alert& a : store.List()) {
+        if (!inTab(a))
+            continue;
+        const bool needLabel = a.read ? !earlierLabel : !newLabel;
+        if (left > 0 || y + (needLabel ? labelH : 0) + rowH > listBottom - moreH) {
+            ++left;
+            continue;
+        }
+        if (needLabel) {
+            AddSpacedText(dl, g_fonts.semibold, 18, ImVec2(p.x + 4, y + 9), U32(a.read ? col::Dim : col::Accent), a.read ? "EARLIER" : "NEW", 18 * 0.18f);
+            (a.read ? earlierLabel : newLabel) = true;
+            y += labelH;
+        } else if (shown > 0) {
+            dl->AddLine(ImVec2(p.x + 84, y), ImVec2(p.x + width, y), U32(col::Text, 0.08f), 1.5f);
+        }
+        const float t = 62;
+        DrawAlertTile(dl, ImVec2(p.x + 2, y + (rowH - t) * 0.5f), t, a, 1.0f, false);
+        const float tx = p.x + 2 + t + 22;
+        const std::string when = alerts::Ago(a.time, now);
+        const float ww = g_fonts.regular->CalcTextSizeA(smallPx, FLT_MAX, 0, when.c_str()).x;
+        const float tw = p.x + width - tx - std::max(ww, 50.0f) - 20;
+        std::string head = a.title.empty() ? a.app : a.title;
+        if (!a.title.empty() && a.app != a.title)
+            head += " \xC2\xB7 " + a.app;
+        head = Ellipsize(g_fonts.bold, titlePx, head, tw - (a.read ? 0 : 24));
+        dl->AddText(g_fonts.bold, titlePx, ImVec2(tx, y + 10), U32(col::Text), head.c_str());
+        if (!a.read)
+            dl->AddCircleFilled(ImVec2(tx + g_fonts.bold->CalcTextSizeA(titlePx, FLT_MAX, 0, head.c_str()).x + 15, y + 10 + titlePx * 0.62f), 6, U32(col::Accent), 14);
+        const std::string line = set.hideText ? std::string("Message hidden") : a.body;
+        dl->AddText(g_fonts.regular, linePx, ImVec2(tx, y + 48), U32(set.hideText ? col::Track : col::Dim), Ellipsize(g_fonts.regular, linePx, line, tw).c_str());
+        dl->AddText(g_fonts.regular, smallPx, ImVec2(p.x + width - ww, y + 14), U32(col::Dim), when.c_str());
+        if (a.count > 1) {
+            const std::string n = "\xC3\x97" + std::to_string(a.count);
+            const float nw = g_fonts.bold->CalcTextSizeA(smallPx, FLT_MAX, 0, n.c_str()).x;
+            dl->AddText(g_fonts.bold, smallPx, ImVec2(p.x + width - nw, y + 50), U32(col::Warn), n.c_str());
+        }
+        y += rowH;
+        ++shown;
+    }
+    if (shown == 0) {
+        const char* t = counts[0] == 0 ? "Nothing yet. What pops up on your desktop, and what apps send to VR, lands here." : "Nothing from these yet.";
+        dl->AddText(g_fonts.regular, linePx, ImVec2(p.x + 4, y + 16), U32(col::Dim), t, nullptr, width - 8);
+    } else if (left > 0) {
+        const std::string more = "+ " + std::to_string(left) + " earlier on the panel's Notifications page";
+        dl->AddText(g_fonts.regular, smallPx, ImVec2(p.x + 84, y + 8), U32(col::Dim), Ellipsize(g_fonts.regular, smallPx, more, width - 84).c_str());
+    }
+
+    // Muted:  Slack  until 18:15                                   Unmute
+    float fy = p.y + height - switchesH - mutedH;
+    if (!mutedApp.empty()) {
+        const float h = mutedH - 10;
+        dl->AddRectFilled(ImVec2(p.x, fy), ImVec2(p.x + width, fy + h), U32(col::Text, 0.05f), 14);
+        const std::time_t tt = static_cast<std::time_t>(mutedUntil);
+        std::tm tm{};
+        localtime_s(&tm, &tt);
+        char until[32];
+        std::strftime(until, sizeof(until), "until %H:%M", &tm);
+        const char* un = "Unmute";
+        const float uw = g_fonts.semibold->CalcTextSizeA(25, FLT_MAX, 0, un).x;
+        const float ty = fy + (h - 25 * 1.2f) * 0.5f;
+        float x = p.x + 20;
+        dl->AddText(g_fonts.regular, 25, ImVec2(x, ty), U32(col::Dim), "Muted");
+        x += g_fonts.regular->CalcTextSizeA(25, FLT_MAX, 0, "Muted").x + 14;
+        const std::string app = Ellipsize(g_fonts.semibold, 25, mutedApp, width - 420);
+        dl->AddText(g_fonts.semibold, 25, ImVec2(x, ty), U32(col::Text), app.c_str());
+        x += g_fonts.semibold->CalcTextSizeA(25, FLT_MAX, 0, app.c_str()).x + 12;
+        dl->AddText(g_fonts.regular, 25, ImVec2(x, ty), U32(col::Dim), until);
+        const ImVec2 u0(p.x + width - uw - 40, fy), u1(p.x + width, fy + h);
+        if (lit(kListUnmute))
+            dl->AddRectFilled(u0, u1, U32(col::Text, 0.1f), 14);
+        dl->AddText(g_fonts.semibold, 25, ImVec2(u0.x + 20, ty), U32(lit(kListUnmute) ? col::Good : col::Accent), un);
+        put(kListUnmute, u0, u1);
+        fy += mutedH;
+    }
+    // [o] Pop up in front of me      [o] Hide message text   (each with a line under it)
+    const float half = width * 0.5f;
+    const char* names[2] = { "Pop up in front of me", "Hide message text" };
+    const char* subs[2] = { "Off: only in this list", "Shows who, not what they said" };
+    const bool values[2] = { set.popup, set.hideText };
+    for (int i = 0; i < 2; ++i) {
+        const ImVec2 s0(p.x + i * half, fy + 14);
+        const int target = i == 0 ? kListPopup : kListHide;
+        DrawMiniSwitch(dl, s0, values[i], lit(target));
+        dl->AddText(g_fonts.semibold, 26, ImVec2(s0.x + 84, fy + 4), U32(col::Text), names[i]);
+        dl->AddText(g_fonts.regular, smallPx, ImVec2(s0.x + 84, fy + 40), U32(col::Dim), Ellipsize(g_fonts.regular, smallPx, subs[i], half - 100).c_str());
+        put(target, ImVec2(s0.x - 6, fy), ImVec2(s0.x + half - 20, fy + 76));
+    }
+    return height;
+}
+
 void DrawCardWindow(Ui& ui, int kind)
 {
+    if (kind == kCardPopup) {
+        DrawPopupWindow(ui);
+        return;
+    }
     Ui::CardView& view = ui.cards[kind];
     view.list = nullptr;
     view.rect = ImVec4(0, 0, 0, 0);
@@ -2572,7 +3041,7 @@ void DrawCardWindow(Ui& ui, int kind)
     const ImVec2 origin(kCardX[kind], kCardY[kind]);
     ImGui::SetNextWindowPos(origin);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(CardW(kind)), static_cast<float>(CardH(kind))));
-    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardPhoto ? "##card_photo" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
+    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardPhoto ? "##card_photo" : kind == kCardAlerts ? "##card_alerts" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -2589,6 +3058,8 @@ void DrawCardWindow(Ui& ui, int kind)
             return DrawSoundBody(ui, d, at, contentW, view, origin);
         if (kind == kCardFiles) // fills the card (header: 2r + 10 = 44)
             return DrawFilesBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
+        if (kind == kCardAlerts) // fills the card (header: 44, like Files)
+            return DrawAlertsBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
         if (kind == kCardPhoto) // fills the card (header: 44, like Files)
             return DrawPhotoBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
         if (kind == kCardKeyboard) // fills the card (no header)

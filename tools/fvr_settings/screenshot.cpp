@@ -1,6 +1,7 @@
 // --screenshot: renders a page (optionally with demo data) to PNG, for checking the design.
 
 #include "panel.h"
+#include "alerts.h"
 #include "thumbs.h"
 
 #include <algorithm>
@@ -193,6 +194,59 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         for (int i = 0; i < g_shotWatchButtons; ++i)
             addonHost.List().front()->buttons.push_back({ "b" + std::to_string(i), "@slimevr" });
     ui.addons = &addonHost;
+    // Notifications: sample ones with --demo (FVR_SHOT_ALERTS=empty: none; =hidden: "Hide message
+    // text" on; =busy: XSOverlay has the port; =denied: Windows access off). No sources start.
+    alerts::Store alertStore;
+    if (demo) {
+        const char* mode = std::getenv("FVR_SHOT_ALERTS");
+        const std::string m = mode ? mode : "";
+        if (m != "empty") {
+            alertStore.Demo();
+            // A notifying add-on (made-up names: no real notifications in pictures).
+            auto a = std::make_unique<addons::Addon>();
+            a->fileName = "vrchat_notify.lua";
+            a->name = "VRChat notifications";
+            a->notifying = true;
+            a->notifyKinds = { { "invite", "Invites, join and friend requests", true }, { "video", "Videos that didn't play", true },
+                { "vrchat", "VRChat closing or losing connection", true }, { "people", "Who came and went (each hour)", false } };
+            a->notifySummary = { { "In Movie & Chill", 0.75f, 0, "label" }, { "12 here now", 0.9f, 0 }, { "Today", 0.75f, 0, "label" },
+                { "19 videos asked for, 4 didn't play", 0.8f, 0 }, { "3 invites and requests", 0.8f, 0 } };
+            const int64_t t = static_cast<int64_t>(std::time(nullptr));
+            alertStore.PostFromAddon(a->fileName, a->name, "video", true, "A video didn't play", "YouTube: Requested format is not available \xC2\xB7 Movie & Chill",
+                "youtube.com/watch?v=dQw4w9WgXcQ", "video:x", true, t - 120, false);
+            alertStore.PostFromAddon(a->fileName, a->name, "invite", true, "Kestrel wants to join you", "you're in Movie & Chill", "", "ask:1", false, t - 400, false);
+            alertStore.PostFromAddon(a->fileName, a->name, "people", false, "45 joins and leaves", "30 joined, 15 left, up to 18 here at once \xC2\xB7 Movie & Chill", "",
+                "people:1", false, t - 1500, true);
+            addonHost.List().push_back(std::move(a));
+        }
+        alertStore.Update();
+        if (m == "hidden") {
+            alerts::Settings s = alertStore.Get();
+            s.hideText = true;
+            alertStore.Set(s);
+        }
+        if (m == "busy" || m == "denied")
+            alertStore.ShotState(m == "busy" ? alerts::Source::Apps : alerts::Source::Windows,
+                m == "busy" ? alerts::SourceState::Busy : alerts::SourceState::Denied, m == "busy" ? "In use by XSOverlay" : "Turned off in Windows settings");
+        alertStore.Update();
+    } else if (const char* live = std::getenv("FVR_SHOT_ALERTS_LIVE")) {
+        // The real sources for that many seconds (to test them end to end), keeping only
+        // notifications whose app contains FVR_SHOT_ALERTS_ONLY (so nobody's messages get in a picture).
+        alertStore.Start(addonHost.Folder());
+        for (int i = 0; i < std::atoi(live) * 10; ++i) {
+            alertStore.Update();
+            Sleep(100);
+        }
+        const char* only = std::getenv("FVR_SHOT_ALERTS_ONLY");
+        std::vector<uint64_t> drop;
+        for (const alerts::Alert& a : alertStore.List())
+            if (!only || a.app.find(only) == std::string::npos)
+                drop.push_back(a.id);
+        for (uint64_t id : drop)
+            alertStore.Remove(id);
+        Log("alerts live test: kept %d, dropped %d", static_cast<int>(alertStore.List().size()), static_cast<int>(drop.size()));
+    }
+    ui.alerts = &alertStore;
     Offscreen hudTexture;
     hudTexture.Create(device.Get(), kHudWidth, kHudHeight);
     // The watch, with fixed sample content (--no-watch: without it; --no-media: nothing playing).
@@ -346,7 +400,8 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             _putenv_s("FVR_SHOT_FILES", "C:\\");
     }
     if (const char* dir = std::getenv("FVR_SHOT_FILES")) { // the Files card (set up for the soundboard) on that folder (out_files.png)
-        files::Request r = std::getenv("FVR_SHOT_PHOTOS") ? PhotoFilesRequest(ui) : SoundFilesRequest(ui); // (FVR_SHOT_PHOTOS: set up for the photos)
+        // (FVR_SHOT_PHOTOS: set up for the photos; FVR_SHOT_CRASHES: for the crash reports)
+        files::Request r = std::getenv("FVR_SHOT_PHOTOS") ? PhotoFilesRequest(ui) : std::getenv("FVR_SHOT_CRASHES") ? CrashFilesRequest(ui) : SoundFilesRequest(ui);
         r.start = dir;
         ui.files.Open(std::move(r));
         ui.wrist.cards[kCardFiles].open = true;
@@ -391,6 +446,41 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     ui.wrist.cards[kCardFiles].floating = true;
     ui.wrist.cards[kCardKeyboard].floating = true;
     ui.wrist.cards[kCardPhoto].floating = true;
+    // Notifications in VR: FVR_SHOT_POPUP=chip|card|leaving pops the newest up (FVR_SHOT_POPUP_T=<s>:
+    // that far into the phase; FVR_SHOT_POPUP_HOVER=<n>: pointing at button n; FVR_SHOT_POPUP_MORE=<n>);
+    // FVR_SHOT_LIST=1 opens the list card (FVR_SHOT_LIST_TAB, FVR_SHOT_LIST_HOVER=<n>).
+    ui.wrist.cards[kCardPopup].floating = ui.wrist.cards[kCardAlerts].floating = true;
+    if (const char* p = std::getenv("FVR_SHOT_POPUP"); p && !alertStore.List().empty()) {
+        const std::string ph = p;
+        Ui::Popup& pop = ui.popup;
+        pop.id = alertStore.List().front().id;
+        pop.phase = ph == "card" ? Ui::Popup::Card : ph == "leaving" ? Ui::Popup::Leaving : Ui::Popup::Chip;
+        pop.opened = ph != "chip";
+        const char* t = std::getenv("FVR_SHOT_POPUP_T");
+        pop.phaseAt = media::SteadyNow() - (t ? std::atof(t) : 100.0);
+        pop.ring = 0.62f;
+        if (const char* more = std::getenv("FVR_SHOT_POPUP_MORE"))
+            pop.more = std::atoi(more);
+        if (const char* hover = std::getenv("FVR_SHOT_POPUP_HOVER"))
+            ui.cards[kCardPopup].mediaHover[1] = std::atoi(hover);
+        if (const char* eye = std::getenv("FVR_SHOT_POPUP_EYE")) { // eye mode: the eyes at x,y (px), snapping to button n ("x,y,n")
+            float ex = 0, ey = 0;
+            int en = -1;
+            std::sscanf(eye, "%f,%f,%d", &ex, &ey, &en);
+            pop.eyes = true;
+            ui.cards[kCardPopup].eyeOn = true;
+            ui.cards[kCardPopup].eye = ImVec2(ex, ey);
+            ui.cards[kCardPopup].eyeHover = en;
+        }
+        ui.wrist.cards[kCardPopup].open = true;
+    }
+    if (std::getenv("FVR_SHOT_LIST")) {
+        ui.wrist.cards[kCardAlerts].open = true;
+        if (const char* tab = std::getenv("FVR_SHOT_LIST_TAB"))
+            ui.alertsTab = std::atoi(tab);
+        if (const char* hover = std::getenv("FVR_SHOT_LIST_HOVER"))
+            ui.cards[kCardAlerts].mediaHover[1] = std::atoi(hover);
+    }
     if (g_shotStats) {
         perf::Stats& s = ui.perf;
         s.valid = true;
@@ -410,8 +500,9 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         s.cpuLoad = 43;
         s.ramUsedGb = 22.6f;
         s.ramTotalGb = 31.9f;
-        s.dropped = 3980;
-        s.reprojectedPct = 0;
+        s.steamvrDropped = 3980;
+        s.streamDropped = 12;
+        s.reprojectedPct = 31.4f;
     }
 
     const bool vr = !demo && InitVr(vr::VRApplication_Background, 1);
@@ -540,7 +631,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (!ui.wrist.cards[k].open)
             continue;
         std::filesystem::path cardOut = out;
-        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardPopup ? "_popup.png" : k == kCardAlerts ? "_list.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
         ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
     }
     link.Stop();

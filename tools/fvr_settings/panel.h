@@ -68,6 +68,10 @@ using Microsoft::WRL::ComPtr;
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
+namespace alerts {
+class Store;
+}
+
 namespace panel {
 
 constexpr int kPanelWidth = 1400;
@@ -94,20 +98,22 @@ constexpr int kPanelSlots = addons::Host::kPanelSlots;
 // kCardSound is the soundboard, kCardFiles the Files card, kCardKeyboard the keyboard, kCardPhoto a
 // photo opened from the Files card's picture grid (added last: wrist.ini keys are card<index>_...).
 enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound = 2 + kPanelSlots, kCardFiles = 3 + kPanelSlots, kCardKeyboard = 4 + kPanelSlots,
-    kCardPhoto = 5 + kPanelSlots, kCardCount = 6 + kPanelSlots };
+    kCardPhoto = 5 + kPanelSlots, kCardPopup = 6 + kPanelSlots, kCardAlerts = 7 + kPanelSlots, kCardCount = 8 + kPanelSlots };
+// kCardPopup: a notification popping up in front of you (a chip that opens into a card);
+// kCardAlerts: the notification list (the watch's bell).
 // Each card's texture size: all kStatsWidth x kStatsHeight, but the Files card, twice that each way
 // (an Explorer with a side pane and columns; it only floats, never on the wrist).
 // The keyboard is as wide as the Files card and as tall as its keys need.
 // The photo card is as big as the Files card.
-constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : kStatsWidth; }
-constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : kStatsHeight; }
+constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : k == kCardPopup ? 1000 : k == kCardAlerts ? 1000 : kStatsWidth; }
+constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 380 : k == kCardAlerts ? 860 : kStatsHeight; }
 // Cards that only float in front of you (never on the wrist) and show even with the watch off.
-constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto; }
+constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
 // The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
 // 5 the Now playing card's button, 6 mic mute, 7 the soundboard card. The Now playing card uses the
 // same numbers for its own.
-enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchButtons = 8 };
+enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchButtons = 9 };
 // The soundboard card's pointer targets (CardView::media): 0-7 pads, then stop, the volume bar,
 // the "Hear it too" switch, the Edit / Done pill (removing sounds) and the playing sound's
 // progress bar (drag along it to move through the sound). kCardTargets sizes CardView::media
@@ -115,13 +121,18 @@ enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWat
 enum { kSoundPads = 8, kSoundStop = 8, kSoundVolume = 9, kSoundHear = 10, kSoundEdit = 11, kSoundSeek = 12, kSoundPause = 13, kCardTargets = 14 };
 // The photo card's (CardView::media): previous, next, delete, copy.
 enum { kPhotoPrev = 0, kPhotoNext = 1, kPhotoDelete = 2, kPhotoCopy = 3, kPhotoTargets = 4 };
+// The pop-up's (CardView::media): close, mute the app for an hour, open the list.
+enum { kPopupClose = 0, kPopupMute = 1, kPopupList = 2, kPopupTargets = 3 };
+// The notification list card's: the All / Windows / Apps tabs, Clear all, Unmute (the first muted
+// app), the Pop up switch, the Hide message text switch.
+enum { kListTabs = 0, kListClear = 3, kListUnmute = 4, kListPopup = 5, kListHide = 6, kListTargets = 7 };
 constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make way for the next
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
-constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f };
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 520.0f, 20.0f };
 constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
-    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard" };
+    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts" };
 constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
@@ -278,6 +289,7 @@ struct Ui
     std::map<std::string, std::pair<Issue, double>> issues; // key -> (issue, last seen)
     const SystemSnapshot* sys = nullptr; // set each frame from the driver link
     addons::Host* addons = nullptr;      // add-on scripts (null where they don't run)
+    alerts::Store* alerts = nullptr;     // notifications (alerts.h; null where they don't run)
     ImDrawList* hudList = nullptr;       // this frame's wrist display (see DrawHudWindow)
     WristSettings wrist;
     uint64_t wristVersion = 1;           // bumped on every change: re-place and redraw
@@ -326,6 +338,7 @@ struct Ui
     files::Browser files;
     keys::Keyboard keyboard; // the keyboard card (whoever needs text opens it; RunOverlay shows it)
     bool photoFilesWanted = false; // the Viewfinder card's "Open folder": RunOverlay opens the Files card on the photos
+    bool crashFilesWanted = false; // the Debug page's "Show in file browser": the Files card on the crash reports
     // The photo card: the pictures of the folder it was opened from (newest first) and the one shown.
     // Picking one in the Files card's grid fills it in and sets photoViewWanted (RunOverlay opens the card).
     struct PhotoView
@@ -338,6 +351,21 @@ struct Ui
         const std::filesystem::path* Current() const { return index >= 0 && index < static_cast<int>(list.size()) ? &list[index] : nullptr; }
     } photoView;
     bool photoViewWanted = false;
+    // The notification popping up in front of you (kCardPopup), run by RunOverlay: which one, how
+    // far along (a chip first; pointed or looked at, it opens into the card; then it leaves), the
+    // countdown ring (1 = full), and how many more are waiting behind it.
+    struct Popup
+    {
+        enum Phase { None, Chip, Card, Leaving } phase = None;
+        uint64_t id = 0;
+        double phaseAt = 0; // media::SteadyNow() when this phase began
+        float ring = 1;
+        int more = 0;
+        bool opened = false; // it became the card (Leaving: shrink from the card, not the chip)
+        bool eyes = false;   // eye mode: placed at the left edge, opened by looking, pressed by look + trigger
+    } popup;
+    int alertsTab = 0; // the notification list card's tab: 0 all, 1 Windows, 2 apps
+    bool alertsWanted = false; // the pop-up's "Open the list": RunOverlay opens the list card
     bool soundFilesWanted = false; // the Audio page's "Add sounds": RunOverlay opens the Files card for the soundboard
     // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
     // stats, the song's progress bar); zero-size when not shown. watchHover/watchPress: which one
@@ -361,6 +389,10 @@ struct Ui
         // hand is on / was just pressed.
         ImVec4 media[kCardTargets]{}; // (the soundboard card: its pads etc., kSound*)
         int mediaHover[2] = { -1, -1 }, mediaPress = -1;
+        // Eye mode (the pop-up): where the eyes are on it (px) and the button they snap to.
+        bool eyeOn = false;
+        ImVec2 eye{};
+        int eyeHover = -1;
         // How far below the texture's middle the card's middle sits when it's on the wrist (px),
         // so a card flying back can end exactly where it will be drawn.
         float wristDrop = 0;
@@ -447,7 +479,7 @@ inline int SoundPadIndex(const Ui& ui, int pad)
     return s < n ? s : kPadNone;
 }
 
-inline constexpr const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Add-ons" };
+inline constexpr const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Notifications", "Add-ons", "Debug" };
 
 // ---------------------------------------------------------------- shared types
 
@@ -480,6 +512,7 @@ void Log(const char* fmt, ...);
 std::filesystem::path ExeDir();
 void OpenLog(const wchar_t* name);
 void InstallCrashHandler(); // (OpenLog calls it) minidump + log line on a crash
+std::filesystem::path CrashFolder(); // Documents\FragmentsVR\Crash reports (driver and panel crash reports)
 void SetupStyle(float baseSize);
 ComPtr<ID3D11ShaderResourceView> LoadTexture(ID3D11Device* device, const std::filesystem::path& file, ImVec2* size);
 bool SavePng(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* source, const std::filesystem::path& file);
@@ -541,6 +574,10 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width);
 // page_playspace.cpp
 void DrawPlaySpacePage(Ui& ui, float width);
 
+// page_debug.cpp: crash reports
+void DrawDebugPage(Ui& ui, float width);
+files::Request CrashFilesRequest(Ui& ui);
+
 // panel.cpp
 void DrawPanel(DriverLink& link, Ui& ui);
 
@@ -565,6 +602,11 @@ void DrawWatchPage(Ui& ui, float width);
 
 // page_addons.cpp
 void DrawAddonsPage(Ui& ui, float width);
+
+// page_notifications.cpp
+void DrawNotificationsPage(Ui& ui, float width);
+// Moves what add-ons posted (notify.post) into the notification list. Call after addonHost.Update().
+void TakeAddonNotifications(addons::Host& host, alerts::Store& store);
 
 // render.cpp
 bool CreateDevice(ComPtr<ID3D11Device>* device, ComPtr<ID3D11DeviceContext>* context);

@@ -407,6 +407,8 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
         std::lock_guard l(m_peerMutex);
         std::memcpy(&m_perf, payload, sizeof(m_perf));
         m_perfTime = VsyncClock::Now();
+        m_hsDroppedTotal += m_perf.droppedFrames; // repeats since the last report
+
         break;
     }
     case proto::ControlType::StreamFeedback: {
@@ -580,10 +582,12 @@ std::string NetworkServer::StatsLines()
     proto::HeadsetStatus status;
     proto::HeadsetPerf perf;
     bool perfFresh;
+    uint64_t hsDroppedTotal;
     std::string appUpdate;
     {
         std::lock_guard l(m_peerMutex);
         perf = m_perf;
+        hsDroppedTotal = m_hsDroppedTotal;
         perfFresh = m_perfTime >= 0 && now - m_perfTime < 3.0;
         appUpdate = m_appUpdateState;
         name = m_clientName;
@@ -609,7 +613,9 @@ std::string NetworkServer::StatsLines()
             perf.displayHz, perf.appFps, perf.videoFps, perf.appGpuMs, perf.appCpuMs, perf.compositorGpuMs, perf.gpuPercent,
             perf.cpuPercent, perf.decodeMs, perf.poseAgeMs, perf.droppedFrames);
     // The Quest app update this PC carries, and how sending it went (sending / sent <code> / failed).
-    return std::string(b) + hp + "questAppVersion=" + std::to_string(m_appVersionCode) + "\nquestAppUpdate=" + appUpdate + "\n" + QuestAppLines();
+    // Since the driver started (the watch's "Dropped" adds these up).
+    const std::string totals = "hsDroppedTotal=" + std::to_string(hsDroppedTotal) + "\n";
+    return std::string(b) + hp + totals + "questAppVersion=" + std::to_string(m_appVersionCode) + "\nquestAppUpdate=" + appUpdate + "\n" + QuestAppLines();
 }
 
 std::string NetworkServer::QuestAppLines() const

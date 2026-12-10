@@ -1,6 +1,7 @@
 // --desktop: the panel in a desktop window.
 
 #include "panel.h"
+#include "alerts.h"
 
 namespace panel {
 
@@ -74,6 +75,9 @@ int RunDesktop(HINSTANCE inst)
     addonHost.Start(ExeDir() / "addons");
     ui.addons = &addonHost;
     ui.wrist = LoadWrist(addonHost.Folder());
+    alerts::Store alertStore;
+    alertStore.Start(addonHost.Folder());
+    ui.alerts = &alertStore;
     bool running = true;
     while (running) {
         MSG msg;
@@ -87,6 +91,8 @@ int RunDesktop(HINSTANCE inst)
             break;
         link.Sync();
         addonHost.Update();
+        TakeAddonNotifications(addonHost, alertStore);
+        alertStore.Update();
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();

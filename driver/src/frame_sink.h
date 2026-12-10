@@ -105,6 +105,7 @@ private:
     void EncodeThreadMain();
     void HandleRecording(const EncodedFrame& frame);
     void LogStatsIfDue();
+    void UpdateFrameBudget(double presentTime);
 
     Config m_config;
 
@@ -131,6 +132,20 @@ private:
     std::atomic<bool> m_keyframeRequested{ true };
     std::atomic<bool> m_paused{ false };
     std::atomic<uint32_t> m_pendingBitrate{ 0 };
+
+    // Bits per frame follow the game's real frame rate (like ALVR's "adapt to framerate"): the
+    // encoder is set up for the headset's refresh rate, so when the game only delivers 30 fps
+    // each frame would get a third of the link. The average Mbps stays at the target; each
+    // frame gets refresh/fps times the bits, up to kMaxBudgetScale. Encoder thread only.
+    static constexpr double kMaxBudgetScale = 3.0;
+    uint32_t m_targetBitrate = 0;        // what the link should carry (settings / auto bitrate)
+    double m_budgetScale = 1.0;          // applied: encoder bitrate = target * scale
+    double m_lastFramePresent = 0.0;
+    double m_intervals[5] = {};          // recent present-to-present gaps of encoded frames
+    int m_intervalCount = 0, m_intervalPos = 0;
+    double m_scaleUpSince = 0.0;         // when a bigger budget was first wanted
+    double m_lastBudgetLog = 0.0;
+    std::atomic<float> m_lastBudgetScale{ 1.0f }; // for the panel
 
     std::mutex m_callbackMutex;
     FrameCallback m_callback;
@@ -166,6 +181,7 @@ private:
     uint64_t m_lastKeyframes = 0;
     double m_lastFrameWaitMs = 0.0;   // present -> encoder start: waiting on the GPU
     uint64_t m_lastSkipped = 0;       // frames dropped because every slot was busy
+    std::atomic<uint64_t> m_skippedTotal{ 0 }; // all frames dropped on the PC since the driver started
     const char* m_gpuPriority = "unchanged";
     int m_windowsSinceLog = 0;
 };

@@ -488,6 +488,121 @@ struct Api
         }
         return 0;
     }
+    // ---- notifications (addons/README.md, "Notifications")
+    // A string field of the table at index, cut to limit bytes ("" if missing).
+    static std::string Field(lua_State* L, int index, const char* key, size_t limit)
+    {
+        std::string s;
+        if (lua_getfield(L, index, key) == LUA_TSTRING || lua_isnumber(L, -1))
+            s = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        if (s.size() > limit) { // (not in the middle of a UTF-8 character)
+            size_t n = limit;
+            while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80)
+                --n;
+            s.resize(n);
+        }
+        return s;
+    }
+    // notify.kinds{ { id = "invite", label = "Invites and friend requests", popup = true }, ... }: what this
+    // add-on posts. Each kind gets a switch on the Notifications page (pop up in front of me, or only
+    // in the list); popup is the starting choice. Up to 12.
+    static int NotifyKinds(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        std::vector<NotifyKind> kinds;
+        const lua_Integer n = luaL_len(L, 1);
+        for (lua_Integer i = 1; i <= n && i <= 12; ++i) {
+            if (lua_geti(L, 1, i) == LUA_TTABLE) {
+                NotifyKind k;
+                k.id = Field(L, -1, "id", 32);
+                k.label = Field(L, -1, "label", 80);
+                if (lua_getfield(L, -1, "popup") != LUA_TNIL)
+                    k.popup = lua_toboolean(L, -1) != 0;
+                lua_pop(L, 1);
+                if (k.label.empty())
+                    k.label = k.id;
+                if (NameOk(k.id))
+                    kinds.push_back(std::move(k));
+            }
+            lua_pop(L, 1);
+        }
+        Addon* a = Self(L);
+        a->notifyKinds = std::move(kinds);
+        a->notifying = true;
+        return 0;
+    }
+    // notify.post{ kind, title, body, detail, key, tone = "info" | "problem", time }: one notification.
+    // Posted while catching up on old log lines (fvr.replaying), it's only listed, never pops up.
+    // key merges repeats into one with a count (x3). At most kNotifyPerMinute a minute (new ones).
+    // Returns true if it was taken.
+    static int NotifyPost(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Addon* a = Self(L);
+        Host& h = *g_host;
+        addons::NotifyPost p;
+        p.kind = Field(L, 1, "kind", 32);
+        p.title = Field(L, 1, "title", 120);
+        p.body = Field(L, 1, "body", 500);
+        p.detail = Field(L, 1, "detail", 300);
+        p.key = Field(L, 1, "key", 200);
+        p.problem = Field(L, 1, "tone", 16) == "problem";
+        if (lua_getfield(L, 1, "time") == LUA_TNUMBER)
+            p.time = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        if (p.title.empty())
+            return luaL_error(L, "notify.post: needs a title");
+        if (lua_getfield(L, 1, "popup") == LUA_TBOOLEAN)
+            p.noPopup = lua_toboolean(L, -1) == 0;
+        lua_pop(L, 1);
+        p.replayed = fvr_replaying(L);
+        a->notifying = true;
+        if (!p.replayed) {
+            const double now = h.m_testClock > 0 ? h.m_testClock : Now(); // (a test run: the log's clock)
+            while (!a->postTimes.empty() && now - a->postTimes.front() > 60)
+                a->postTimes.pop_front();
+            if (static_cast<int>(a->postTimes.size()) >= Host::kNotifyPerMinute) {
+                if (!a->postLimited)
+                    h.Log("[" + a->fileName + "] notify.post: more than " + std::to_string(Host::kNotifyPerMinute) + " a minute, dropping some");
+                a->postLimited = true;
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            a->postTimes.push_back(now);
+            a->postLimited = false;
+        }
+        p.addonFile = a->fileName;
+        p.addonName = a->name.empty() ? a->fileName : a->name;
+        for (const NotifyKind& k : a->notifyKinds)
+            if (k.id == p.kind)
+                p.kindPopup = k.popup;
+        if (h.m_posts.size() < 2000) // (nobody taking them)
+            h.m_posts.push_back(std::move(p));
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    // notify.summary(lines): the right column of this add-on's tab on the Notifications page (lines like
+    // panel.show's). notify.summary{} clears it.
+    static int NotifySummary(lua_State* L)
+    {
+        Addon* a = Self(L);
+        a->notifySummary = ReadLines(L, 1, 20);
+        a->notifying = true;
+        return 0;
+    }
+    // notify.busy(true): you're in the middle of something (a chase, a round): pop-ups wait until
+    // notify.busy(false). They still arrive in the list.
+    static int NotifyBusy(lua_State* L)
+    {
+        Addon* a = Self(L);
+        const bool busy = lua_toboolean(L, 1) != 0;
+        if (busy != a->busy && !fvr_replaying(L)) {
+            a->busy = busy;
+            g_host->Log("[" + a->fileName + "] " + (busy ? "busy: pop-ups wait" : "no longer busy"));
+        }
+        return 0;
+    }
     // fvr.process_running("SlimeVR.exe"): is a program with this exe name running? (Read-only.)
     static int ProcessRunning(lua_State* L)
     {
@@ -700,6 +815,21 @@ void Host::Start(const fs::path& bundled)
     Scan();
 }
 
+std::vector<NotifyPost> Host::TakePosts()
+{
+    std::vector<NotifyPost> out;
+    out.swap(m_posts);
+    return out;
+}
+
+std::string Host::Busy() const
+{
+    for (const auto& a : m_addons)
+        if (a->busy && a->enabled && a->L && a->waiting.empty() && a->error.empty())
+            return a->name.empty() ? a->fileName : a->name;
+    return {};
+}
+
 void Host::Scan()
 {
     m_lastScan = Now();
@@ -750,6 +880,10 @@ void Host::Scan()
 void Host::Load(Addon& a)
 {
     a.error.clear();
+    a.notifyKinds.clear();
+    a.notifySummary.clear();
+    a.notifying = a.busy = a.postLimited = false;
+    a.postTimes.clear();
     const std::string code = ReadFile(a.file);
     lua_State* L = luaL_newstate();
     if (!L) {
@@ -803,6 +937,10 @@ void Host::Load(Addon& a)
     const luaL_Reg events[] = { { "emit", Api::EventsEmit }, { "on", Api::EventsOn }, { nullptr, nullptr } };
     luaL_newlib(L, events);
     lua_setglobal(L, "events");
+    const luaL_Reg notify[] = { { "kinds", Api::NotifyKinds }, { "post", Api::NotifyPost }, { "summary", Api::NotifySummary },
+        { "busy", Api::NotifyBusy }, { nullptr, nullptr } };
+    luaL_newlib(L, notify);
+    lua_setglobal(L, "notify");
 
     lua_sethook(L, Watchdog, LUA_MASKCOUNT, 10000);
 
@@ -1334,6 +1472,14 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double unt
     for (const auto& a : m_addons)
         Log("loaded " + a->fileName + (a->error.empty() ? "" : ": " + a->error));
     auto report = [&](double t) {
+        for (const NotifyPost& p : m_posts) { // what would arrive in the notification list (a test: the text is shown)
+            char at[32];
+            const time_t pt = static_cast<time_t>(p.time > 0 ? p.time : t);
+            std::strftime(at, sizeof(at), "%H:%M:%S", std::localtime(&pt));
+            Log(std::string(at) + "  notify [" + p.kind + (p.problem ? ", problem" : "") + "] " + p.title + (p.body.empty() ? "" : " | " + p.body) +
+                (p.key.empty() ? "" : "  {" + p.key + "}"));
+        }
+        m_posts.clear();
         static uint64_t shown = 0;
         if (shown == m_hudVersion)
             return;

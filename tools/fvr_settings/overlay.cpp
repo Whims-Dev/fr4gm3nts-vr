@@ -4,6 +4,7 @@
 #include "thumbs.h"
 #include "notify.h"
 #include "photo.h"
+#include "alerts.h"
 
 namespace panel {
 
@@ -289,6 +290,10 @@ int RunOverlay()
     addonHost.Start(ExeDir() / "addons");
     ui.addons = &addonHost;
     ui.wrist = LoadWrist(addonHost.Folder());
+    // Notifications: Windows and apps, collected on their own threads (alerts.h).
+    alerts::Store alertStore;
+    alertStore.Start(addonHost.Folder());
+    ui.alerts = &alertStore;
     // Play space tools (space drag, gravity, floor, saved spots) and the body-tracking view.
     playspace::Engine playEngine;
     // While Space drag / rotate moves the room, the loop runs ~250 times a second (not ~64), so
@@ -387,7 +392,7 @@ int RunOverlay()
     } cardRt[kCardCount];
     for (int k = 0; k < kCardCount; ++k) {
         cardRt[k].texture.Create(device.Get(), CardW(k), CardH(k));
-        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : "FragmentsVR people", &cardRt[k].overlay);
+        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : k == kCardPopup ? "FragmentsVR notification" : k == kCardAlerts ? "FragmentsVR notifications" : "FragmentsVR people", &cardRt[k].overlay);
     }
     perf::Probe probe;
     uint64_t filesSeen = 0; // the Files card's content, as last drawn
@@ -414,6 +419,20 @@ int RunOverlay()
     uint64_t keysSeen = 0; // the keyboard, as last drawn
     uint64_t photoThumbsSeen = 0; // the photo card's picture, as last drawn
     bool photoArmedWas = false, photoMessageWas = false;
+    // Notifications: the pop-ups waiting their turn (ids, oldest first), the shown one's time left
+    // (seconds) and how long you've been looking at it; the store as the list card / watch last drew it.
+    std::deque<uint64_t> popQueue;
+    float popLeft = 0, popLook = 0;
+    // Eye mode (eye tracking): the driver's gaze (head space, from "grips") and when it last came,
+    // whether the pop-up showing was placed for the eyes (at the left), how long the eyes have been
+    // off it, and per hand whether its trigger / grip was let go while the eyes were on it (only
+    // then is it ours: a trigger already held in the game stays the game's).
+    float gazeDir[3] = {};
+    double gazeAt = -1;
+    bool popEyes = false, eyeTrigArmed[2] = {}, eyeGripArmed[2] = {};
+    float popAway = 0;
+    uint64_t alertsSeen = 0;
+    bool alertsListWas = false;
     struct KeyAim { int key = -1; std::chrono::steady_clock::time_point at; };
     constexpr int kKeyTrail = 32; // each hand's recent keyboard keys (~0.3 s at 90 Hz)
     KeyAim keyTrail[2][kKeyTrail] = {};
@@ -500,6 +519,8 @@ int RunOverlay()
         link.SetLevelsWanted((visible && ui.page == audioPage) || ui.levelsForWatch);
 
         addonHost.Update();
+        TakeAddonNotifications(addonHost, alertStore);
+        const bool alertsChanged = alertStore.Update(); // (the tab's list and the bell's dot)
         const bool dashboardOpen = vr::VROverlay()->IsDashboardVisible();
         const bool adjusting = dashboardOpen && visible && ui.page == watchPage;
         {
@@ -762,11 +783,13 @@ int RunOverlay()
             if (!ec && t != wristFileTime) {
                 wristFileTime = t;
                 const bool preview = ui.wrist.preview;
-                const WristSettings::Card filesCard = ui.wrist.cards[kCardFiles], keysCard = ui.wrist.cards[kCardKeyboard], photoCard = ui.wrist.cards[kCardPhoto]; // (not from the file: open while in use)
+                const WristSettings::Card filesCard = ui.wrist.cards[kCardFiles], keysCard = ui.wrist.cards[kCardKeyboard], photoCard = ui.wrist.cards[kCardPhoto], popupCard = ui.wrist.cards[kCardPopup], alertsCard = ui.wrist.cards[kCardAlerts]; // (not from the file: open while in use)
                 ui.wrist = LoadWrist(addonHost.Folder());
                 ui.wrist.cards[kCardFiles] = filesCard;
                 ui.wrist.cards[kCardKeyboard] = keysCard;
                 ui.wrist.cards[kCardPhoto] = photoCard;
+                ui.wrist.cards[kCardPopup] = popupCard;
+                ui.wrist.cards[kCardAlerts] = alertsCard;
                 ui.wrist.preview = preview;
                 ++ui.wristVersion;
             }
@@ -863,7 +886,11 @@ int RunOverlay()
                 return;
             fx /= len;
             fz /= len;
-            const float dist = card == kCardFiles ? 0.85f : 0.7f, below = card == kCardFiles ? 0.12f : 0.25f; // (Files: twice as big)
+            // (Files: twice as big. A notification pops up lower, ~23 degrees under where you look, so it
+            // never covers what you're looking at; the notification list a bit higher than most.)
+            const float dist = card == kCardFiles || card == kCardPopup ? 0.85f : card == kCardAlerts ? 0.75f : 0.7f;
+            // (Eye mode: the pop-up waits at the left edge instead, ~28 degrees out, just under eye level.)
+            const float below = card == kCardFiles ? 0.12f : card == kCardPopup ? (popEyes ? 0.1f : 0.36f) : card == kCardAlerts ? 0.15f : 0.25f;
             const float px = E.m[0][3] + fx * dist - fz * side, py = E.m[1][3] - below, pz = E.m[2][3] + fz * dist + fx * side;
             // Its +Z (the side you see) points back at your eyes; +Y stays mostly up.
             float zx = E.m[0][3] - px, zy = E.m[1][3] - py, zz = E.m[2][3] - pz;
@@ -876,10 +903,11 @@ int RunOverlay()
             WristSettings::Card& c = ui.wrist.cards[card];
             const float pose[3][4] = { { xx, yx, zx, px }, { 0, yy, zy, py }, { xz, yz, zz, pz } };
             std::memcpy(c.pose, pose, sizeof(pose));
-            c.width = card == kCardFiles ? 0.8f : 0.42f;
+            c.width = card == kCardFiles ? 0.8f : card == kCardPopup ? 0.62f : card == kCardAlerts ? 0.62f : 0.42f;
             c.floating = true;
             cardRt[card].moved = true;
-            saveWrist();
+            if (card != kCardPopup) // (a pop-up's place isn't worth a write)
+                saveWrist();
         };
         // A card placed by another: `down` metres lower and `toward` metres closer to you, the same
         // size per pixel, turned to face your eyes. placeBelow: just under it (the keyboard under
@@ -983,6 +1011,15 @@ int RunOverlay()
             ++cardRt[kCardFiles].version;
             Log("files: opened on the photos");
         }
+        if (ui.crashFilesWanted) { // the Debug page's "Show in file browser"
+            ui.crashFilesWanted = false;
+            ui.files.Open(CrashFilesRequest(ui));
+            placeInFront(kCardFiles, 0.0f);
+            g_cardCloseAt[kCardFiles] = 0;
+            ui.wrist.cards[kCardFiles].open = true;
+            ++cardRt[kCardFiles].version;
+            Log("files: opened on the crash reports");
+        }
         if (!ui.wrist.cards[kCardFiles].open && !CardClosing(kCardFiles) && ui.files.IsOpen()) {
             ui.files.Close();
             Log("files: closed");
@@ -1038,6 +1075,28 @@ int RunOverlay()
                 photoMessageWas = message;
                 ++cardRt[kCardPhoto].version;
             }
+        }
+        // The notification list: opened by the watch's bell or the pop-up's Open the list; leaving it
+        // marks everything read (like leaving the panel's page); redrawn when the store changes.
+        if (ui.alertsWanted) {
+            ui.alertsWanted = false;
+            if (!ui.wrist.cards[kCardAlerts].open || CardClosing(kCardAlerts)) {
+                placeInFront(kCardAlerts, 0.0f);
+                g_cardCloseAt[kCardAlerts] = 0;
+                ui.wrist.cards[kCardAlerts].open = true;
+                ui.alertsTab = 0;
+                Log("notify: list opened");
+            }
+            ++cardRt[kCardAlerts].version;
+        }
+        if (alertsListWas && !ui.wrist.cards[kCardAlerts].open)
+            alertStore.MarkAllRead();
+        alertsListWas = ui.wrist.cards[kCardAlerts].open;
+        if (alertStore.Version() != alertsSeen) {
+            alertsSeen = alertStore.Version();
+            ++cardRt[kCardAlerts].version;
+            ++cardRt[kCardPopup].version;
+            ++watchVersion; // (the bell's dot)
         }
         // A YouTube result to listen to: played once yt-dlp has found its sound's link.
         if (!ui.youtubePreview.empty()) {
@@ -1097,11 +1156,29 @@ int RunOverlay()
             float in[8] = {};
             unsigned buttons[2] = {};
             {
-                char reply[256] = {};
+                char reply[512] = {}; // (the gaze comes last: the whole reply is ~280 characters)
                 if (vr::IVRDebug* debug = vr::VRDebug())
                     debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
                 std::sscanf(reply, "%f %f %f %f %f %f %f %f %u %u", &in[0], &in[1], &in[2], &in[3], &in[4], &in[5], &in[6], &in[7], &buttons[0],
                     &buttons[1]);
+                // Newer drivers end with the gaze: after 10 numbers and 3 poses of 8, "valid x y z".
+                const char* p = reply;
+                int field = 0;
+                float g[4] = {};
+                while (*p && field < 38) {
+                    char* end = nullptr;
+                    const float x = std::strtof(p, &end);
+                    if (end == p)
+                        break;
+                    if (field >= 34)
+                        g[field - 34] = x;
+                    ++field;
+                    p = end;
+                }
+                if (field == 38 && g[0] > 0.5f) {
+                    gazeDir[0] = g[1], gazeDir[1] = g[2], gazeDir[2] = g[3];
+                    gazeAt = media::SteadyNow();
+                }
             }
             const float grip[2] = { in[0], in[1] }, trigger[2] = { in[2], in[3] }, stickY[2] = { in[5], in[7] };
             {
@@ -1318,7 +1395,7 @@ int RunOverlay()
                         ++cardRt[k].version;
                     }
                     int mhover = -1; // the Now playing card's media buttons / bar, the soundboard's pads, the Files card's targets
-                    for (int b = 0; on && hover < 0 && (k == kCardMedia ? b < kWatchButtons : k == kCardSound ? b < kCardTargets : k == kCardPhoto && b < kPhotoTargets); ++b)
+                    for (int b = 0; on && hover < 0 && (k == kCardMedia ? b < kWatchButtons : k == kCardSound ? b < kCardTargets : k == kCardPhoto ? b < kPhotoTargets : k == kCardPopup ? b < kPopupTargets : k == kCardAlerts && b < kListTargets); ++b)
                         if (view.media[b].z > view.media[b].x && inButton(view.media[b], u, v, 5))
                             mhover = b;
                     for (int b = 0; on && hover < 0 && k == kCardFiles && b < static_cast<int>(ui.files.targets.size()); ++b)
@@ -1350,6 +1427,62 @@ int RunOverlay()
                 }
                 view.hover = anyHover;
             }
+
+            // Eye mode: where the eyes meet the pop-up (its pixels), and the button they snap to.
+            // Eyes are only good to ~2 degrees (~3 cm, ~50 px here), so the nearest button within
+            // reach lights up rather than only the one exactly under the gaze.
+            const bool eyesFresh = gazeAt > 0 && media::SteadyNow() - gazeAt < 0.3;
+            int eyeButton = -1;
+            {
+                Ui::CardView& view = ui.cards[kCardPopup];
+                const Target& tg = targets[1 + kCardPopup];
+                bool on = false;
+                float u = 0, v = 0;
+                if (popEyes && eyesFresh && tg.on && valid(vr::k_unTrackedDeviceIndex_Hmd)) {
+                    const vr::HmdMatrix34_t& E = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
+                    float w[3];
+                    for (int r = 0; r < 3; ++r)
+                        w[r] = E.m[r][0] * gazeDir[0] + E.m[r][1] * gazeDir[1] + E.m[r][2] * gazeDir[2];
+                    const vr::HmdMatrix34_t L = Inverse(tg.world);
+                    float o[3], d[3];
+                    for (int r = 0; r < 3; ++r) {
+                        o[r] = L.m[r][0] * E.m[0][3] + L.m[r][1] * E.m[1][3] + L.m[r][2] * E.m[2][3] + L.m[r][3];
+                        d[r] = L.m[r][0] * w[0] + L.m[r][1] * w[1] + L.m[r][2] * w[2];
+                    }
+                    if (o[2] > 0.05f && d[2] < -0.05f) {
+                        const float t = -o[2] / d[2];
+                        const float heightM = tg.widthM * tg.texH / tg.texW;
+                        u = ((o[0] + d[0] * t) / tg.widthM + 0.5f) * tg.texW;
+                        v = (0.5f - (o[1] + d[1] * t) / heightM) * tg.texH;
+                        const ImVec4& r = view.rect;
+                        constexpr float kSlack = 45; // (px: the eyes' few degrees)
+                        on = r.z > r.x && u > r.x - kSlack && u < r.z + kSlack && v > r.y - kSlack && v < r.w + kSlack;
+                    }
+                }
+                if (on) {
+                    float best = 70; // px from a button's edge
+                    for (int b = 0; b < kPopupTargets; ++b) {
+                        const ImVec4& br = view.media[b];
+                        if (br.z <= br.x)
+                            continue;
+                        const float dx = std::max({ br.x - u, 0.0f, u - br.z }), dy = std::max({ br.y - v, 0.0f, v - br.w });
+                        const float dist = std::sqrt(dx * dx + dy * dy);
+                        if (dist < best)
+                            best = dist, eyeButton = b;
+                    }
+                }
+                if (on != view.eyeOn || eyeButton != view.eyeHover || (on && (std::fabs(u - view.eye.x) > 3 || std::fabs(v - view.eye.y) > 3))) {
+                    view.eyeOn = on;
+                    view.eye = ImVec2(u, v);
+                    view.eyeHover = eyeButton;
+                    ++cardRt[kCardPopup].version;
+                }
+                // A hand's trigger / grip is ours only if it was let go while the eyes were on it.
+                for (int h = 0; h < 2; ++h) {
+                    eyeTrigArmed[h] = eyeButton >= 0 && hit[h].target < 0 && (eyeTrigArmed[h] || trigger[h] < 0.3f);
+                    eyeGripArmed[h] = on && hit[h].target < 0 && (eyeGripArmed[h] || grip[h] < 0.3f);
+                }
+            }
             auto redrawPanels = [&] { // (add-on buttons live on the panel cards too)
                 for (int k = kCardAddon; k < kCardAddon + kPanelSlots; ++k)
                     ++cardRt[k].version;
@@ -1360,6 +1493,118 @@ int RunOverlay()
                     ++watchVersion;
                     redrawPanels();
                 }
+
+            // ---- A notification popping up in front of you (kCardPopup): a chip first, low in your
+            // view; pointing at it, or looking at it for half a second, opens it into the card.
+            // It leaves when its ring runs out (8 s, paused while you point at it or read it). One
+            // at a time: newer ones wait their turn (the newest 3; the rest are just in the list).
+            {
+                constexpr float kPopSeconds = 8.0f, kEyeSeconds = 20.0f;
+                Ui::Popup& pop = ui.popup;
+                const double at = media::SteadyNow();
+                auto setPhase = [&](Ui::Popup::Phase ph) {
+                    pop.phase = ph;
+                    pop.phaseAt = at;
+                    ++cardRt[kCardPopup].version;
+                };
+                for (const uint64_t id : alertStore.TakeFresh()) {
+                    if (id == pop.id && (pop.phase == Ui::Popup::Chip || pop.phase == Ui::Popup::Card)) {
+                        popLeft = pop.eyes ? kEyeSeconds : kPopSeconds; // the one showing came again (x2): it stays longer
+                        ++cardRt[kCardPopup].version;
+                    } else if (std::find(popQueue.begin(), popQueue.end(), id) == popQueue.end()) {
+                        popQueue.push_back(id);
+                    }
+                }
+                while (popQueue.size() > 3)
+                    popQueue.pop_front();
+                if (!alertStore.Get().popup)
+                    popQueue.clear();
+                WristSettings::Card& pc = ui.wrist.cards[kCardPopup];
+                // An add-on says you're busy (a chase, a round): new ones wait in the queue (and the list).
+                const bool holding = alertStore.Get().quietBusy && !addonHost.Busy().empty();
+                while (pop.phase == Ui::Popup::None && !popQueue.empty() && !holding) {
+                    const uint64_t id = popQueue.front();
+                    popQueue.pop_front();
+                    const alerts::Alert* al = alertStore.Find(id);
+                    if (!al || alertStore.Muted(al->app))
+                        continue;
+                    pop.id = id;
+                    pop.opened = false;
+                    pop.ring = 1;
+                    popLeft = kPopSeconds;
+                    popLook = 0;
+                    popAway = 0;
+                    // Eye mode: at the left edge, out of the way (waits longer there: 20 s).
+                    popEyes = pop.eyes = alertStore.Get().eyes && eyesFresh;
+                    if (pop.eyes)
+                        popLeft = kEyeSeconds;
+                    placeInFront(kCardPopup, pop.eyes ? -0.45f : 0.0f);
+                    g_cardCloseAt[kCardPopup] = 0;
+                    pc.open = true;
+                    setPhase(Ui::Popup::Chip);
+                    Log("notify: pop-up (%s)", al->source == alerts::Source::Windows ? "Windows" : al->source == alerts::Source::Apps ? "an app" : "an add-on");
+                }
+                if (pop.more != static_cast<int>(popQueue.size())) {
+                    pop.more = static_cast<int>(popQueue.size());
+                    ++cardRt[kCardPopup].version;
+                }
+                if (pop.phase != Ui::Popup::None) {
+                    const bool exists = alertStore.Find(pop.id) != nullptr; // (cleared, or pushed out of the list)
+                    const bool pointed = pointedBy(1 + kCardPopup) >= 0;
+                    // Looking at it: your head's forward within ~9 degrees of its middle (eye mode: your eyes on it).
+                    bool looked = pop.eyes && ui.cards[kCardPopup].eyeOn;
+                    if (!pop.eyes && cardRt[kCardPopup].shown && valid(vr::k_unTrackedDeviceIndex_Hmd)) {
+                        const vr::HmdMatrix34_t& E = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
+                        float v[3] = { pc.pose[0][3] - E.m[0][3], pc.pose[1][3] - E.m[1][3], pc.pose[2][3] - E.m[2][3] };
+                        const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                        if (len > 0.05f)
+                            looked = -(E.m[0][2] * v[0] + E.m[1][2] * v[1] + E.m[2][2] * v[2]) / len > 0.988f;
+                    }
+                    popLook = looked ? popLook + dt : 0.0f;
+                    popAway = looked || pointed ? 0.0f : popAway + dt;
+                    const float total = pop.eyes ? kEyeSeconds : kPopSeconds;
+                    if (pop.eyes && (pop.phase == Ui::Popup::Chip || pop.phase == Ui::Popup::Card)) {
+                        // Grip (squeezed while your eyes are on it) puts it away; the game doesn't get that squeeze.
+                        for (int h = 0; h < 2; ++h)
+                            if (eyeGripArmed[h]) {
+                                driver(h ? "hold 1 4" : "hold 0 4");
+                                if (grip[h] > 0.75f) {
+                                    buzz(h);
+                                    Log("notify: pop-up put away with a look and grip");
+                                    setPhase(Ui::Popup::Leaving);
+                                    break;
+                                }
+                            }
+                    }
+                    if (pop.phase == Ui::Popup::Leaving) {
+                    } else if (!exists) {
+                        setPhase(Ui::Popup::Leaving);
+                    } else if (pop.eyes && pop.phase == Ui::Popup::Card && popAway > 1.2f) {
+                        setPhase(Ui::Popup::Leaving); // read it and looked away
+                    } else if (pop.phase == Ui::Popup::Chip && at - pop.phaseAt > 0.25 && (pointed || popLook > (pop.eyes ? 0.3f : 0.5f))) {
+                        pop.opened = true;
+                        popLeft = total;
+                        alertStore.MarkRead(pop.id);
+                        setPhase(Ui::Popup::Card);
+                    }
+                    if (pop.phase == Ui::Popup::Chip || pop.phase == Ui::Popup::Card) {
+                        if (!pointed && !(pop.phase == Ui::Popup::Card && looked))
+                            popLeft -= dt;
+                        const float ring = std::clamp(popLeft / total, 0.0f, 1.0f);
+                        if (std::floor(ring * 90) != std::floor(pop.ring * 90)) { // (~11 redraws a second)
+                            pop.ring = ring;
+                            ++cardRt[kCardPopup].version;
+                        }
+                        if (popLeft <= 0)
+                            setPhase(Ui::Popup::Leaving);
+                    } else if (pop.phase == Ui::Popup::Leaving && at - pop.phaseAt > 0.32) {
+                        pc.open = false;
+                        pop.phase = Ui::Popup::None;
+                        pop.id = 0;
+                        ++cardRt[kCardPopup].version;
+                    }
+                }
+            }
 
             // Opening a card on the wrist puts any other wrist card away (they share the spot).
             // An add-on's own: closing it tells the add-on, once its turn-off has played (above).
@@ -1484,7 +1729,11 @@ int RunOverlay()
             for (int h = 0; h < 2; ++h) {
                 const bool pulled = trigger[h] > 0.7f && !triggerWasDown[h];
                 triggerWasDown[h] = trigger[h] > 0.7f || (triggerWasDown[h] && trigger[h] > 0.3f);
-                const int i = hit[h].target;
+                // Eye mode: a hand aimed at nothing presses the pop-up button your eyes are on.
+                const bool byEye = hit[h].target < 0 && eyeButton >= 0 && eyeTrigArmed[h];
+                if (byEye)
+                    handMedia[h] = eyeButton;
+                const int i = byEye ? 1 + kCardPopup : hit[h].target;
                 const int button = handButton[h];
                 const bool onAddonButton = handAddon[h] >= 0;
                 if (i < 0 || (button < 0 && !onAddonButton && handMedia[h] < 0))
@@ -1627,6 +1876,49 @@ int RunOverlay()
                     ui.cards[kCardPhoto].mediaPress = t;
                     cardPressedAt = now;
                     ++cardRt[kCardPhoto].version;
+                } else if (handMedia[h] >= 0 && i == 1 + kCardPopup) { // the pop-up's buttons
+                    const int t = handMedia[h];
+                    if (const alerts::Alert* al = alertStore.Find(ui.popup.id)) {
+                        const std::string app = al->app;
+                        if (t == kPopupMute) {
+                            alertStore.Mute(app, 60);
+                            popQueue.erase(std::remove_if(popQueue.begin(), popQueue.end(), [&](uint64_t id) {
+                                const alerts::Alert* o = alertStore.Find(id);
+                                return o && o->app == app;
+                            }), popQueue.end());
+                            Log("notify: pop-up: muted that app for 1 h");
+                        } else if (t == kPopupList) {
+                            ui.alertsWanted = true;
+                        }
+                    }
+                    ui.popup.phase = Ui::Popup::Leaving;
+                    ui.popup.phaseAt = media::SteadyNow();
+                    ui.cards[kCardPopup].mediaPress = t;
+                    cardPressedAt = now;
+                    ++cardRt[kCardPopup].version;
+                } else if (handMedia[h] >= 0 && i == 1 + kCardAlerts) { // the list card's tabs, Clear all, Unmute, switches
+                    const int t = handMedia[h];
+                    alerts::Settings s = alertStore.Get();
+                    if (t < kListClear) {
+                        ui.alertsTab = t - kListTabs;
+                    } else if (t == kListClear) {
+                        alertStore.Clear();
+                        Log("notify: list cleared");
+                    } else if (t == kListUnmute) {
+                        const int64_t unixNow = static_cast<int64_t>(std::time(nullptr));
+                        for (const auto& [app, until] : s.mutedUntil)
+                            if (until > unixNow) {
+                                alertStore.Unmute(app);
+                                break;
+                            }
+                    } else if (t == kListPopup || t == kListHide) {
+                        (t == kListPopup ? s.popup : s.hideText) = !(t == kListPopup ? s.popup : s.hideText);
+                        alertStore.Set(s);
+                        Log("notify: %s %s", t == kListPopup ? "pop-ups" : "hide message text", (t == kListPopup ? s.popup : s.hideText) ? "on" : "off");
+                    }
+                    ui.cards[kCardAlerts].mediaPress = t;
+                    cardPressedAt = now;
+                    ++cardRt[kCardAlerts].version;
                 } else if (handMedia[h] >= 0) { // on the Now playing card
                     Ui::CardView& view = ui.cards[kCardMedia];
                     pressMedia(handMedia[h], view.media[kWatchSeek], hit[h].u);
@@ -1643,6 +1935,12 @@ int RunOverlay()
                             ui.micMuted = !ui.micMuted;
                             Log("watch: mic %s", ui.micMuted ? "muted" : "live");
                         }
+                    } else if (button == kWatchAlerts) {
+                        Log("watch: pressed notifications");
+                        if (ui.wrist.cards[kCardAlerts].open)
+                            openCard(kCardAlerts, false);
+                        else
+                            ui.alertsWanted = true;
                     } else if (button == kWatchSound) {
                         Log("watch: pressed soundboard");
                         openCard(kCardSound, !ui.wrist.cards[kCardSound].open);
@@ -1673,7 +1971,7 @@ int RunOverlay()
                         ++cardRt[k].version;
                         continue;
                     }
-                    Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : "add-on",
+                    Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : k == kCardAlerts ? "notifications" : "add-on",
                         button == 1 ? "closed" : c.floating ? "back on the wrist" : "popped out");
                     if (button == 1) {
                         openCard(k, false);
@@ -2024,6 +2322,10 @@ int RunOverlay()
             const bool wanted = (ui.wrist.watch || IsFreeCard(k)) && (c.open || CardClosing(k)) && (c.floating || (hudShown && hudAlpha > 0.05f));
             if (wanted && k == kCardStats && probe.Update()) {
                 ui.perf = probe.Get();
+                if (const std::string lost = link.Stat("videoLostTotal"); !lost.empty()) {
+                    auto count = [&](const char* key) { return std::strtoll(link.Stat(key).c_str(), nullptr, 10); };
+                    ui.perf.streamDropped = count("videoLostTotal") + count("framesSkippedTotal") + count("hsDroppedTotal");
+                }
                 ++rt.version;
             }
             if (IsAddonCard(k) && panelsChanged) // an add-on changed a panel
@@ -2166,7 +2468,7 @@ int RunOverlay()
             lastInput = now;
         wasVisible = visible;
         const bool recentInput = now - lastInput < std::chrono::milliseconds(300);
-        if (recentInput || refreshed || soundsRedraw || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty || anyCardDirty) {
+        if (recentInput || refreshed || soundsRedraw || alertsChanged || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty || anyCardDirty) {
             drawnOnce = true;
             io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
             last = now;

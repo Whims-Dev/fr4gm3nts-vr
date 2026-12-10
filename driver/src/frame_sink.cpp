@@ -255,6 +255,13 @@ bool FrameSink::EnsureSlots(const D3D11_TEXTURE2D_DESC& frameDesc)
     }
 
     m_keyframeRequested = true;
+    // The new encoder starts at the plain target; the frame budget is learned again.
+    m_targetBitrate = m_config.bitrateMbps * 1'000'000u;
+    m_budgetScale = 1.0;
+    m_lastBudgetScale = 1.0f;
+    m_lastFramePresent = 0.0;
+    m_intervalCount = m_intervalPos = 0;
+    m_scaleUpSince = 0.0;
     m_running = true;
     m_encodeThread = std::thread(&FrameSink::EncodeThreadMain, this);
     return true;
@@ -348,8 +355,11 @@ void FrameSink::EncodeThreadMain()
             while (m_context->GetData(slot.copyDone.Get(), nullptr, 0, 0) == S_FALSE && m_running)
                 SwitchToThread(); // usually done already; don't burn a core if not
 
-            if (const uint32_t bitrate = m_pendingBitrate.exchange(0))
-                m_encoder->SetBitrate(bitrate);
+            if (const uint32_t bitrate = m_pendingBitrate.exchange(0)) {
+                m_targetBitrate = bitrate;
+                m_encoder->SetBitrate(static_cast<uint32_t>(std::min(4.0e9, bitrate * m_budgetScale)));
+            }
+            UpdateFrameBudget(slot.presentTime);
             const bool keyframe = m_keyframeRequested.exchange(false);
             const double t0 = VsyncClock::Now();
             const bool ok = m_encoder->Encode(slot.texture.Get(), slot.frameId, keyframe, frame);
@@ -466,6 +476,7 @@ void FrameSink::LogStatsIfDue()
     const uint64_t dropBusy = m_droppedBusy.exchange(0);
     const uint64_t dropStale = m_droppedStale.exchange(0);
     const uint64_t dropMutex = m_droppedMutex.exchange(0);
+    m_skippedTotal += dropBusy + dropStale + dropMutex;
     m_statsStart = now;
 
     char line[384];
@@ -495,6 +506,59 @@ void FrameSink::LogStatsIfDue()
     m_lastSkipped = dropBusy + dropStale;
 }
 
+void FrameSink::UpdateFrameBudget(double presentTime)
+{
+    const double prev = m_lastFramePresent;
+    m_lastFramePresent = presentTime;
+    if (prev <= 0.0 || m_targetBitrate == 0)
+        return;
+    const double gap = presentTime - prev;
+    if (gap <= 0.0 || gap > 0.5) { // a pause or a hitch isn't a frame rate: start over
+        m_intervalCount = 0;
+        return;
+    }
+    m_intervals[m_intervalPos] = gap;
+    m_intervalPos = (m_intervalPos + 1) % 5;
+    if (m_intervalCount < 5)
+        ++m_intervalCount;
+    if (m_intervalCount < 5)
+        return;
+
+    // Median of the last 5 gaps: one late frame doesn't count as the game slowing down.
+    double sorted[5];
+    std::memcpy(sorted, m_intervals, sizeof(sorted));
+    std::sort(sorted, sorted + 5);
+    const double refresh = std::max(30.0f, m_config.refreshRate);
+    const double wanted = std::clamp(sorted[2] * refresh, 1.0, kMaxBudgetScale);
+
+    const double now = VsyncClock::Now();
+    bool apply = false;
+    if (wanted < m_budgetScale * 0.9 || (wanted < m_budgetScale && wanted <= 1.05)) {
+        // The game sped up: shrink at once, or the bigger frames would overrun the link.
+        apply = true;
+        m_scaleUpSince = 0.0;
+    } else if (wanted > m_budgetScale * 1.1) {
+        // Slowed down: only after it holds for half a second.
+        if (m_scaleUpSince == 0.0)
+            m_scaleUpSince = now;
+        apply = now - m_scaleUpSince >= 0.5;
+    } else {
+        m_scaleUpSince = 0.0;
+    }
+    if (!apply)
+        return;
+
+    m_budgetScale = wanted <= 1.05 ? 1.0 : wanted;
+    m_scaleUpSince = 0.0;
+    m_lastBudgetScale = static_cast<float>(m_budgetScale);
+    m_encoder->SetBitrate(static_cast<uint32_t>(std::min(4.0e9, m_targetBitrate * m_budgetScale)));
+    if (now - m_lastBudgetLog >= 10.0) {
+        m_lastBudgetLog = now;
+        Log("frame budget: game at %.0f fps, each frame gets %.1fx the bits (link stays at %.0f Mbps)",
+            1.0 / sorted[2], m_budgetScale, m_targetBitrate / 1e6);
+    }
+}
+
 double FrameSink::LastEncodeMs()
 {
     std::lock_guard l(m_statsMutex);
@@ -504,11 +568,12 @@ double FrameSink::LastEncodeMs()
 std::string FrameSink::StatsLines()
 {
     std::lock_guard l(m_statsMutex);
-    char b[384];
+    char b[448];
     snprintf(b, sizeof(b),
-        "renderFps=%.1f\nencodeFps=%.1f\nencodeMs=%.2f\nkeyframes=%llu\nencoder=%d\nencoderName=%s\nframeWaitMs=%.1f\nframesSkipped=%llu\ngpuPriority=%s\n",
+        "renderFps=%.1f\nencodeFps=%.1f\nencodeMs=%.2f\nkeyframes=%llu\nencoder=%d\nencoderName=%s\nframeWaitMs=%.1f\nframesSkipped=%llu\ngpuPriority=%s\nframeBudgetScale=%.2f\nframesSkippedTotal=%llu\n",
         m_lastPresentFps, m_lastEncodeFps, m_lastEncodeMs, static_cast<unsigned long long>(m_lastKeyframes), m_encoderFailed ? 0 : 1,
-        m_encoderName.load(), m_lastFrameWaitMs, static_cast<unsigned long long>(m_lastSkipped), m_gpuPriority);
+        m_encoderName.load(), m_lastFrameWaitMs, static_cast<unsigned long long>(m_lastSkipped), m_gpuPriority,
+        m_lastBudgetScale.load(), static_cast<unsigned long long>(m_skippedTotal.load()));
     return b;
 }
 

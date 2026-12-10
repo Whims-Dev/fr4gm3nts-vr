@@ -1,6 +1,7 @@
 // The panel's frame: tab bar, page switching, and the bottom bars (restart SteamVR, undo toast).
 
 #include "panel.h"
+#include "alerts.h"
 
 namespace panel {
 
@@ -209,6 +210,33 @@ void DrawPageIcon(ImDrawList* dl, const char* page, ImVec2 c, float size, ImU32 
         line({ P(9, 6.5f), P(9.5f, 3), P(14.5f, 3), P(15, 6.5f) });
         line({ P(9, 17.5f), P(9.5f, 21), P(14.5f, 21), P(15, 17.5f) });
         line({ P(12, 9.5f), P(12, 12), P(14, 13.2f) });
+    } else if (n == "Debug") { // a beetle, solid: two shell halves (the gap is the seam), head, antennae, legs
+        for (int side = -1; side <= 1; side += 2) {
+            const float s = static_cast<float>(side), cx = 12 + s * 0.9f;
+            dl->PathLineTo(P(cx, 10.2f));
+            dl->PathLineTo(P(cx + s * 5, 10.2f));
+            dl->PathLineTo(P(cx + s * 5, 14.6f));
+            if (side < 0)
+                dl->PathArcTo(P(cx, 14.6f), 5 * u, kPi, 0.5f * kPi, 12);
+            else
+                dl->PathArcTo(P(cx, 14.6f), 5 * u, 0, 0.5f * kPi, 12);
+            dl->PathFillConvex(color);
+            line({ P(12 + s * 5.4f, 12.4f), P(12 + s * 9, 10.2f) }); // (legs start inside the shell)
+            line({ P(12 + s * 5.4f, 15.3f), P(12 + s * 9.6f, 15.3f) });
+            line({ P(12 + s * 4.6f, 17.8f), P(12 + s * 8.6f, 20.6f) });
+            line({ P(12 + s * 1.4f, 6.6f), P(12 + s * 3.6f, 3.6f) });
+        }
+        dl->PathArcTo(P(12, 8.9f), 3 * u, kPi, 2 * kPi, 12); // head
+        dl->PathFillConvex(color);
+    } else if (n == "Notifications") { // a bell: dome and flared skirt (filled), the clapper below
+        dl->PathArcTo(P(12, 9), 6 * u, kPi, 2 * kPi, 16);
+        dl->PathLineTo(P(18, 12.5f));
+        dl->PathLineTo(P(20, 16.5f));
+        dl->PathLineTo(P(4, 16.5f));
+        dl->PathLineTo(P(6, 12.5f));
+        dl->PathFillConvex(color);
+        dl->PathArcTo(P(12, 18.3f), 2.6f * u, 0, kPi, 12);
+        dl->PathStroke(color, ImDrawFlags_None, th);
     } else if (n == "Add-ons" && g_iconAddons) { // puzzle piece (a texture: see render.cpp MakeIcons)
         dl->AddImage(ImTextureRef(g_iconAddons), P(0, 0), P(24, 24), ImVec2(0, 0), ImVec2(1, 1), color);
     }
@@ -315,6 +343,11 @@ void DrawPanel(DriverLink& link, Ui& ui)
             }
             const ImU32 ink = selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim);
             DrawPageIcon(bg, kPages[i], ImVec2(p.x + size.x * 0.5f, p.y + 6 * k + iconS * 0.5f), iconS, ink);
+            if (ui.alerts && ui.alerts->Unread() > 0 && std::strcmp(kPages[i], "Notifications") == 0) { // something new: a lime dot on the bell
+                const ImVec2 dc(p.x + size.x * 0.5f + iconS * 0.3f, p.y + 6 * k + iconS * 0.12f);
+                bg->AddCircleFilled(dc, 6 * k, U32(selected ? col::Accent : col::Bg), 16);
+                bg->AddCircleFilled(dc, 4.2f * k, U32(col::Good), 16);
+            }
             bg->AddText(g_fonts.semibold, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + 6 * k + iconS + 2 * k), ink, kPages[i]);
             x += size.x + gap;
         }
@@ -328,12 +361,21 @@ void DrawPanel(DriverLink& link, Ui& ui)
     ImGui::BeginChild("page", ImVec2(contentW + 14 * k, D.y - top), ImGuiChildFlags_None);
     if (g_shotScroll > 0)
         ImGui::SetScrollY(static_cast<float>(g_shotScroll));
-    if (std::strcmp(kPages[ui.page], "Add-ons") == 0) {
+    // Leaving the Notifications page marks what was on it read.
+    static int lastPage = -1;
+    if (lastPage >= 0 && lastPage != ui.page && std::strcmp(kPages[lastPage], "Notifications") == 0 && ui.alerts)
+        ui.alerts->MarkAllRead();
+    lastPage = ui.page;
+    if (std::strcmp(kPages[ui.page], "Notifications") == 0) {
+        DrawNotificationsPage(ui, contentW); // works without the driver
+    } else if (std::strcmp(kPages[ui.page], "Add-ons") == 0) {
         DrawAddonsPage(ui, contentW); // works without the driver
     } else if (std::strcmp(kPages[ui.page], "Watch") == 0) {
         DrawWatchPage(ui, contentW);
     } else if (std::strcmp(kPages[ui.page], "Play space") == 0) {
         DrawPlaySpacePage(ui, contentW);
+    } else if (std::strcmp(kPages[ui.page], "Debug") == 0) {
+        DrawDebugPage(ui, contentW); // works without the driver (that's when it matters)
     } else if (!link.connected) {
         Text(g_fonts.regular, g_fonts.base, col::Dim,
             "Can't reach the FragmentsVR driver. Start SteamVR with FragmentsVR as the headset.");

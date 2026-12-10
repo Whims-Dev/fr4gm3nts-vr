@@ -98,6 +98,24 @@ struct LogSource
     std::string partial;                         // an unfinished last line
 };
 
+// Notifications from add-ons (notify.*, see addons/README.md): the kinds an add-on posts (each gets a
+// "pop up in front of me" switch on the Notifications page), and one posted notification.
+struct NotifyKind
+{
+    std::string id, label;
+    bool popup = true; // the add-on's default; the user can change it
+};
+struct NotifyPost
+{
+    std::string addonFile, addonName; // who posted it ("vrchat_notify.lua", "VRChat notifications")
+    std::string kind, title, body, detail, key;
+    bool problem = false;  // tone = "problem"
+    double time = 0;       // Unix seconds (from the log line); 0 = now
+    bool replayed = false; // posted while catching up on old log lines: list only, never pops up
+    bool kindPopup = true; // that kind's default (notify.kinds)
+    bool noPopup = false;  // popup = false on this one post (old news, like an invite re-sent at login)
+};
+
 struct Addon
 {
     std::filesystem::path file;
@@ -121,6 +139,15 @@ struct Addon
     std::vector<LogSource> sources;
     std::string waiting;
     std::string note;                       // shown on its card while it runs (e.g. written for an older FragmentsVR)
+    // Notifications (notify.*): its kinds, its summary (the right column of its tab on the
+    // Notifications page), whether it says you're busy (pop-ups wait), and its recent posts' times
+    // (at most kNotifyPerMinute a minute).
+    std::vector<NotifyKind> notifyKinds;
+    std::vector<HudLine> notifySummary;
+    bool notifying = false; // it used notify.kinds or notify.post: it gets a tab
+    bool busy = false;
+    std::deque<double> postTimes;
+    bool postLimited = false; // (logged once)
 };
 
 class Host
@@ -162,6 +189,11 @@ public:
     };
     SlotPanel PanelAt(int slot); // the panel in that slot, if any
 
+    // Notifications posted since the last call (notify.post), oldest first.
+    std::vector<NotifyPost> TakePosts();
+    // Some running add-on says you're busy (notify.busy): its name, else "".
+    std::string Busy() const;
+    static constexpr int kNotifyPerMinute = 30;
     // Fake add-ons for --screenshot --demo.
     void FillDemo();
 
@@ -215,6 +247,7 @@ private:
 
     bool m_resolving = false;
     std::deque<Event> m_events;      // retained so an add-on loaded later catches up
+    std::vector<NotifyPost> m_posts; // notify.post, until TakePosts
     uint64_t m_eventSeq = 0;
 };
 

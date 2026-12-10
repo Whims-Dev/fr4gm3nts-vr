@@ -63,6 +63,8 @@ const SettingInfo kSettings[] = {
 
     { Setting::CompositorFilter, "compositorFilter", "Display", "Headset picture filter", "Off/Sharpening/Sharpening + super sampling", SettingInfo::Choice, 0.0f, 2.0f, 1.0f, true,
       "The headset's own filter on top of our picture. Super sampling looks smoothest but can make the Quest Pro show thin tear lines; Off is the plainest. Sharpening only is a good middle." },
+    { Setting::ReadyForOtherHeadsets, "readyForOtherHeadsets", "Display", "Ready for your other headsets", "", SettingInfo::Bool, 0.0f, 1.0f, 0.0f, false,
+      "Games draw a view wide enough for every Quest you've used here, so switching headsets needs no SteamVR restart. Costs the game extra pixels (about 20% for a Quest Pro + Quest 2). Off: only the headset you used last." },
     { Setting::ControllerOffsetX, "controllerOffsetX", "Controllers", "Offset left/right", "cm", SettingInfo::Float, -5.0f, 5.0f, 0.0f, true,
       "Nudge the controller models sideways (mirrored for the left hand)." },
     { Setting::ControllerOffsetY, "controllerOffsetY", "Controllers", "Offset up/down", "cm", SettingInfo::Float, -5.0f, 5.0f, 0.0f, true,

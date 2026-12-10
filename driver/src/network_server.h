@@ -109,6 +109,7 @@ private:
     uint32_t m_appVersionCode = 0;
     std::string m_appUpdateState; // for StatsLines: "", "sending", "sent <code>", "failed" (under m_peerMutex)
     proto::HeadsetPerf m_perf{};   // under m_peerMutex
+    uint64_t m_hsDroppedTotal = 0; // under m_peerMutex: headset compositor repeats since the driver started
     double m_perfTime = -1;          // when m_perf arrived (VsyncClock), -1 = never
     proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f }; // under m_peerMutex
 

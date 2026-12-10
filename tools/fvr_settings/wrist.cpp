@@ -65,6 +65,10 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
     w.cards[kCardKeyboard].open = false;
     w.cards[kCardPhoto].floating = true;
     w.cards[kCardPhoto].open = false;
+    for (const int k : { kCardPopup, kCardAlerts }) { // notifications: only float, start closed
+        w.cards[k].floating = true;
+        w.cards[k].open = false;
+    }
     return w;
 }
 

@@ -19,8 +19,15 @@ struct Stats
     float gpuLoad = -1, gpuTempC = -1;        // %, degrees; < 0 = unknown
     float vramUsedGb = -1, vramTotalGb = -1;
     float cpuLoad = -1, ramUsedGb = 0, ramTotalGb = 0;
-    uint32_t dropped = 0;    // frames the game missed (this app, since it started)
-    float reprojectedPct = 0; // share of frames SteamVR had to reproject
+    // SteamVR's own count of display frames that re-showed an old frame "without reprojection".
+    // On our direct-mode path SteamVR never reprojects, so this is every slot the game missed,
+    // even though the headset does reproject them: not shown as "Dropped" (2026-12-09).
+    uint32_t steamvrDropped = 0;
+    float reprojectedPct = 0; // share of display frames that showed a reprojected older frame
+    // Frames that really didn't reach the headset (Wi-Fi lost + skipped on the PC + repeats by the
+    // headset's compositor), since the driver started; filled in from the driver's stats.
+    // -1 = older driver without those totals (then steamvrDropped is shown, as before).
+    int64_t streamDropped = -1;
 };
 
 class Probe

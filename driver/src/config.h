@@ -137,9 +137,16 @@ inline Config LoadConfig()
     if (err == vr::VRSettingsError_None)
         c.headsetDisplay = display;
 
-    // Every headset model seen so far: SteamVR starts with a field of view wide enough for all
-    // of them, so switching headsets doesn't need a restart.
+    // With "Ready for your other headsets" on, SteamVR starts with a field of view wide enough
+    // for every headset model seen so far, so switching needs no restart; that costs the game
+    // extra pixels outside this headset's view. Off (default): only the headset used last (a
+    // different one gets the restart bar).
+    err = vr::VRSettingsError_None;
+    const bool readyForOthers = s->GetBool(kSettingsSection, "readyForOtherHeadsets", &err);
+    const bool allHeadsets = (err == vr::VRSettingsError_None && readyForOthers) || !haveDisplay;
     for (const char* id : { "questpro", "quest2", "quest3", "quest3s", "quest", "headset" }) {
+        if (!allHeadsets && c.headsetId != id)
+            continue;
         char other[256]{};
         err = vr::VRSettingsError_None;
         s->GetString(kSettingsSection, (std::string("headsetDisplayV3_") + id).c_str(), other, sizeof(other), &err);

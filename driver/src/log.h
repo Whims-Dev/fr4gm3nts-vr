@@ -9,6 +9,10 @@
 
 namespace fvr {
 
+#ifndef FVR_LOG_CONSOLE
+void RememberLogLine(const char* line); // crash_report.cpp
+#endif
+
 #ifdef FVR_LOG_CONSOLE
 // Standalone tools that share driver code (fvr_enctest) set this to receive the lines.
 inline void (*g_logSink)(const char* line) = nullptr;
@@ -29,6 +33,7 @@ inline void Log(const char* fmt, ...)
     else
         printf("%s\n", buf);
 #else
+    RememberLogLine(buf); // (crash_report.cpp: the last lines go into a crash report)
     if (vr::IVRDriverLog* log = vr::VRDriverLog())
         log->Log(buf);
 #endif

@@ -40,7 +40,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         rest.erase(rest.find_last_not_of(L" \"") + 1);
         return RunRestartSteamVr(rest, gamePid);
     }
-    if (a.find(L"--test-crash") != std::wstring::npos) { // checks the crash report: log line + fvr_settings_crash.dmp
+    if (a.find(L"--test-crash") != std::wstring::npos) { // checks the crash report: log line + "<date time> Panel.dmp/.txt" in Documents\FragmentsVR\Crash reports
         OpenLog(L"fvr_crash_test.log");
         Log("test-crash: crashing on purpose");
         *static_cast<volatile int*>(nullptr) = 1;

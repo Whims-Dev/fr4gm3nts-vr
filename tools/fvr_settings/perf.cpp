@@ -108,8 +108,12 @@ void Probe::ReadSystem()
     if (vr::IVRCompositor* compositor = vr::VRCompositor()) {
         vr::Compositor_CumulativeStats cs{};
         compositor->GetCumulativeStats(&cs, sizeof(cs));
-        m_stats.dropped = cs.m_nNumDroppedFrames;
-        m_stats.reprojectedPct = cs.m_nNumFramePresents ? 100.0f * cs.m_nNumReprojectedFrames / cs.m_nNumFramePresents : 0.0f;
+        m_stats.steamvrDropped = cs.m_nNumDroppedFrames;
+        // Display frames = presents + re-shown old frames. Re-shown ones are reprojected either by
+        // SteamVR (Steam Link and other drivers) or, on our path, by the headset itself.
+        const double shown = double(cs.m_nNumFramePresents) + cs.m_nNumDroppedFrames;
+        const double reused = double(cs.m_nNumReprojectedFrames) + cs.m_nNumDroppedFrames;
+        m_stats.reprojectedPct = shown > 0 ? static_cast<float>(std::min(100.0, 100.0 * reused / shown)) : 0.0f;
     }
     if (vr::IVRSystem* sys = vr::VRSystem())
         m_stats.targetFps = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_DisplayFrequency_Float);

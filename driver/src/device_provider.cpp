@@ -2,6 +2,7 @@
 
 #include "audio_bridge.h"
 #include "controller_device.h"
+#include "crash_report.h"
 #include "virtual_display.h"
 #include "direct_mode.h"
 #include "frame_sink.h"
@@ -60,6 +61,7 @@ DeviceProvider::~DeviceProvider() = default;
 vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
 {
     VR_INIT_SERVER_DRIVER_CONTEXT(driverContext);
+    InstallCrashRecorder(); // (after the context: it logs)
 
     m_config = LoadConfig();
     m_settings = std::make_unique<LiveSettings>();
@@ -186,14 +188,17 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
         m_hmd->SetCommandHandler([this](const std::string& cmd) { return HandleCommand(cmd); });
         m_hmd->SetStatsProvider([this, net, audio, osc] {
             uint32_t target, lost;
+            uint64_t lostTotal;
             {
                 std::lock_guard l(m_autoRate.mutex);
                 target = m_autoRate.currentMbps;
                 lost = std::max(m_autoRate.lostRecent, m_autoRate.lostWindow);
+                lostTotal = m_autoRate.lostTotal;
             }
-            char b[128];
-            snprintf(b, sizeof(b), "autoBitrate=%d\nbitrateTargetMbps=%u\nbitrateMaxMbps=%.0f\nvideoLostRecent=%u\n",
-                m_settings->Get(Setting::AutoBitrate) > 0.5f ? 1 : 0, target, m_settings->Get(Setting::BitrateMbps), lost);
+            char b[192];
+            snprintf(b, sizeof(b), "autoBitrate=%d\nbitrateTargetMbps=%u\nbitrateMaxMbps=%.0f\nvideoLostRecent=%u\nvideoLostTotal=%llu\n",
+                m_settings->Get(Setting::AutoBitrate) > 0.5f ? 1 : 0, target, m_settings->Get(Setting::BitrateMbps), lost,
+                static_cast<unsigned long long>(lostTotal));
             return net->StatsLines() + audio->StatsLines() + osc->StatsLines() + b + TuneLines();
         });
         m_hmd->SetStatusProvider([net, audio, osc] {
@@ -390,6 +395,37 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
             const bool ok = m_controllers[h] && m_controllers[h]->DevicePose(cp, cq);
             pose(ok, cp, cq);
         }
+        // Then where the eyes look: valid x y z, a unit direction in head space (-z ahead, +x right,
+        // +y up), both eyes averaged (or the one that's tracked); 0 when there's no fresh gaze.
+        {
+            float g[2][4];
+            bool ok[2];
+            double age;
+            {
+                std::lock_guard l(m_gaze.mutex);
+                std::memcpy(g, m_gaze.q, sizeof(g));
+                ok[0] = m_gaze.valid[0];
+                ok[1] = m_gaze.valid[1];
+                age = m_gaze.time < 0 ? 1e9 : VsyncClock::Now() - m_gaze.time;
+            }
+            float d[3] = {};
+            int n = 0;
+            for (int eye = 0; eye < 2 && age < 0.25; ++eye) {
+                if (!ok[eye])
+                    continue;
+                const float* e = g[eye]; // look direction = the gaze rotation applied to (0, 0, -1)
+                d[0] += -2.0f * (e[0] * e[2] + e[3] * e[1]);
+                d[1] += -2.0f * (e[1] * e[2] - e[3] * e[0]);
+                d[2] += -(1.0f - 2.0f * (e[0] * e[0] + e[1] * e[1]));
+                ++n;
+            }
+            const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (n > 0 && len > 1e-3f)
+                snprintf(b, sizeof(b), " 1 %.4f %.4f %.4f", d[0] / len, d[1] / len, d[2] / len);
+            else
+                snprintf(b, sizeof(b), " 0 0 0 0");
+            r += b;
+        }
         return r;
     }
     if (cmd.rfind("world", 0) == 0) {
@@ -536,6 +572,7 @@ void DeviceProvider::OnStreamFeedback(const proto::StreamFeedback& fb)
             m_autoRate.windowStart = t;
         }
         m_autoRate.lostWindow += fb.framesLost;
+        m_autoRate.lostTotal += fb.framesLost;
     }
     if (TuneFeedback(fb))
         return; // a connection test is steering the bitrate
@@ -653,6 +690,7 @@ void DeviceProvider::FoveaCenters(float out[4])
 void DeviceProvider::Cleanup()
 {
     Log("driver shutting down");
+    MarkCleanShutdown();
     if (m_settingsApp) {
         // It normally exits on SteamVR's quit event; make sure it doesn't linger.
         if (WaitForSingleObject(m_settingsApp, 2000) == WAIT_TIMEOUT)

@@ -2,6 +2,7 @@
 
 #include "panel.h"
 #include <dbghelp.h>
+#include <shlobj.h>
 #include <atomic>
 #include <csignal>
 #include <exception>
@@ -10,6 +11,7 @@ namespace panel {
 
 Fonts g_fonts;
 static FILE* g_log = nullptr;
+static std::wstring g_logPath; // (a crash report copies it)
 
 void Log(const char* fmt, ...)
 {
@@ -44,17 +46,30 @@ void OpenLog(const wchar_t* name)
     prev.replace_extension(L".prev.log");
     MoveFileExW(path.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
     g_log = _wfsopen(path.c_str(), L"w", _SH_DENYNO); // readable while we run
+    g_logPath = path.wstring();
     InstallCrashHandler();
 }
 
-// ---- crash reports: a minidump next to the exe and a last log line, so a crash can be found.
-static std::wstring g_dumpPath;
+// ---- crash reports: a minidump and a copy of this run's log in Documents\FragmentsVR\Crash reports
+// ("<date time> Panel.dmp" / ".txt", where the Debug page lists them), and a last log line.
+static std::wstring g_crashFolder;
+static wchar_t g_dumpPath[MAX_PATH * 2];
+
+std::filesystem::path CrashFolder()
+{
+    PWSTR p = nullptr;
+    std::filesystem::path out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_CREATE, nullptr, &p)))
+        out = std::filesystem::path(p) / L"FragmentsVR" / L"Crash reports";
+    CoTaskMemFree(p);
+    return out;
+}
 static EXCEPTION_POINTERS* g_crashInfo = nullptr;
 static DWORD g_crashThread = 0;
 
 static DWORD WINAPI WriteDumpThread(void*) // (its own stack: the crash may be a stack overflow)
 {
-    HANDLE f = CreateFileW(g_dumpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE f = CreateFileW(g_dumpPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return 1;
     MINIDUMP_EXCEPTION_INFORMATION mei{ g_crashThread, g_crashInfo, FALSE };
@@ -69,6 +84,12 @@ static void CrashReport(const char* what, EXCEPTION_POINTERS* info)
     static std::atomic<bool> once{ false };
     if (once.exchange(true))
         return;
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t stamp[32];
+    swprintf_s(stamp, L"%04d-%02d-%02d %02d-%02d-%02d", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    const wchar_t* folder = g_crashFolder.empty() ? L"." : g_crashFolder.c_str();
+    swprintf_s(g_dumpPath, L"%s\\%s Panel.dmp", folder, stamp);
     if (g_log) { // (no Log(): its lock may be held by the thread that crashed)
         SYSTEMTIME t;
         GetLocalTime(&t);
@@ -80,8 +101,13 @@ static void CrashReport(const char* what, EXCEPTION_POINTERS* info)
             GetModuleFileNameA(mod, modName, MAX_PATH);
         fprintf(g_log, "%02d:%02d:%02d.%03d CRASH: %s (code 0x%08lX at %p, %s+0x%llX, thread %lu), writing %ls\n", t.wHour, t.wMinute,
             t.wSecond, t.wMilliseconds, what, code, at, modName,
-            static_cast<unsigned long long>(static_cast<const char*>(at) - reinterpret_cast<const char*>(mod)), GetCurrentThreadId(), g_dumpPath.c_str());
+            static_cast<unsigned long long>(static_cast<const char*>(at) - reinterpret_cast<const char*>(mod)), GetCurrentThreadId(), g_dumpPath);
         fflush(g_log);
+        // This run's log (ending with that line) next to it, as the report's summary.
+        wchar_t txt[MAX_PATH * 2];
+        swprintf_s(txt, L"%s\\%s Panel.txt", folder, stamp);
+        if (!g_logPath.empty())
+            CopyFileW(g_logPath.c_str(), txt, FALSE);
     }
     g_crashInfo = info;
     g_crashThread = GetCurrentThreadId();
@@ -113,7 +139,14 @@ void InstallCrashHandler()
     if (done)
         return;
     done = true;
-    g_dumpPath = (ExeDir() / L"fvr_settings_crash.dmp").wstring();
+    std::error_code ec;
+    const std::filesystem::path folder = CrashFolder();
+    if (!folder.empty())
+        std::filesystem::create_directories(folder, ec);
+    if (!folder.empty() && std::filesystem::is_directory(folder, ec))
+        g_crashFolder = folder.wstring();
+    else
+        g_crashFolder = ExeDir().wstring(); // (no Documents: next to the exe, as before)
     SetUnhandledExceptionFilter(OnUnhandled);
     std::set_terminate([] { CrashHere("std::terminate (an uncaught C++ exception)"); });
     _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) { CrashHere("invalid parameter to a C runtime function"); });
