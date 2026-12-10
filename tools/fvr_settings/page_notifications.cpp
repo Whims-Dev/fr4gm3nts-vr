@@ -372,7 +372,7 @@ void DrawNotificationsPage(Ui& ui, float width)
         changed |= OptionRow("eyesfollow", "Follow my head", "The pop-up stays at the top left of your view as you turn. Off: it stays where it appeared", &settings.eyesFollow, false);
     changed |= OptionRow("busy", "Wait while I'm busy", "Pop-ups hold back while an add-on says you're in the middle of something", &settings.quietBusy, false);
     changed |= OptionRow("hide", "Hide message text", "For streaming: who it's from, not what they said", &settings.hideText, false);
-    if (ui.eyesAvailable)
+    if (ui.eyesAvailable && discord::kEnabled) // (Discord voice: the developer's own build only)
         changed |= OptionRow("voiceview", "Discord: who's talking in view", "People show at the top right of your view while they talk, gray when they stop, gone 2 s later; look at it for the controls. Off: the watch's headset button instead", &settings.voiceInView, false);
     if (changed)
         store->Set(settings);

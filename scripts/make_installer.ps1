@@ -16,6 +16,11 @@ foreach ($f in $base, $apk, "$apk.version", (Join-Path $pkg 'bin\win64\driver_fr
 foreach ($f in 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt') {
     if (-not (Test-Path (Join-Path $AdbDir $f))) { throw "Missing $f in $AdbDir (platform-tools)." }
 }
+# The panel must be a release build: Discord voice is for the developer's own copy only (scripts\build.ps1 -Discord).
+$panelBytes = [IO.File]::ReadAllBytes((Join-Path $pkg 'bin\win64\fvr_settings.exe'))
+if ([Text.Encoding]::ASCII.GetString($panelBytes).Contains('FVR_DISCORD_BUILD')) {
+    throw 'This panel was built with Discord voice (build.ps1 -Discord). Rebuild with scripts\build.ps1 (no -Discord) first.'
+}
 $version = ([regex]::Match((Get-Content (Join-Path $root 'tools\version.h') -Raw), 'FVR_VERSION "([^"]+)"')).Groups[1].Value
 
 # What goes in: relative path inside the install folder -> source file.

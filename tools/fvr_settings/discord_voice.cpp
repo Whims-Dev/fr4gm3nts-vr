@@ -26,6 +26,7 @@ void Log(const char* fmt, ...); // common.cpp (never given names)
 
 namespace discord {
 
+#if FVR_DISCORD
 namespace {
 
 using winrt::Windows::Data::Json::JsonObject;
@@ -260,13 +261,17 @@ std::string GetTokens(std::map<std::string, std::string>& store, const std::stri
 }
 
 } // namespace
+#endif
 
 void Client::Start()
 {
+#if FVR_DISCORD
     if (m_thread.joinable())
         return;
+    panel::Log("discord: starting (FVR_DISCORD_BUILD)"); // (make_installer.ps1 looks for this: no release with it)
     m_run = true;
     m_thread = std::thread([this] { Run(); });
+#endif
 }
 
 void Client::Stop()
@@ -315,6 +320,7 @@ void Client::Set(Voice::Kind kind, const std::string& text)
     ++m_version;
 }
 
+#if FVR_DISCORD
 void Client::Run()
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -559,5 +565,7 @@ void Client::Run()
     }
     Set(Voice::Off, "Off");
 }
+
+#endif
 
 } // namespace discord

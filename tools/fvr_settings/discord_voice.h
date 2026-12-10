@@ -9,6 +9,10 @@
 // (DPAPI). The first time, Discord asks the user to Authorize it (scopes rpc, rpc.voice.read,
 // rpc.voice.write, identify); after that it signs in by itself (refreshing the token when it runs out).
 // Names never go in the log (counts only).
+//
+// Only in the developer's own build (CMake FVR_DISCORD, scripts\build.ps1 -Discord): Discord lets only approved apps,
+// or up to 50 testers, use the local connection. Without it Start() does nothing, so the voice state stays Off and
+// nothing Discord shows anywhere (kEnabled hides its setting too).
 
 #include <atomic>
 #include <cstdint>
@@ -18,7 +22,13 @@
 #include <thread>
 #include <vector>
 
+#ifndef FVR_DISCORD
+#define FVR_DISCORD 0
+#endif
+
 namespace discord {
+
+constexpr bool kEnabled = FVR_DISCORD != 0;
 
 struct Member
 {

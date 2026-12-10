@@ -2,7 +2,9 @@
 # the driver and panel go into driver_package/fragments/bin/win64.
 # Usage:  .\scripts\build.ps1            (Release)
 #         .\scripts\build.ps1 -Debug
-param([switch]$Debug)
+#         .\scripts\build.ps1 -Discord   (your own copy: the panel with Discord voice; never for a release,
+#                                         make_installer.ps1 refuses it)
+param([switch]$Debug, [switch]$Discord)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -25,7 +27,8 @@ foreach ($p in "$env:ProgramFiles\CMake\bin", "$env:LOCALAPPDATA\Microsoft\WinGe
 }
 
 $build = Join-Path $root "build\$config"
-cmake -S $root -B $build -G Ninja "-DCMAKE_BUILD_TYPE=$config"
+$discordFlag = if ($Discord) { 'ON' } else { 'OFF' }
+cmake -S $root -B $build -G Ninja "-DCMAKE_BUILD_TYPE=$config" "-DFVR_DISCORD=$discordFlag"
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 cmake --build $build
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }

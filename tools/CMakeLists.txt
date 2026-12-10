@@ -68,7 +68,12 @@ add_executable(fvr_settings WIN32
 )
 target_include_directories(fvr_settings SYSTEM PRIVATE
     ${FRAGMENTS_THIRD_PARTY}/openvr/headers ${IMGUI_DIR} ${IMGUI_DIR}/backends)
-target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+# Discord voice (discord_voice.h) is for the developer's own build only: it needs a Discord app of your own, and
+# Discord only lets approved apps (or up to 50 testers) use its local connection. Off for releases;
+# scripts\build.ps1 -Discord turns it on, and scripts\make_installer.ps1 refuses a panel built with it.
+option(FVR_DISCORD "Build the settings panel with Discord voice (personal builds only)" OFF)
+target_compile_definitions(fvr_settings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+    FVR_DISCORD=$<BOOL:${FVR_DISCORD}>)
 if(MSVC) # our own files only: ImGui keeps its default warning level
     set_source_files_properties(${FVR_SETTINGS_SOURCES} PROPERTIES COMPILE_OPTIONS "/W4")
 endif()
