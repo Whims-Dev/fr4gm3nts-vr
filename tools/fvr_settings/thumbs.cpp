@@ -114,7 +114,7 @@ void Worker()
                     error, L"FragmentsVR", L"Accept: image/*\r\n");
             const bool gif = body.size() > 4 && body.compare(0, 4, "GIF8") == 0;
             pic = !ok ? nullptr
-                : web && gif ? media::DecodeAnimation(body, kAnimWidth, kAnimHeight, 32u * 1024 * 1024) // (animated: smaller, the size it's shown at)
+                : web && gif ? media::DecodeAnimation(body, kAnimWidth, kAnimHeight, 64u * 1024 * 1024) // (animated: smaller, the size it's shown at)
                 : web ? media::DecodePicture(body, kWebWidth, kWebHeight, true) : media::DecodePicture(body, kWidth, kHeight);
         }
         {

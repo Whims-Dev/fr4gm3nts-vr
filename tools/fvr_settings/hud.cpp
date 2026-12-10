@@ -2819,10 +2819,12 @@ static void DrawPopupWindow(Ui& ui)
     size_t linkAt = 0, linkLen = 0;
     const std::string link = hidden ? std::string() : alerts::ImageLink(al->body, &linkAt, &linkLen);
     const bool hasPic = !link.empty();
-    constexpr float picW = 280, picH = 190;
-    const float picR = cardR - inner - 2 * closeR - 16, picL = picR - picW;
-    const float textX = cardL + inner + tile + 26, textW = (hasPic ? picL - 20 : cardR - inner - (2 * closeR + 20)) - textX;
-    const float labelPx = 20, titlePx = 40, bodyPx = 29, btnPx = 26, lineH = bodyPx * 1.22f;
+    // Under the text, as wide as the card allows (beside it, it was too small to see: 2026-12-10, user).
+    const float textX = cardL + inner + tile + 26, textW = cardR - inner - (2 * closeR + 20) - textX;
+    constexpr float picH = 480;
+    const float picL = textX, picW = cardR - inner - picL;
+    // (2026-12-10, user: the small ones were unreadable in VR; nothing under 28 px now)
+    const float labelPx = 28, titlePx = 44, bodyPx = 32, btnPx = 29, lineH = bodyPx * 1.22f;
     std::string body = hidden ? "Message hidden" : al->body;
     if (hasPic) {
         body.erase(linkAt, linkLen);
@@ -2831,8 +2833,8 @@ static void DrawPopupWindow(Ui& ui)
     }
     const float bodyFull = body.empty() ? 0.0f : g_fonts.regular->CalcTextSizeA(bodyPx, FLT_MAX, textW, body.c_str()).y;
     const float bodyH = std::min(bodyFull, 3 * lineH);
-    const float btnH = 60;
-    const float cardH = inner + std::max(labelPx + 10 + 46 + (bodyH > 0 ? 6 + bodyH : 0), hasPic ? picH : 0.0f) + 24 + btnH + inner;
+    const float btnH = 66;
+    const float cardH = inner + std::max(labelPx + 10 + 52 + (bodyH > 0 ? 6 + bodyH : 0), tile) + (hasPic ? 18 + picH : 0.0f) + 24 + btnH + inner;
     const float midY = origin.y + H * 0.5f;
     const ImVec2 cardA(cardL, midY - cardH * 0.5f), cardB(cardR, midY + cardH * 0.5f);
     const float chipW = 600, chipH = 110;
@@ -2889,8 +2891,8 @@ static void DrawPopupWindow(Ui& ui)
             if (al->count > 1)
                 sub += " \xC2\xB7 \xC3\x97" + std::to_string(al->count);
             sub += pop.eyes ? " \xC2\xB7 look to read" : " \xC2\xB7 point to read";
-            sub = Ellipsize(g_fonts.regular, 24, sub, tw);
-            dl->AddText(g_fonts.regular, 24, ImVec2(tx, my + 4), U32(col::Dim, f), sub.c_str());
+            sub = Ellipsize(g_fonts.regular, 28, sub, tw);
+            dl->AddText(g_fonts.regular, 28, ImVec2(tx, my + 2), U32(col::Text, 0.75f * f), sub.c_str());
             DrawCountdownRing(dl, ImVec2(b.x - 48, my), 23, pop.ring, f);
         }
     } else { // the card
@@ -2900,24 +2902,24 @@ static void DrawPopupWindow(Ui& ui)
         DrawAlertTile(dl, ImVec2(cardL + inner, top), tile, *al, f, false);
         // DISCORD · Windows · 3 min
         const std::string app = UpperAscii(al->app);
-        AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(textX, top), U32(col::Dim, f), app, labelPx * 0.16f);
-        const float x = textX + SpacedTextWidth(g_fonts.semibold, labelPx, app, labelPx * 0.16f) + 12;
+        AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(textX, top), U32(col::Text, 0.75f * f), app, labelPx * 0.12f);
+        const float x = textX + SpacedTextWidth(g_fonts.semibold, labelPx, app, labelPx * 0.12f) + 12;
         std::string meta = "\xC2\xB7  ";
         meta += al->source == alerts::Source::Windows ? "Windows  \xC2\xB7  " : al->source == alerts::Source::Apps ? "app  \xC2\xB7  " : "add-on  \xC2\xB7  ";
         meta += alerts::Ago(al->time, static_cast<int64_t>(std::time(nullptr)));
-        dl->AddText(g_fonts.regular, 23, ImVec2(x, top - 3), U32(col::Dim, f), meta.c_str());
+        dl->AddText(g_fonts.regular, 28, ImVec2(x, top), U32(col::Text, 0.75f * f), meta.c_str());
         // Sprinki  [x3]
         float y = top + labelPx + 10;
         const std::string count = al->count > 1 ? "\xC3\x97" + std::to_string(al->count) : std::string();
-        const float countW = count.empty() ? 0.0f : g_fonts.bold->CalcTextSizeA(23, FLT_MAX, 0, count.c_str()).x + 22;
+        const float countW = count.empty() ? 0.0f : g_fonts.bold->CalcTextSizeA(28, FLT_MAX, 0, count.c_str()).x + 24;
         const std::string head = Ellipsize(g_fonts.bold, titlePx, title, textW - (countW > 0 ? countW + 14 : 0));
         dl->AddText(g_fonts.bold, titlePx, ImVec2(textX, y - 4), U32(col::Text, f), head.c_str());
         if (!count.empty()) { // a coral badge: it came this many times
             const float bx = textX + g_fonts.bold->CalcTextSizeA(titlePx, FLT_MAX, 0, head.c_str()).x + 14, by = y + 6;
-            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + countW, by + 32), U32(col::Warn, f), 16);
-            dl->AddText(g_fonts.bold, 23, ImVec2(bx + 11, by + 3), U32(col::Ink, f), count.c_str());
+            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + countW, by + 38), U32(col::Warn, f), 19);
+            dl->AddText(g_fonts.bold, 28, ImVec2(bx + 12, by + 4), U32(col::Ink, f), count.c_str());
         }
-        y += 46;
+        y += 52;
         if (bodyH > 0) {
             y += 6;
             dl->PushClipRect(ImVec2(textX - 2, y), ImVec2(textX + textW + 2, y + bodyH + 2), true);
@@ -2926,22 +2928,23 @@ static void DrawPopupWindow(Ui& ui)
             y += bodyH;
         }
         if (hasPic) {
-            y = std::max(y, top + picH);
-            const ImVec2 b0(picL, top), b1(picR, top + picH);
+            y = std::max(y, top + tile) + 18;
+            const ImVec2 b0(picL, y), b1(picL + std::min(picW, 640.0f), y + picH); // (the box while it loads)
+            y += picH;
             const media::Picture* pp = nullptr;
             const std::string key = "web:" + link;
             const ImTextureID tex = ThumbTexture(key, &pp);
             if (tex && pp && pp->width > 0 && pp->height > 0) {
                 const float s = std::min(picW / pp->width, picH / pp->height), w = pp->width * s, h = pp->height * s;
-                const ImVec2 p0(b0.x + (picW - w) * 0.5f, b0.y + (picH - h) * 0.5f);
+                const ImVec2 p0(b0.x, b0.y + (picH - h) * 0.5f); // (lined up with the text)
                 dl->AddImageRounded(tex, p0, ImVec2(p0.x + w, p0.y + h), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, static_cast<int>(255 * f)), 14);
                 if (!pp->frames.empty())
                     g_cardAppearing[kind] = true; // an animated GIF: redrawn every frame while it shows
             } else {
                 dl->AddRectFilled(b0, b1, U32(col::Text, 0.05f * f), 14);
                 const char* note = thumbs::Failed(key) ? "Picture didn't load" : "Loading picture...";
-                const ImVec2 ns = g_fonts.regular->CalcTextSizeA(23, FLT_MAX, 0, note);
-                dl->AddText(g_fonts.regular, 23, ImVec2((b0.x + b1.x - ns.x) * 0.5f, (b0.y + b1.y - ns.y) * 0.5f), U32(col::Dim, f), note);
+                const ImVec2 ns = g_fonts.regular->CalcTextSizeA(28, FLT_MAX, 0, note);
+                dl->AddText(g_fonts.regular, 28, ImVec2((b0.x + b1.x - ns.x) * 0.5f, (b0.y + b1.y - ns.y) * 0.5f), U32(col::Dim, f), note);
             }
         }
         y += 24;
@@ -2957,9 +2960,9 @@ static void DrawPopupWindow(Ui& ui)
         DrawPillButton(dl, l0, l1, listText, lit(kPopupList), view.mediaPress == kPopupList, f, 12, btnPx);
         if (pop.more > 0) { // the ones waiting behind it, at the end of the button row
             const std::string more = std::to_string(pop.more) + " more waiting";
-            const float mw = g_fonts.regular->CalcTextSizeA(23, FLT_MAX, 0, more.c_str()).x;
+            const float mw = g_fonts.semibold->CalcTextSizeA(28, FLT_MAX, 0, more.c_str()).x;
             if (cardR - inner - mw > l1.x + 20)
-                dl->AddText(g_fonts.regular, 23, ImVec2(cardR - inner - mw, y + (btnH - 23 * 1.2f) * 0.5f), U32(col::Dim, f), more.c_str());
+                dl->AddText(g_fonts.semibold, 28, ImVec2(cardR - inner - mw, y + (btnH - 28 * 1.2f) * 0.5f), U32(col::Text, 0.8f * f), more.c_str());
         }
         // close, with the countdown ring around it
         const ImVec2 cc(cardR - inner - closeR, top + closeR - 4);

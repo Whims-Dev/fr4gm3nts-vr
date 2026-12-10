@@ -111,7 +111,7 @@ enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound 
 // The keyboard is as wide as the Files card and as tall as its keys need.
 // The photo card is as big as the Files card.
 constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : k == kCardPopup ? 1000 : k == kCardAlerts ? 1000 : k == kCardVoice ? 600 : k == kCardTalk ? 400 : kStatsWidth; }
-constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 380 : k == kCardAlerts ? 860 : k == kCardVoice ? 900 : k == kCardTalk ? 600 : kStatsHeight; }
+constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 880 : k == kCardAlerts ? 860 : k == kCardVoice ? 900 : k == kCardTalk ? 600 : kStatsHeight; }
 // Cards that only float in front of you (never on the wrist) and show even with the watch off.
 constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts || k == kCardVoice || k == kCardTalk; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
@@ -140,7 +140,7 @@ constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make wa
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
 constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f, 100.0f, 100.0f };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 520.0f, 20.0f, 20.0f, 20.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 20.0f, 20.0f, 20.0f, 20.0f }; // (the pop-up: 880 tall, so it starts at the top)
 constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
     "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts", "fragmentsvr.voicecard", "fragmentsvr.talking" };
 constexpr double kTalkGray = 2.0, kTalkFade = 0.6; // the talking list: gray this long after someone stops, then fades out

@@ -21,8 +21,8 @@ namespace thumbs {
 constexpr int kWidth = 192, kHeight = 108; // 16:9
 constexpr int kFileWidth = 320, kFileHeight = 180;
 constexpr int kBigWidth = 1600, kBigHeight = 1000;
-constexpr int kWebWidth = 600, kWebHeight = 400;
-constexpr int kAnimWidth = 300, kAnimHeight = 200; // an animated GIF's frames (web:), at most 32 MB of them
+constexpr int kWebWidth = 800, kWebHeight = 400;
+constexpr int kAnimWidth = 800, kAnimHeight = 480; // an animated GIF's frames (web:), at most 64 MB of them (longer ones skip frames)
 constexpr int kIconSize = 128;
 
 std::shared_ptr<const media::Picture> Get(const std::string& url);
