@@ -117,6 +117,17 @@ struct Api
     }
     static int LogFn(lua_State* L)
     {
+        constexpr int kLogLines = 30;
+        Addon* a = Self(L);
+        const uint64_t now = GetTickCount64();
+        if (now - a->logWindowAt >= 10000) {
+            if (a->logLines > kLogLines)
+                g_host->Log("[" + a->fileName + "] (" + std::to_string(a->logLines - kLogLines) + " more lines left out)");
+            a->logWindowAt = now;
+            a->logLines = 0;
+        }
+        if (++a->logLines > kLogLines && !fvr_replaying(L)) // (a test replay prints everything)
+            return 0;
         std::string s;
         for (int i = 1, n = lua_gettop(L); i <= n; ++i) {
             if (i > 1)
@@ -124,7 +135,7 @@ struct Api
             s += luaL_tolstring(L, i, nullptr);
             lua_pop(L, 1);
         }
-        g_host->Log("[" + Self(L)->fileName + "] " + s);
+        g_host->Log("[" + a->fileName + "] " + s);
         return 0;
     }
     static int FormatDuration(lua_State* L)
@@ -889,8 +900,8 @@ void Host::Start(const fs::path& bundled)
     std::error_code ec;
     fs::create_directories(m_folder, ec);
 
-    // Install the bundled examples once each: never over a file the user changed, and
-    // never again after they delete one.
+    // Put the guide for writing add-ons (README.md) in the folder once: never over a copy the user
+    // changed, and never again after they delete it. (Add-ons themselves come from the store.)
     const fs::path marker = m_folder / ".installed-examples";
     std::string installed = ReadFile(marker);
     bool markerChanged = false;
@@ -908,7 +919,7 @@ void Host::Start(const fs::path& bundled)
         }
         installed += name + "\n";
         markerChanged = true;
-        Log("add-ons: installed example " + name);
+        Log("add-ons: put " + name + " in the add-ons folder");
     }
     if (markerChanged)
         std::ofstream(marker, std::ios::binary) << installed;

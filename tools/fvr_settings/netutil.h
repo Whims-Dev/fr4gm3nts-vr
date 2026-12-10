@@ -14,7 +14,8 @@ bool HttpGet(const std::string& url, const std::function<bool(const char*, size_
     const wchar_t* agent = L"FragmentsVR-Updater", const wchar_t* headers = L"Accept: application/vnd.github+json\r\n");
 // The string after `"key":` in JSON text, unescaped. Empty when missing.
 std::string JsonString(const std::string& json, const std::string& key, size_t from = 0, size_t* end = nullptr);
+// The number after `"key":` in JSON text; `fallback` when missing or not a number.
+double JsonNumber(const std::string& json, const std::string& key, double fallback = -1);
 bool Sha256File(const std::filesystem::path& file, std::string& hex);
-bool Sha256Bytes(const std::string& data, std::string& hex);
 
 } // namespace net

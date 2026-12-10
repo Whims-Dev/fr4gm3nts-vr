@@ -64,12 +64,6 @@ bool NetClient::GetStreamConfig(proto::StreamConfig* out)
     return true;
 }
 
-std::string NetClient::PcName()
-{
-    std::lock_guard l(m_mutex);
-    return m_pcName;
-}
-
 void NetClient::CloseSockets()
 {
     std::lock_guard l(m_mutex);
@@ -140,10 +134,6 @@ bool NetClient::Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* stream
         *pcIp = from.sin_addr.s_addr;
         *controlPort = reply.controlPort;
         *streamPort = reply.streamPort;
-        {
-            std::lock_guard l(m_mutex);
-            m_pcName = reply.hostName;
-        }
         LOGI("found PC '%s' at %s", reply.hostName, IpString(*pcIp).c_str());
         found = true;
     }

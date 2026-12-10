@@ -562,12 +562,12 @@ void Engine::Apply()
     if (m_tiltPaths && Tilted()) {
         m_committed = zs;
         m_haveCommitted = true;
-        WriteTilt(true);
+        WriteTilt();
         return;
     }
     const bool same = m_haveCommitted && Same(zs, m_committed, 1e-5f);
     if (same && (moving || !m_previewing)) {
-        WriteTilt(false);
+        WriteTilt();
         return;
     }
     m_committed = zs;
@@ -583,7 +583,7 @@ void Engine::Apply()
             setup->HideWorkingSetPreview();
         m_previewing = false;
     }
-    WriteTilt(true);
+    WriteTilt();
 }
 
 bool Engine::Tilted() const
@@ -592,11 +592,10 @@ bool Engine::Tilted() const
     return !Same(YawOnly(zs), zs, 1e-4f);
 }
 
-void Engine::WriteTilt(bool force)
+void Engine::WriteTilt()
 {
     if (!m_live || !m_tiltPaths)
         return;
-    (void)force;
     // SteamVR rebuilds its transform from the play space after each change (ours or another
     // app's), so while tilted it is written every frame; level, SteamVR's own is already right.
     if (!Tilted())
@@ -926,7 +925,6 @@ void Engine::Update(const Frame& f)
         handPos(h, p);
         if (drag.started || !m_dragging) {
             m_dragging = true;
-            m_dragHand = h;
             m_havePrev[h] = false;
             m_snapAcc = 0;
             m_vel[0] = m_vel[1] = m_vel[2] = 0;
@@ -1057,7 +1055,7 @@ void Engine::Update(const Frame& f)
     if (m_worldDirty && (commitNow || !m_dirty))
         SendWorld();
     if (!commitNow)
-        WriteTilt(false);
+        WriteTilt();
     if (m_tiltFrames > 0 && m_now - m_tiltLogAt >= 60.0) {
         if (log) {
             char b[200];

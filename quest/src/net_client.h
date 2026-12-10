@@ -66,7 +66,6 @@ public:
     proto::HeadsetSettings Settings(); // from the PC's settings panel (neutral until it sends some)
     void SendStatus(const proto::HeadsetStatus& status); // battery etc.; dropped when not connected
     void SendPerf(const proto::HeadsetPerf& perf);       // headset load, ~1/s; dropped when not connected
-    std::string PcName();
 
     // Any thread.
     void SendTracking(const proto::TrackingPacket& packet);
@@ -108,7 +107,6 @@ private:
     uint16_t m_pcStreamPort = 0;
     proto::StreamConfig m_config{};
     bool m_haveConfig = false;
-    std::string m_pcName;
 
     // Reassembly (session thread only).
     struct Partial

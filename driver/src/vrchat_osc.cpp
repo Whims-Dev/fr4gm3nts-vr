@@ -1,6 +1,5 @@
 #include "vrchat_osc.h"
 
-#include "log.h"
 #include "vsync_clock.h"
 
 #include <ws2tcpip.h>

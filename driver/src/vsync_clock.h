@@ -5,8 +5,7 @@
 namespace fvr {
 
 // A simulated display refresh. There is no physical panel on the PC, so SteamVR's
-// compositor paces itself against this clock. Once the headset is streaming, its
-// real vsync timing will be used to nudge this clock into phase with the panel.
+// compositor paces itself against this clock (free-running: it is not synced to the headset's panel).
 class VsyncClock
 {
 public:

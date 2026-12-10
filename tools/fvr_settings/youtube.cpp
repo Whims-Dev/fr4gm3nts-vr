@@ -21,16 +21,6 @@ constexpr char kSumsUrl[] = "https://github.com/yt-dlp/yt-dlp/releases/latest/do
 // M4A (AAC) sound: Windows plays it with nothing else installed. 140 is YouTube's usual 128 kbps one.
 constexpr wchar_t kAudioFormat[] = L"140/bestaudio[ext=m4a]";
 
-std::wstring Wide(const std::string& s)
-{
-    if (s.empty())
-        return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-
 std::string Utf8(const std::wstring& w)
 {
     if (w.empty())
@@ -324,7 +314,7 @@ void Client::Search(const std::string& query)
         std::vector<Video> found;
         std::string lastError;
         const int code = RunTool({ L"--ignore-config", L"--no-warnings", L"--flat-playlist", L"--dump-json", L"--encoding", L"utf-8",
-                                     L"ytsearch15:" + Wide(query) },
+                                     L"ytsearch15:" + net::Widen(query) },
             [&](const std::string& line) {
                 if (line.rfind("ERROR:", 0) == 0) {
                     lastError = ErrorText(line);
@@ -375,12 +365,6 @@ std::string Client::SearchError() const
     return m_searchError;
 }
 
-std::string Client::LastQuery() const
-{
-    std::lock_guard l(m_mutex);
-    return m_query;
-}
-
 void Client::Save(const Video& v, const fs::path& folder)
 {
     {
@@ -404,7 +388,7 @@ void Client::Save(const Video& v, const fs::path& folder)
                                      L"--windows-filenames", L"--no-mtime", L"--newline", L"--progress", L"-P", folder.wstring(), L"-P",
                                      L"temp:" + temp.wstring(), L"-o", L"%(title).90B.%(ext)s", L"--progress-template",
                                      L"download:FVRP %(progress._percent_str)s", L"--print", L"after_move:FVRF %(filepath)s",
-                                     L"https://www.youtube.com/watch?v=" + Wide(id) },
+                                     L"https://www.youtube.com/watch?v=" + net::Widen(id) },
             [&](const std::string& line) {
                 if (line.rfind("FVRP ", 0) == 0) {
                     const float pct = std::strtof(line.c_str() + 5, nullptr);
@@ -412,7 +396,7 @@ void Client::Save(const Video& v, const fs::path& folder)
                     m_saves[id].progress = std::clamp(pct / 100.0f, 0.0f, 1.0f);
                     Bump();
                 } else if (line.rfind("FVRF ", 0) == 0) {
-                    file = fs::path(Wide(line.substr(5)));
+                    file = fs::path(net::Widen(line.substr(5)));
                 } else if (line.rfind("ERROR:", 0) == 0) {
                     lastError = ErrorText(line);
                 }
@@ -454,7 +438,7 @@ void Client::WantStream(const std::string& id)
     Run([this, id] {
         Update();
         std::string url;
-        RunTool({ L"--ignore-config", L"--no-warnings", L"--no-playlist", L"-g", L"-f", kAudioFormat, L"https://www.youtube.com/watch?v=" + Wide(id) },
+        RunTool({ L"--ignore-config", L"--no-warnings", L"--no-playlist", L"-g", L"-f", kAudioFormat, L"https://www.youtube.com/watch?v=" + net::Widen(id) },
             [&](const std::string& line) {
                 if (line.rfind("http", 0) == 0)
                     url = line;

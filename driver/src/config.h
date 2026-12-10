@@ -3,7 +3,6 @@
 #include <openvr_driver.h>
 
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <vector>
 

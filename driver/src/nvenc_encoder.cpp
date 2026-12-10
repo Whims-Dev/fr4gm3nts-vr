@@ -4,7 +4,6 @@
 
 #include <ffnvcodec/nvEncodeAPI.h>
 
-#include <cstring>
 
 namespace fvr {
 
@@ -344,7 +343,13 @@ void NvencEncoder::SetBitrate(uint32_t bitsPerSecond)
     re.reInitEncodeParams.encodeConfig = &m_params->config;
     const NVENCSTATUS st = m_api->nvEncReconfigureEncoder(m_encoder, &re);
     if (st == NV_ENC_SUCCESS) {
-        Log("NVENC: bitrate now %.0f Mbps", bitsPerSecond / 1e6);
+        // (The frame budget changes it several times a second while a game runs slow, and logs its own
+        // decisions: at most one line every 10 s here.)
+        static ULONGLONG lastLog = 0;
+        if (GetTickCount64() - lastLog >= 10000) {
+            lastLog = GetTickCount64();
+            Log("NVENC: bitrate now %.0f Mbps", bitsPerSecond / 1e6);
+        }
         m_settings.bitrateBps = bitsPerSecond;
     } else {
         Log("NVENC: bitrate change failed (%d): %s", st, LastError());

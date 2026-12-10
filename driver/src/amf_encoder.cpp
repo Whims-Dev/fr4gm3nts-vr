@@ -7,7 +7,6 @@
 #include <components/VideoEncoderHEVC.h>
 
 #include <algorithm>
-#include <cstring>
 
 namespace fvr {
 
@@ -363,7 +362,13 @@ void AmfEncoder::SetBitrate(uint32_t bitsPerSecond)
     ok = Set(enc, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(bitsPerSecond), true) && ok;
     ok = Set(enc, AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, amf_int64(2ull * bitsPerSecond / m_settings.fps), true) && ok;
     if (ok) {
-        Log("AMF: bitrate now %.0f Mbps", bitsPerSecond / 1e6);
+        // (The frame budget changes it several times a second while a game runs slow, and logs its own
+        // decisions: at most one line every 10 s here.)
+        static ULONGLONG lastLog = 0;
+        if (GetTickCount64() - lastLog >= 10000) {
+            lastLog = GetTickCount64();
+            Log("AMF: bitrate now %.0f Mbps", bitsPerSecond / 1e6);
+        }
         m_settings.bitrateBps = bitsPerSecond;
     }
 }

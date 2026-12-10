@@ -36,21 +36,6 @@ std::string UrlEncode(const std::string& s)
     return out;
 }
 
-// The number after `"key":` in one JSON object; -1 when missing or not a number.
-double JsonNumber(const std::string& json, const std::string& key)
-{
-    const std::string pat = "\"" + key + "\"";
-    const size_t p = json.find(pat);
-    if (p == std::string::npos)
-        return -1;
-    size_t q = p + pat.size();
-    while (q < json.size() && (json[q] == ' ' || json[q] == ':'))
-        ++q;
-    char* end = nullptr;
-    const double v = std::strtod(json.c_str() + q, &end);
-    return end == json.c_str() + q ? -1 : v;
-}
-
 // The top-level {...} objects of a JSON array (strings with braces in them handled).
 std::vector<std::string> Objects(const std::string& json)
 {
@@ -285,7 +270,7 @@ std::shared_ptr<Result> Fetcher::Fetch(const std::string& title, const std::stri
             return nullptr;
         }
         for (const std::string& obj : Objects(body)) {
-            const double d = JsonNumber(obj, "duration");
+            const double d = net::JsonNumber(obj, "duration");
             if (duration > 0 && d > 0 && std::fabs(d - duration) > 5)
                 continue;
             r->lines = ParseLrc(net::JsonString(obj, "syncedLyrics"));

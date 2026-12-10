@@ -6,6 +6,21 @@
 
 namespace panel {
 
+// Saving wrist.ini: while a slider is held its value changes every frame, so the file is written
+// once when it's let go (FlushWristSave, every frame the page draws) instead of 60-90 times a second.
+static bool g_wristSavePending = false;
+static void SaveWristSoon(Ui&)
+{
+    g_wristSavePending = true;
+}
+static void FlushWristSave(Ui& ui)
+{
+    if (g_wristSavePending && !ImGui::IsAnyItemActive() && ui.addons) {
+        g_wristSavePending = false;
+        SaveWrist(ui.addons->Folder(), ui.wrist);
+    }
+}
+
 // A labeled slider in the settings pages' style: label left, value right, track below.
 static bool WristSlider(const char* label, float* v, float mn, float mx, float def, const char* fmt, float width)
 {
@@ -164,10 +179,8 @@ static void ViewfinderCard(Ui& ui, float width)
     }
     EndCard();
     if (before.photo != w.photo || before.photoHold != w.photoHold || before.photoSound != w.photoSound ||
-        before.photoClipboard != w.photoClipboard || before.photoShow != w.photoShow) {
-        if (ui.addons)
-            SaveWrist(ui.addons->Folder(), w);
-    }
+        before.photoClipboard != w.photoClipboard || before.photoShow != w.photoShow)
+        SaveWristSoon(ui);
 }
 
 // The Files card on the photos, as a grid of pictures (newest first). Pressing one opens it on the
@@ -255,8 +268,8 @@ static void WristCard(Ui& ui, float width)
                         std::memcmp(before.pose, w.pose, sizeof(w.pose)) != 0;
     if (placed || before.preview != w.preview)
         ++ui.wristVersion;
-    if (placed && ui.addons)
-        SaveWrist(ui.addons->Folder(), w);
+    if (placed)
+        SaveWristSoon(ui);
 }
 
 void DrawWatchPage(Ui& ui, float width)
@@ -301,6 +314,7 @@ void DrawWatchPage(Ui& ui, float width)
     ViewfinderCard(ui, width);
     ImGui::Dummy(ImVec2(0, 4 * S()));
     WristCard(ui, width);
+    FlushWristSave(ui);
 }
 
 } // namespace panel

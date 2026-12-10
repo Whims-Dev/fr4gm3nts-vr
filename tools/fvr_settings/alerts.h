@@ -53,7 +53,8 @@ struct Settings
     bool hideText = false; // lists show who it's from, not what they said
     bool popup = true;     // new ones pop up in front of you (in VR)
     bool quietBusy = true; // pop-ups wait while an add-on says you're busy (notify.busy)
-    bool eyes = true;      // eye tracking: pop-ups wait at the left edge, open with a look, buttons by look + trigger
+    bool eyes = true;      // eye tracking: pop-ups wait at the top left, open with a look, buttons by look + trigger
+    bool eyesFollow = true; // with eyes: the pop-up stays at the top left of your view as you turn (head-locked)
     std::map<std::string, bool> addonOn;   // add-on file -> its notifications are wanted (the bell on the Add-ons page; default off)
     std::map<std::string, bool> kindPopup; // "<add-on file>/<kind>" -> pops up (set on the page; else the add-on's default)
     std::map<std::string, int64_t> mutedUntil; // app -> Unix seconds

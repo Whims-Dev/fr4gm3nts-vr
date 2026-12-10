@@ -75,7 +75,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
 void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
 {
     std::ofstream f(folder / "wrist.ini");
-    f << "# FragmentsVR wrist display (set on the Add-ons page)\n"
+    f << "# FragmentsVR wrist display (set on the Watch page)\n"
       << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
       << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries << "\nlyrics=" << w.lyrics
       << "\nlook_to_show=" << w.lookToShow << "\nphoto=" << w.photo << "\nphoto_hold=" << w.photoHold << "\nphoto_sound=" << w.photoSound

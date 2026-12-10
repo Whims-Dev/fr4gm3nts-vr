@@ -59,7 +59,6 @@ public:
     ~Board() { Stop(); }
 
     std::filesystem::path Folder() const { return m_folder; }
-    void OpenFolder() const; // Explorer, creating the folder if needed
 
     // UI thread. Indexes refer to List() as of the same Version().
     std::vector<SoundInfo> List() const;
@@ -75,7 +74,6 @@ public:
     void SeekPlaying(float fraction); // the sound playing into the mic, from that far in (0..1)
 
     // The panel's file browser. Work runs on the board's own thread; Message() says how it went.
-    static bool IsSound(const std::filesystem::path& p); // a file type the board plays
     void PreviewFile(const std::filesystem::path& p);    // to you only; the same file again stops it
     void AddFile(const std::filesystem::path& p);        // copied into the sounds folder
     void RemoveSound(int index);                         // its file goes to the Recycle Bin

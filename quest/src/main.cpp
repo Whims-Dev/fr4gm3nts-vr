@@ -251,6 +251,15 @@ private:
     int m_testHold = 3;          // test switches (see CheckCaptureRequest)
     bool m_rightEyeFirst = false;
     bool m_noSharpen = false; // test switch "nosharpen 1": skip our sharpening (measure its GPU cost)
+    // Redrawing only when something changed (2026-12-09): a game at 45 fps sends a new picture every
+    // other display frame, and redrawing the same one was half our GPU work for nothing. The headset
+    // reuses a swapchain's last released image, so the layer is submitted again without drawing.
+    // Test switch "redraw 1": draw every frame as before.
+    bool m_redrawAlways = false;
+    bool m_drawn = false, m_drawnLite = false, m_drawnHadVideo = false;
+    XrSwapchain m_drawnSwapchain = XR_NULL_HANDLE;
+    proto::HeadsetSettings m_drawnLook{};
+    uint64_t m_redrawsSkipped = 0, m_redrawsDone = 0;
 #ifdef FVR_TEST_CAPTURE
     bool m_bothSticksWere = false; // (the capture shortcut)
     int m_captureCount = 0;        // controller captures so far (names cycle _1 .. _6)
@@ -452,7 +461,7 @@ void App::CheckCaptureRequest()
     // headset's recommended size, default 0 = no cap), "nosharpen 1", "rgbpass 0|1" (default
     // 1: convert each picture to RGB once, see Renderer::ConvertVideo). No file = defaults.
     if (m_frameCount % 90 == 0) {
-        int hold = 3, fences = 1, rightFirst = 0, eyeSize = kDefaultEyeSizePercent, noSharpen = 0, rgbPass = 1; // fences on by default (2026-12-08): they fixed the dark-area blocks
+        int hold = 3, fences = 1, rightFirst = 0, eyeSize = kDefaultEyeSizePercent, noSharpen = 0, rgbPass = 1, redraw = 0; // fences on by default (2026-12-08): they fixed the dark-area blocks
         if (FILE* f = fopen((m_captureDir + "/test_switches").c_str(), "r")) {
             char key[32];
             int value = 0;
@@ -469,6 +478,8 @@ void App::CheckCaptureRequest()
                     noSharpen = value;
                 else if (!strcmp(key, "rgbpass"))
                     rgbPass = value;
+                else if (!strcmp(key, "redraw"))
+                    redraw = value;
             }
             fclose(f);
         }
@@ -477,6 +488,10 @@ void App::CheckCaptureRequest()
         if ((rgbPass != 0) != m_renderer.RgbPass()) {
             m_renderer.SetRgbPass(rgbPass != 0);
             LOGI("test switches: RGB copy pass %s", rgbPass ? "on" : "off");
+        }
+        if ((redraw != 0) != m_redrawAlways) {
+            m_redrawAlways = redraw != 0;
+            LOGI("test switches: %s", m_redrawAlways ? "redraw every frame" : "redraw only for a new picture");
         }
         if ((noSharpen != 0) != m_noSharpen) {
             m_noSharpen = noSharpen != 0;
@@ -1022,7 +1037,9 @@ void App::RenderFrame()
     VideoDecoder::Image img;
     const bool gotPicture = m_decoder.IsStarted() && m_decoder.AcquireLatest(&img);
     m_renderer.GpuWait(img.acquireFence); // (fences on: drawing waits until the decoder has finished it)
+    bool newPicture = false;
     if (gotPicture && m_renderer.SetVideoBuffer(img.buffer)) {
+        newPicture = true;
         m_renderer.ConvertVideo(static_cast<int>(m_decoder.Width()), static_cast<int>(m_decoder.Height()));
         m_haveVideo = true;
         m_lastVideoFrameUs = NowUs();
@@ -1078,6 +1095,10 @@ void App::RenderFrame()
         if (m_ageCount > 0)
             LOGI("latency: pose age at display %.1f ms avg / %.1f ms max, predicting +%.1f ms", m_ageSumUs / m_ageCount / 1000.0,
                 m_ageMaxUs / 1000.0, std::clamp(m_frameAgeEmaUs, 0.0, kMaxExtraPredictionUs) / 1000.0);
+        if (m_redrawsDone + m_redrawsSkipped > 0 && !m_redrawAlways)
+            LOGI("drawing: %llu frames drawn, %llu reused the last picture (%.0f%%)", static_cast<unsigned long long>(m_redrawsDone),
+                static_cast<unsigned long long>(m_redrawsSkipped), 100.0 * m_redrawsSkipped / (m_redrawsDone + m_redrawsSkipped));
+        m_redrawsDone = m_redrawsSkipped = 0;
         m_latencyLogUs = NowUs();
         m_ageSumUs = m_ageMaxUs = 0.0;
         m_ageCount = 0;
@@ -1123,34 +1144,50 @@ void App::RenderFrame()
                                              cfg.foveationDensity)
                                        : cfg.foveation[eye];
         }
+        // Draw only when the picture would differ from the last one drawn (see m_redrawAlways).
+        const bool draw = m_redrawAlways || !m_drawn || newPicture || !m_haveVideo || m_capturing || lite != m_drawnLite ||
+                          m_haveVideo != m_drawnHadVideo || m_swapchains[0].handle != m_drawnSwapchain ||
+                          std::memcmp(&look, &m_drawnLook, sizeof(look)) != 0;
+        if (draw) {
+            m_drawn = true;
+            m_drawnLite = lite;
+            m_drawnHadVideo = m_haveVideo;
+            m_drawnSwapchain = m_swapchains[0].handle;
+            m_drawnLook = look;
+            ++m_redrawsDone;
+        } else {
+            ++m_redrawsSkipped;
+        }
         for (int pass = 0; pass < 2; ++pass) {
             const int eye = m_rightEyeFirst ? 1 - pass : pass; // (test switch: which eye is drawn first)
             Swapchain& sc = m_swapchains[eye];
-            uint32_t index = 0;
-            xrAcquireSwapchainImage(sc.handle, nullptr, &index);
-            XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
-            wi.timeout = XR_INFINITE_DURATION;
-            xrWaitSwapchainImage(sc.handle, &wi);
             const int32_t drawW = lite ? sc.width / 2 : sc.width, drawH = lite ? sc.height / 2 : sc.height;
-            m_renderer.DrawEye(sc.images[index].image, drawW, drawH, eye, m_haveVideo,
-                idle, m_swapchainFormat == kGlSrgb8Alpha8,
-                frameFov[eye], static_cast<int>(m_decoder.Width()),
-                static_cast<int>(m_decoder.Height()), look);
-            if (m_capturing) {
-                std::vector<uint8_t> rgba;
-                if (m_renderer.ReadTarget(sc.images[index].image, sc.width, sc.height, &rgba)) {
-                    char path[512];
-                    snprintf(path, sizeof(path), "%s/capture%s_eye%d.rgba", m_captureDir.c_str(), m_captureTag.c_str(), eye);
-                    if (FILE* f = fopen(path, "wb")) {
-                        const uint32_t header[3] = { 0x43525646u /* "FVRC" */, static_cast<uint32_t>(sc.width),
-                            static_cast<uint32_t>(sc.height) };
-                        fwrite(header, sizeof(header), 1, f);
-                        fwrite(rgba.data(), 1, rgba.size(), f);
-                        fclose(f);
+            if (draw) {
+                uint32_t index = 0;
+                xrAcquireSwapchainImage(sc.handle, nullptr, &index);
+                XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+                wi.timeout = XR_INFINITE_DURATION;
+                xrWaitSwapchainImage(sc.handle, &wi);
+                m_renderer.DrawEye(sc.images[index].image, drawW, drawH, eye, m_haveVideo,
+                    idle, m_swapchainFormat == kGlSrgb8Alpha8,
+                    frameFov[eye], static_cast<int>(m_decoder.Width()),
+                    static_cast<int>(m_decoder.Height()), look);
+                if (m_capturing) {
+                    std::vector<uint8_t> rgba;
+                    if (m_renderer.ReadTarget(sc.images[index].image, sc.width, sc.height, &rgba)) {
+                        char path[512];
+                        snprintf(path, sizeof(path), "%s/capture%s_eye%d.rgba", m_captureDir.c_str(), m_captureTag.c_str(), eye);
+                        if (FILE* f = fopen(path, "wb")) {
+                            const uint32_t header[3] = { 0x43525646u /* "FVRC" */, static_cast<uint32_t>(sc.width),
+                                static_cast<uint32_t>(sc.height) };
+                            fwrite(header, sizeof(header), 1, f);
+                            fwrite(rgba.data(), 1, rgba.size(), f);
+                            fclose(f);
+                        }
                     }
                 }
+                xrReleaseSwapchainImage(sc.handle, nullptr);
             }
-            xrReleaseSwapchainImage(sc.handle, nullptr);
 
             XrCompositionLayerProjectionView& pv = projViews[eye];
             pv = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
@@ -1171,7 +1208,7 @@ void App::RenderFrame()
             pv.subImage.swapchain = sc.handle;
             pv.subImage.imageRect = { { 0, 0 }, { drawW, drawH } };
         }
-        if (m_decoder.Fences()) // old pictures go back to the decoder once this frame's drawing is done
+        if (draw && m_decoder.Fences()) // old pictures go back to the decoder once this frame's drawing is done
             m_decoder.SetDrawFence(m_renderer.MakeDrawFence());
         layer.space = m_baseSpace;
         layer.viewCount = 2;

@@ -1328,6 +1328,62 @@ static float DrawStats(const Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     pair(0, y, "Dropped", a, dropped > 0 ? col::Warn : col::Text);
     pair(1, y, "Reprojected", b, col::Text);
     y += rowH - 6;
+    // HEADSET ------------------------------------------------
+    // GPU 49%      CPU 38%      89 fps      Decode 11.5 ms
+    // (the headset's own load, while a newer Quest app streams)
+    if (s.hsValid) {
+        y += 12;
+        const float labelPx = 17;
+        if (dl) {
+            const std::string label = "HEADSET";
+            AddSpacedText(dl, g_fonts.semibold, labelPx, ImVec2(p.x, y), U32(col::Dim), label, labelPx * 0.16f);
+            const float lw = SpacedTextWidth(g_fonts.semibold, labelPx, label, labelPx * 0.16f);
+            dl->AddLine(ImVec2(p.x + lw + 12, y + labelPx * 0.6f), ImVec2(p.x + width, y + labelPx * 0.6f), U32(col::Line), 1.5f);
+        }
+        y += labelPx + 10;
+        struct Cell
+        {
+            std::string label, value, unit;
+            ImVec4 color;
+        };
+        char v[4][24];
+        const float hz = s.hsHz > 0 ? s.hsHz : s.targetFps;
+        snprintf(v[0], sizeof(v[0]), s.hsGpuPct >= 0 ? "%.0f%%" : "-", s.hsGpuPct);
+        snprintf(v[1], sizeof(v[1]), s.hsCpuPct >= 0 ? "%.0f%%" : "-", s.hsCpuPct);
+        snprintf(v[2], sizeof(v[2]), "%.0f", s.hsFps);
+        snprintf(v[3], sizeof(v[3]), s.hsDecodeMs >= 0 ? "%.1f" : "-", s.hsDecodeMs);
+        // (GPU past ~60%: the Quest Pro's compositor starts showing a seam now and then, as on the Overview.)
+        const Cell cells[4] = {
+            { "GPU", v[0], "", s.hsGpuPct >= 80 ? col::Bad : s.hsGpuPct >= 60 ? col::Warn : col::Text },
+            { "CPU", v[1], "", s.hsCpuPct >= 90 ? col::Bad : s.hsCpuPct >= 75 ? col::Warn : col::Text },
+            { "", v[2], "fps", hz <= 0 || s.hsFps >= hz - 3 ? col::Good : s.hsFps >= hz * 0.75f ? col::Warn : col::Bad },
+            { "Decode", v[3], s.hsDecodeMs >= 0 ? "ms" : "", s.hsDecodeMs >= 25 ? col::Bad : s.hsDecodeMs >= 15 ? col::Warn : col::Text },
+        };
+        // Spread evenly across the card: the gaps between them share what's left.
+        auto w = [&](ImFont* f, const std::string& text) { return text.empty() ? 0.0f : f->CalcTextSizeA(px, FLT_MAX, 0.0f, text.c_str()).x; };
+        float widths[4], total = 0;
+        for (int i = 0; i < 4; ++i) {
+            const Cell& c = cells[i];
+            widths[i] = w(g_fonts.regular, c.label) + (c.label.empty() ? 0 : 8) + w(g_fonts.semibold, c.value) + (c.unit.empty() ? 0 : 6 + w(g_fonts.regular, c.unit));
+            total += widths[i];
+        }
+        const float spacing = std::max(16.0f, (width - total) / 3);
+        float x = p.x;
+        for (int i = 0; i < 4 && dl; ++i) {
+            const Cell& c = cells[i];
+            float cx = x;
+            if (!c.label.empty()) {
+                dl->AddText(g_fonts.regular, px, ImVec2(cx, y), U32(col::Dim), c.label.c_str());
+                cx += w(g_fonts.regular, c.label) + 8;
+            }
+            dl->AddText(g_fonts.semibold, px, ImVec2(cx, y), U32(c.color), c.value.c_str());
+            cx += w(g_fonts.semibold, c.value);
+            if (!c.unit.empty())
+                dl->AddText(g_fonts.regular, px, ImVec2(cx + 6, y), U32(col::Dim), c.unit.c_str());
+            x += widths[i] + spacing;
+        }
+        y += rowH - 6;
+    }
     return y - p.y;
 }
 
@@ -1456,6 +1512,7 @@ static float DrawSoundBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, Ui::Ca
         const ImVec2 ts = g_fonts.regular->CalcTextSizeA(20, FLT_MAX, 0, t);
         dl->AddText(g_fonts.regular, 20, ImVec2(p.x + (width - ts.x) * 0.5f, p.y + padH + gap * 0.5f - ts.y * 0.5f), U32(col::Dim), t);
     }
+    view.media[kSoundPageBack] = ImVec4(0, 0, 0, 0); // (set below when the sounds take more than one page)
     for (int i = 0; i < kSoundPads; ++i) {
         const ImVec2 a(p.x + (i % 4) * (padW + gap), p.y + (i / 4) * (padH + gap)), b(a.x + padW, a.y + padH);
         const int s = SoundPadIndex(ui, i);
@@ -1463,28 +1520,36 @@ static float DrawSoundBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, Ui::Ca
             view.media[i] = ImVec4(0, 0, 0, 0);
             continue;
         }
+        if (s == kPadMore) { // the page pad: back on its left half, forward on its right
+            const float mid = (a.x + b.x) * 0.5f;
+            put(kSoundPageBack, a, ImVec2(mid, b.y));
+            put(i, ImVec2(mid, a.y), b);
+            if (!dl)
+                continue;
+            const bool backLit = lit(kSoundPageBack) || view.mediaPress == kSoundPageBack, nextLit = lit(i) || view.mediaPress == i;
+            if (backLit || nextLit) // the half being pointed at, filled
+                dl->AddRectFilled(backLit ? a : ImVec2(mid, a.y), backLit ? ImVec2(mid, b.y) : b, U32(col::Good, 0.16f), radius,
+                    backLit ? ImDrawFlags_RoundCornersLeft : ImDrawFlags_RoundCornersRight);
+            dl->AddRect(a, b, U32(backLit || nextLit ? col::Good : col::Dim, backLit || nextLit ? 1.0f : 0.6f), radius, 0,
+                backLit || nextLit ? 3.0f : 2.0f);
+            dl->AddLine(ImVec2(mid, a.y + 14), ImVec2(mid, b.y - 30), U32(col::Dim, 0.5f), 1.5f);
+            const float cy = (a.y + b.y) * 0.5f - 10, arm = 9, q = (mid - a.x) * 0.5f;
+            const ImU32 backC = U32(backLit ? col::Good : col::Text), nextC = U32(nextLit ? col::Good : col::Text);
+            const float bx = a.x + q, nx = mid + q; // chevrons: < on the left, > on the right
+            dl->AddLine(ImVec2(bx + arm * 0.5f, cy - arm), ImVec2(bx - arm * 0.5f, cy), backC, 3.0f);
+            dl->AddLine(ImVec2(bx - arm * 0.5f, cy), ImVec2(bx + arm * 0.5f, cy + arm), backC, 3.0f);
+            dl->AddLine(ImVec2(nx - arm * 0.5f, cy - arm), ImVec2(nx + arm * 0.5f, cy), nextC, 3.0f);
+            dl->AddLine(ImVec2(nx + arm * 0.5f, cy), ImVec2(nx - arm * 0.5f, cy + arm), nextC, 3.0f);
+            char page[16];
+            snprintf(page, sizeof(page), "%d / %d", ui.soundPage % SoundPages(ui) + 1, SoundPages(ui));
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(18, FLT_MAX, 0, page);
+            dl->AddText(g_fonts.semibold, 18, ImVec2(mid - ts.x * 0.5f, cy + 16), U32(col::Dim), page);
+            continue;
+        }
         put(i, a, b);
         if (!dl)
             continue;
         const bool hover = lit(i), pressed = view.mediaPress == i;
-        if (s == kPadAdd || s == kPadMore) { // dashed-looking outline, "+" or the page
-            dl->AddRect(a, b, U32(hover ? col::Good : col::Dim, hover ? 1.0f : 0.6f), radius, 0, hover ? 3.0f : 2.0f);
-            const char* t = s == kPadAdd ? "+" : nullptr;
-            if (t) {
-                const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(40, FLT_MAX, 0, t);
-                dl->AddText(g_fonts.semibold, 40, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), U32(col::Dim), t);
-            } else {
-                char page[16];
-                snprintf(page, sizeof(page), "%d / %d", ui.soundPage % SoundPages(ui) + 1, SoundPages(ui));
-                const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(18, FLT_MAX, 0, page);
-                const float cy = (a.y + b.y) * 0.5f - 10, cx = (a.x + b.x) * 0.5f;
-                dl->AddLine(ImVec2(cx - 14, cy), ImVec2(cx + 14, cy), U32(col::Text), 3.0f);
-                dl->AddLine(ImVec2(cx + 5, cy - 9), ImVec2(cx + 14, cy), U32(col::Text), 3.0f);
-                dl->AddLine(ImVec2(cx + 5, cy + 9), ImVec2(cx + 14, cy), U32(col::Text), 3.0f);
-                dl->AddText(g_fonts.semibold, 18, ImVec2(cx - ts.x * 0.5f, cy + 14), U32(col::Dim), page);
-            }
-            continue;
-        }
         const sb::SoundInfo& snd = ui.sounds[s];
         if (ui.soundEdit && snd.file == ui.soundAsk) { // removing: waiting for the second tap
             dl->AddRectFilled(a, b, IM_COL32(58, 18, 16, 255), radius);

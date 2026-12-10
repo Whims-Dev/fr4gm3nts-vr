@@ -341,7 +341,9 @@ void DrawNotificationsPage(Ui& ui, float width)
     changed |= OptionRow("windows", "Windows notifications", "Discord, messages, anything that pops up on the desktop", &settings.windows, true);
     changed |= OptionRow("apps", "Apps", "VRCX and other apps that send notifications to VR overlays", &settings.apps, false);
     changed |= OptionRow("popup", "Pop up in front of me", "New ones show low in your view in VR. Off: only collected here", &settings.popup, false);
-    changed |= OptionRow("eyes", "Use my eyes (Quest Pro)", "Pop-ups wait at the left edge: look to open, look at a button and pull the trigger, grip puts it away", &settings.eyes, false);
+    changed |= OptionRow("eyes", "Use my eyes (Quest Pro)", "Pop-ups wait at the top left: look for a second to open, look at a button and pull the trigger, grip puts it away", &settings.eyes, false);
+    if (settings.eyes)
+        changed |= OptionRow("eyesfollow", "Follow my head", "The pop-up stays at the top left of your view as you turn. Off: it stays where it appeared", &settings.eyesFollow, false);
     changed |= OptionRow("busy", "Wait while I'm busy", "Pop-ups hold back while an add-on says you're in the middle of something", &settings.quietBusy, false);
     changed |= OptionRow("hide", "Hide message text", "For streaming: who it's from, not what they said", &settings.hideText, false);
     if (changed)

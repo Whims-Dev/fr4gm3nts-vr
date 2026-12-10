@@ -147,7 +147,6 @@ private:
     // Display description. Starts from the config, replaced by what the headset reports.
     std::mutex m_displayMutex;
     float m_projection[2][4] = {}; // per eye: left, right, top, bottom (OpenVR tangents)
-    float m_startupProjection[2][4] = {}; // what SteamVR (and games) started with
     uint32_t m_renderWidth = 0;
     uint32_t m_renderHeight = 0;
     float m_ipd = 0.064f;

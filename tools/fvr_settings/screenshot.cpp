@@ -505,6 +505,14 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         s.steamvrDropped = 3980;
         s.streamDropped = 12;
         s.reprojectedPct = 31.4f;
+        if (!std::getenv("FVR_SHOT_NO_HEADSET")) { // the headset's own numbers (FVR_SHOT_NO_HEADSET=1: an older Quest app)
+            s.hsValid = true;
+            s.hsGpuPct = 49;
+            s.hsCpuPct = 38;
+            s.hsFps = 89;
+            s.hsHz = 90;
+            s.hsDecodeMs = 11.5f;
+        }
     }
 
     const bool vr = !demo && InitVr(vr::VRApplication_Background, 1);

@@ -95,6 +95,20 @@ bool HttpGet(const std::string& url, const std::function<bool(const char*, size_
     return ok;
 }
 
+double JsonNumber(const std::string& json, const std::string& key, double fallback)
+{
+    const std::string pat = "\"" + key + "\"";
+    const size_t p = json.find(pat);
+    if (p == std::string::npos)
+        return fallback;
+    size_t q = p + pat.size();
+    while (q < json.size() && (json[q] == ' ' || json[q] == ':'))
+        ++q;
+    char* end = nullptr;
+    const double v = std::strtod(json.c_str() + q, &end);
+    return end == json.c_str() + q ? fallback : v;
+}
+
 // The string after `"key":` in JSON text, unescaped. Empty when missing.
 std::string JsonString(const std::string& json, const std::string& key, size_t from, size_t* end)
 {
@@ -178,25 +192,6 @@ bool Sha256File(const fs::path& file, std::string& hex)
     char two[3];
     for (UCHAR b : digest) {
         snprintf(two, sizeof two, "%02x", b);
-        hex += two;
-    }
-    return true;
-}
-
-bool Sha256Bytes(const std::string& data, std::string& hex)
-{
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
-        return false;
-    UCHAR digest[32]{};
-    const bool ok = BCryptHash(alg, nullptr, 0, (PUCHAR)data.data(), (ULONG)data.size(), digest, 32) == 0;
-    BCryptCloseAlgorithmProvider(alg, 0);
-    if (!ok)
-        return false;
-    hex.clear();
-    char two[3];
-    for (UCHAR x : digest) {
-        snprintf(two, sizeof two, "%02x", x);
         hex += two;
     }
     return true;

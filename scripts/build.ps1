@@ -1,4 +1,5 @@
-# Builds the SteamVR driver into driver_package/fragments/bin/win64.
+# Builds everything on the PC side (driver, settings panel, fvrctl, fvr_enctest, installer program);
+# the driver and panel go into driver_package/fragments/bin/win64.
 # Usage:  .\scripts\build.ps1            (Release)
 #         .\scripts\build.ps1 -Debug
 param([switch]$Debug)

@@ -480,11 +480,6 @@ private:
     uint64_t m_gen = 0;   // seeks so far (m_mutex)
 };
 
-bool Board::IsSound(const fs::path& p)
-{
-    return Supported(p);
-}
-
 Board::Voice Board::StartSound(const Entry& e, bool toMic, bool toMe) const
 {
     const bool trim = e.info.trimmed && e.info.headSec >= 0;
@@ -667,13 +662,6 @@ void Board::Stop()
     std::vector<Voice> dead;
     std::lock_guard l(m_mutex);
     dead.swap(m_voices);
-}
-
-void Board::OpenFolder() const
-{
-    std::error_code ec;
-    fs::create_directories(m_folder, ec);
-    ShellExecuteW(nullptr, L"open", m_folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 std::vector<SoundInfo> Board::List() const

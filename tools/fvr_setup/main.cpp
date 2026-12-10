@@ -1345,7 +1345,6 @@ ImU32 C(int r, int g_, int b, float a = 1.0f) { return IM_COL32(r, g_, b, (int)(
 // The settings panel's glitch-pop colors (tools/fvr_settings/panel.h, namespace col).
 const ImU32 kAccent = IM_COL32(255, 61, 127, 255);  // hot pink
 const ImU32 kAccent2 = IM_COL32(143, 155, 255, 255); // periwinkle: offset "sticker" shadows
-const ImU32 kPale = IM_COL32(216, 219, 240, 255);    // outlines, selected things
 const ImU32 kInk = IM_COL32(18, 6, 11, 255);         // text on pink / green / pale
 const ImU32 kTrack = IM_COL32(44, 39, 64, 255);      // empty tracks, off switches
 const ImU32 kTile = IM_COL32(18, 17, 31, 255);       // filled tiles
@@ -1430,38 +1429,6 @@ void GradientRect(ImVec2 a, ImVec2 b, float rounding, ImU32 c0, ImU32 c1, bool h
     dl->AddRectFilled(a, b, IM_COL32_WHITE, rounding);
     ImVec2 p0 = a, p1 = horizontal ? ImVec2(b.x, a.y) : ImVec2(a.x, b.y);
     ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, start, dl->VtxBuffer.Size, p0, p1, c0, c1);
-}
-
-// Soft round light: strongest in the middle, fading to nothing at the edge.
-void Glow(ImVec2 center, float radius, int r, int g_, int b, float alpha)
-{
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const int n = 72;
-    const int rings = 6;
-    ImVec2 uv = dl->_Data->TexUvWhitePixel;
-    dl->PrimReserve(n * 3 + (rings - 1) * n * 6, 1 + rings * n);
-    ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
-    dl->PrimWriteVtx(center, uv, C(r, g_, b, alpha));
-    for (int ring = 1; ring <= rings; ++ring) {
-        float t = (float)ring / rings;
-        float a = alpha * powf(1.0f - t, 1.5f); // smooth fall-off
-        for (int i = 0; i < n; ++i) {
-            float ang = 6.2831853f * (float)i / n;
-            dl->PrimWriteVtx(ImVec2(center.x + cosf(ang) * radius * t, center.y + sinf(ang) * radius * t), uv, C(r, g_, b, a));
-        }
-    }
-    for (int i = 0; i < n; ++i) {
-        dl->PrimWriteIdx(base);
-        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + i));
-        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + (i + 1) % n));
-    }
-    for (int ring = 1; ring < rings; ++ring)
-        for (int i = 0; i < n; ++i) {
-            ImDrawIdx a0 = (ImDrawIdx)(base + 1 + (ring - 1) * n + i), a1 = (ImDrawIdx)(base + 1 + (ring - 1) * n + (i + 1) % n);
-            ImDrawIdx b0 = (ImDrawIdx)(base + 1 + ring * n + i), b1 = (ImDrawIdx)(base + 1 + ring * n + (i + 1) % n);
-            dl->PrimWriteIdx(a0); dl->PrimWriteIdx(b0); dl->PrimWriteIdx(b1);
-            dl->PrimWriteIdx(a0); dl->PrimWriteIdx(b1); dl->PrimWriteIdx(a1);
-        }
 }
 
 void Card(float x, float y, float w, float h)

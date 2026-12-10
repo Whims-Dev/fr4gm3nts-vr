@@ -28,6 +28,12 @@ struct Stats
     // headset's compositor), since the driver started; filled in from the driver's stats.
     // -1 = older driver without those totals (then steamvrDropped is shown, as before).
     int64_t streamDropped = -1;
+    // The headset's own load (newer Quest apps send it about once a second while streaming; the
+    // driver's hs* stats): filled in by the overlay. hsValid false = not known (older app, not streaming).
+    bool hsValid = false;
+    float hsGpuPct = -1, hsCpuPct = -1; // whole-headset GPU / CPU load, %
+    float hsFps = 0, hsHz = 0;          // frames it showed from us a second, and its refresh rate
+    float hsDecodeMs = -1;              // decoding a video frame
 };
 
 class Probe

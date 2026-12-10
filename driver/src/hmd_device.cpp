@@ -19,15 +19,7 @@ namespace fvr {
 
 namespace {
 
-vr::HmdQuaternion_t Multiply(const vr::HmdQuaternion_t& a, const vr::HmdQuaternion_t& b)
-{
-    return {
-        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    };
-}
+using posemath::Multiply;
 
 // "Quest 2 (FragmentsVR)" -> "quest2": a settings-key-safe id for one headset model.
 std::string HeadsetId(const char* deviceName)
@@ -115,7 +107,6 @@ HmdDevice::HmdDevice(const Config& config, FrameSink* sink, PreviewWindow* previ
         Log("starting with the saved display of %d headset(s): %ux%u per eye, IPD %.1f mm, left eye tan L%.2f R%.2f T%.2f B%.2f",
             headsets, m_renderWidth, m_renderHeight, m_ipd * 1000.0f, u[0], u[1], u[2], u[3]);
     }
-    std::memcpy(m_startupProjection, m_projection, sizeof(m_projection));
 }
 
 uint32_t HmdDevice::ScaledRender(uint32_t size) const

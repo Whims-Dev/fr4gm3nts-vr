@@ -57,20 +57,6 @@ std::string StripTags(const std::string& s)
     return out;
 }
 
-double JsonNumberField(const std::string& json, const char* key, double fallback)
-{
-    const std::string pat = std::string("\"") + key + "\"";
-    size_t p = json.find(pat);
-    if (p == std::string::npos)
-        return fallback;
-    p += pat.size();
-    while (p < json.size() && (json[p] == ' ' || json[p] == ':'))
-        ++p;
-    char* end = nullptr;
-    const double v = std::strtod(json.c_str() + p, &end);
-    return end == json.c_str() + p ? fallback : v;
-}
-
 // Which program has this UDP port open (for "In use by XSOverlay"); empty if none.
 std::string UdpPortOwner(unsigned short port)
 {
@@ -142,6 +128,8 @@ void Store::Start(const std::filesystem::path& folder)
             m_settings.apps = v != "0";
         else if (k == "eyes")
             m_settings.eyes = v != "0";
+        else if (k == "eyes_follow")
+            m_settings.eyesFollow = v != "0";
         else if (k == "quiet_busy")
             m_settings.quietBusy = v != "0";
         else if (k == "addon") { // addon=<0|1>\t<file>
@@ -186,6 +174,7 @@ void Store::Save() const
     f << "popup=" << (m_settings.popup ? 1 : 0) << "\n";
     f << "quiet_busy=" << (m_settings.quietBusy ? 1 : 0) << "\n";
     f << "eyes=" << (m_settings.eyes ? 1 : 0) << "\n";
+    f << "eyes_follow=" << (m_settings.eyesFollow ? 1 : 0) << "\n";
     for (const auto& [k, on] : m_settings.addonOn)
         f << "addon=" << (on ? 1 : 0) << "\t" << k << "\n";
     for (const auto& [k, on] : m_settings.kindPopup)
@@ -575,7 +564,7 @@ void Store::StartApps()
             if (n <= 0)
                 continue;
             const std::string json(buf.data(), static_cast<size_t>(n));
-            if (JsonNumberField(json, "messageType", 1) != 1) // 1: a notification (2 is media info)
+            if (net::JsonNumber(json, "messageType", 1) != 1) // 1: a notification (2 is media info)
                 continue;
             Alert a;
             a.source = Source::Apps;

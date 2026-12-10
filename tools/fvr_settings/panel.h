@@ -3,7 +3,9 @@
 //   common.cpp         logging, fonts and style, PNG load/save
 //   widgets.cpp        drawing helpers and widgets shared by the pages
 //   panel.cpp          the panel's frame: tab bar, page switching, bottom bars
-//   page_*.cpp         one file per page (overview, settings, playspace, watch, addons)
+//   page_*.cpp         one file per page (overview, settings, playspace, watch, notifications, addons, debug)
+//   photo.cpp, keys.cpp, files.cpp, soundboard.cpp, media.cpp: the camera, keyboard, Files card, soundboard, media
+//   addons.cpp, alerts.cpp, perf.cpp, playspace.cpp: Lua add-ons, notifications, the performance card, play space
 //   hud.cpp            the wrist display and the watch's cards
 //   wrist.cpp          where the wrist display sits (wrist.ini, pose math)
 //   render.cpp         D3D11 / SteamVR setup shared by every mode, one ImGui frame
@@ -111,14 +113,16 @@ constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kSt
 constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
 // The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
-// 5 the Now playing card's button, 6 mic mute, 7 the soundboard card. The Now playing card uses the
+// 5 the Now playing card's button, 6 mic mute, 7 the soundboard card, 8 notifications. The Now playing card uses the
 // same numbers for its own.
 enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchButtons = 9 };
 // The soundboard card's pointer targets (CardView::media): 0-7 pads, then stop, the volume bar,
 // the "Hear it too" switch, the Edit / Done pill (removing sounds) and the playing sound's
-// progress bar (drag along it to move through the sound). kCardTargets sizes CardView::media
-// for both cards.
-enum { kSoundPads = 8, kSoundStop = 8, kSoundVolume = 9, kSoundHear = 10, kSoundEdit = 11, kSoundSeek = 12, kSoundPause = 13, kCardTargets = 14 };
+// progress bar (drag along it to move through the sound). With more than one page, pad 7 is split:
+// its right half (target 7) turns to the next page, its left half (kSoundPageBack) to the one before.
+// kCardTargets sizes CardView::media for both cards.
+enum { kSoundPads = 8, kSoundStop = 8, kSoundVolume = 9, kSoundHear = 10, kSoundEdit = 11, kSoundSeek = 12, kSoundPause = 13, kSoundPageBack = 14,
+    kCardTargets = 15 };
 // The photo card's (CardView::media): previous, next, delete, copy.
 enum { kPhotoPrev = 0, kPhotoNext = 1, kPhotoDelete = 2, kPhotoCopy = 3, kPhotoTargets = 4 };
 // The pop-up's (CardView::media): close, mute the app for an hour, open the list.
@@ -144,7 +148,6 @@ namespace col {
 // Glitch-pop look (2026-12-05 redesign): hot pink + acid green on near-black, pale lavender fills,
 // periwinkle for the offset "sticker" shadows. Warnings are coral.
 inline const ImVec4 Bg(0.047f, 0.039f, 0.071f, 1.0f);       // #0c0a12
-inline const ImVec4 Sidebar(0.031f, 0.027f, 0.047f, 1.0f);
 inline const ImVec4 Card(0.0f, 0.0f, 0.0f, 0.0f);            // rows are flat now: no card fill
 inline const ImVec4 CardHover(0.078f, 0.063f, 0.114f, 1.0f); // #14101d
 inline const ImVec4 Line(0.149f, 0.133f, 0.216f, 1.0f);      // #262237
@@ -452,7 +455,7 @@ struct Ui
 };
 
 // The soundboard card's pads: up to 8 sounds; with more it pages, 7 sounds a page and the 8th pad
-// turns the page. (Adding sounds is the "+" in the card's header.)
+// turns the page (back on its left half, forward on its right). (Adding sounds is the "+" in the card's header.)
 // SoundPadIndex: the sound on pad `pad`, or kPadMore / kPadNone (kPadAdd: no longer a pad).
 enum { kPadNone = -1, kPadAdd = -2, kPadMore = -3 };
 inline int SoundPages(const Ui& ui)
@@ -528,7 +531,6 @@ float LineHeightOf(ImFont* font, float size);
 float CenteredY(float rowTop, float rowH, float h);
 bool LabeledSwitch(const char* id, bool* on, const char* label, float rowH);
 bool Segmented(const std::vector<std::string>& options, float* value, float right);
-void Pill(const char* text, const ImVec4& color);
 void DrawPageIcon(ImDrawList* dl, const char* page, ImVec2 c, float size, ImU32 color); // top-bar tab icons
 void DrawTrashIcon(ImDrawList* dl, ImVec2 c, float size, ImU32 color); // a bin with its lid, `size` tall (hud.cpp)
 void DrawScissorsIcon(ImDrawList* dl, ImVec2 c, float size, ImU32 color); // open scissors, `size` tall (hud.cpp)

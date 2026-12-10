@@ -167,7 +167,7 @@ private:
     int m_tiltLevel = 0;      // ... of those, how often SteamVR's copy was level (it put its own back)
     float m_tiltMaxDiff = 0;  // ... largest difference found
     bool Tilted() const;
-    void WriteTilt(bool force);
+    void WriteTilt();
     Mat m_committed;           // the standing zero pose last given to SteamVR
     bool m_haveWorld = false;  // the driver takes a world transform
     bool m_useWorld = false;   // ... and this frame's poses are in driver space
@@ -179,7 +179,6 @@ private:
     uint64_t m_version = 1;
     Track m_tr[kBindCount];
     bool m_dragging = false, m_spinning = false;
-    int m_dragHand = -1;
     bool m_havePrev[2] = {}, m_havePrevRot[2] = {};
     float m_prevHand[2][3] = {};
     Mat m_prevHandRot[2];           // the rotating hand's orientation last frame (Space rotate follows its rotation)
@@ -206,8 +205,6 @@ private:
     // listen
     bool m_listening = false, m_listenDone = false;
     Binding m_listenResult;
-    unsigned m_listenWas[2] = {};
-    float m_listenGrip[2] = {}, m_listenTrig[2] = {};
     std::string m_notice;
     bool m_haveNotice = false;
 };

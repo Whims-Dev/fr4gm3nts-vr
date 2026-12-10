@@ -290,6 +290,29 @@ static std::vector<addons::DeviceInfo> ReadDevices()
     return out;
 }
 
+// Eye mode with "Follow my head": where the pop-up sits relative to the headset (0.55 m left, 0.06 m up,
+// 0.85 m ahead: the same spot it gets in the room, ~33 degrees out at the top left), turned to face the eyes.
+static vr::HmdMatrix34_t EyePopupOffset()
+{
+    const float p[3] = { -0.55f, 0.06f, -0.85f };
+    float z[3] = { -p[0], -p[1], -p[2] };
+    const float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+    for (float& v : z)
+        v /= zl;
+    float x[3] = { z[2], 0, -z[0] }; // x = up x z, kept level
+    const float xl = std::sqrt(x[0] * x[0] + x[2] * x[2]);
+    x[0] /= xl, x[2] /= xl;
+    const float y[3] = { z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0] }; // y = z x x
+    vr::HmdMatrix34_t m{};
+    for (int r = 0; r < 3; ++r) {
+        m.m[r][0] = x[r];
+        m.m[r][1] = y[r];
+        m.m[r][2] = z[r];
+        m.m[r][3] = p[r];
+    }
+    return m;
+}
+
 int RunOverlay()
 {
     g_cardFx = true;
@@ -410,7 +433,8 @@ int RunOverlay()
     long long mediaTick = -1; // the playing song's second + lyric line last drawn
     uint64_t mediaSeen = 0, watchVersion = 1, hudShownWatch = 0;
     const uint64_t sessionStart = SteamVrStartTime(); // the watch's "in VR" timer counts from here
-    // The watch's cards (performance, people): each its own overlay and texture, above the
+    // The watch's cards (performance, add-on panels, media, soundboard, files, keyboard, photo, pop-up,
+    // notifications): each its own overlay and texture, above the
     // watch or popped out into the room.
     struct CardRuntime
     {
@@ -437,7 +461,6 @@ int RunOverlay()
         vr::HmdMatrix34_t twoHandStart{};
         float twoHandStartWidth = 0;
         vr::HmdMatrix34_t grabOffset{};
-        float scaleStartDist = 0, scaleStartWidth = 0;
     } cardRt[kCardCount];
     for (int k = 0; k < kCardCount; ++k) {
         cardRt[k].texture.Create(device.Get(), CardW(k), CardH(k));
@@ -479,6 +502,7 @@ int RunOverlay()
     float gazeDir[3] = {};
     double gazeAt = -1;
     bool popEyes = false, eyeTrigArmed[2] = {}, eyeGripArmed[2] = {};
+    bool popHead = false; // eye mode with "Follow my head": the pop-up rides the headset (EyePopupOffset)
     float popAway = 0;
     uint64_t alertsSeen = 0;
     bool alertsListWas = false;
@@ -938,8 +962,9 @@ int RunOverlay()
             // (Files: twice as big. A notification pops up lower, ~23 degrees under where you look, so it
             // never covers what you're looking at; the notification list a bit higher than most.)
             const float dist = card == kCardFiles || card == kCardPopup ? 0.85f : card == kCardAlerts ? 0.75f : 0.7f;
-            // (Eye mode: the pop-up waits at the left edge instead, ~28 degrees out, just under eye level.)
-            const float below = card == kCardFiles ? 0.12f : card == kCardPopup ? (popEyes ? 0.1f : 0.36f) : card == kCardAlerts ? 0.15f : 0.25f;
+            // (Eye mode: the pop-up waits up at the top left instead, ~33 degrees out and a little above eye
+            // level, where a glance doesn't land on it by accident; 2026-12-09, user: it was too big and too near.)
+            const float below = card == kCardFiles ? 0.12f : card == kCardPopup ? (popEyes ? -0.06f : 0.36f) : card == kCardAlerts ? 0.15f : 0.25f;
             const float px = E.m[0][3] + fx * dist - fz * side, py = E.m[1][3] - below, pz = E.m[2][3] + fz * dist + fx * side;
             // Its +Z (the side you see) points back at your eyes; +Y stays mostly up.
             float zx = E.m[0][3] - px, zy = E.m[1][3] - py, zz = E.m[2][3] - pz;
@@ -952,7 +977,7 @@ int RunOverlay()
             WristSettings::Card& c = ui.wrist.cards[card];
             const float pose[3][4] = { { xx, yx, zx, px }, { 0, yy, zy, py }, { xz, yz, zz, pz } };
             std::memcpy(c.pose, pose, sizeof(pose));
-            c.width = card == kCardFiles ? 0.8f : card == kCardPopup ? 0.62f : card == kCardAlerts ? 0.62f : 0.42f;
+            c.width = card == kCardFiles ? 0.8f : card == kCardPopup ? (popEyes ? 0.5f : 0.62f) : card == kCardAlerts ? 0.62f : 0.42f;
             c.floating = true;
             cardRt[card].moved = true;
             if (card != kCardPopup) // (a pop-up's place isn't worth a write)
@@ -1308,7 +1333,14 @@ int RunOverlay()
                     continue;
                 t.texW = static_cast<float>(CardW(k));
                 t.texH = static_cast<float>(CardH(k));
-                if (c.floating) {
+                if (k == kCardPopup && popHead && valid(vr::k_unTrackedDeviceIndex_Hmd)) {
+                    // Riding the headset: where it is this frame (kept in its card too, for anything that reads it).
+                    t.on = true;
+                    t.world = Mul(poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking, EyePopupOffset());
+                    std::memcpy(ui.wrist.cards[k].pose, t.world.m, sizeof(t.world.m));
+                    t.widthM = c.width;
+                    t.range = kFloatRange;
+                } else if (c.floating) {
                     t.on = true;
                     std::memcpy(t.world.m, c.pose, sizeof(c.pose));
                     t.widthM = c.width;
@@ -1526,10 +1558,13 @@ int RunOverlay()
                     view.eyeHover = eyeButton;
                     ++cardRt[kCardPopup].version;
                 }
-                // A hand's trigger / grip is ours only if it was let go while the eyes were on it.
+                // A hand's trigger / grip is ours only once the pop-up has opened (1 s of looking at the chip,
+                // see kEyeOpenSeconds), and only if it was let go while the eyes were on it. A glance at the
+                // chip takes nothing from the game.
+                const bool eyeOpen = ui.popup.phase == Ui::Popup::Card;
                 for (int h = 0; h < 2; ++h) {
-                    eyeTrigArmed[h] = eyeButton >= 0 && hit[h].target < 0 && (eyeTrigArmed[h] || trigger[h] < 0.3f);
-                    eyeGripArmed[h] = on && hit[h].target < 0 && (eyeGripArmed[h] || grip[h] < 0.3f);
+                    eyeTrigArmed[h] = eyeOpen && eyeButton >= 0 && hit[h].target < 0 && (eyeTrigArmed[h] || trigger[h] < 0.3f);
+                    eyeGripArmed[h] = eyeOpen && on && hit[h].target < 0 && (eyeGripArmed[h] || grip[h] < 0.3f);
                 }
             }
             auto redrawPanels = [&] { // (add-on buttons live on the panel cards too)
@@ -1549,6 +1584,7 @@ int RunOverlay()
             // at a time: newer ones wait their turn (the newest 3; the rest are just in the list).
             {
                 constexpr float kPopSeconds = 8.0f, kEyeSeconds = 20.0f;
+                constexpr float kEyeOpenSeconds = 1.0f; // eye mode: looking this long opens it (2026-12-09, user; was 0.3)
                 Ui::Popup& pop = ui.popup;
                 const double at = media::SteadyNow();
                 auto setPhase = [&](Ui::Popup::Phase ph) {
@@ -1585,9 +1621,10 @@ int RunOverlay()
                     popAway = 0;
                     // Eye mode: at the left edge, out of the way (waits longer there: 20 s).
                     popEyes = pop.eyes = alertStore.Get().eyes && eyesFresh;
+                    popHead = popEyes && alertStore.Get().eyesFollow;
                     if (pop.eyes)
                         popLeft = kEyeSeconds;
-                    placeInFront(kCardPopup, pop.eyes ? -0.45f : 0.0f);
+                    placeInFront(kCardPopup, pop.eyes ? -0.55f : 0.0f);
                     g_cardCloseAt[kCardPopup] = 0;
                     pc.open = true;
                     setPhase(Ui::Popup::Chip);
@@ -1630,7 +1667,7 @@ int RunOverlay()
                         setPhase(Ui::Popup::Leaving);
                     } else if (pop.eyes && pop.phase == Ui::Popup::Card && popAway > 1.2f) {
                         setPhase(Ui::Popup::Leaving); // read it and looked away
-                    } else if (pop.phase == Ui::Popup::Chip && at - pop.phaseAt > 0.25 && (pointed || popLook > (pop.eyes ? 0.3f : 0.5f))) {
+                    } else if (pop.phase == Ui::Popup::Chip && at - pop.phaseAt > 0.25 && (pointed || popLook > (pop.eyes ? kEyeOpenSeconds : 0.5f))) {
                         pop.opened = true;
                         popLeft = total;
                         alertStore.MarkRead(pop.id);
@@ -1836,6 +1873,9 @@ int RunOverlay()
                         } else if (s == kPadMore) {
                             ui.soundPage = (ui.soundPage + 1) % SoundPages(ui);
                         }
+                    } else if (t == kSoundPageBack) {
+                        const int pages = SoundPages(ui);
+                        ui.soundPage = (ui.soundPage % pages + pages - 1) % pages;
                     } else if (t == kSoundStop) {
                         board.StopAll();
                     } else if ((t == kSoundVolume || t == kSoundSeek) && scrubHand < 0) { // jump there, and follow the laser while held
@@ -2375,6 +2415,16 @@ int RunOverlay()
                     auto count = [&](const char* key) { return std::strtoll(link.Stat(key).c_str(), nullptr, 10); };
                     ui.perf.streamDropped = count("videoLostTotal") + count("framesSkippedTotal") + count("hsDroppedTotal");
                 }
+                // The headset's own numbers (the driver drops them when they're older than ~3 s).
+                ui.perf.hsValid = !link.Stat("hsGpuPct").empty();
+                if (ui.perf.hsValid) {
+                    auto num = [&](const char* key, float none) { return link.Stat(key).empty() ? none : link.StatF(key); };
+                    ui.perf.hsGpuPct = num("hsGpuPct", -1);
+                    ui.perf.hsCpuPct = num("hsCpuPct", -1);
+                    ui.perf.hsFps = num("hsAppFps", 0);
+                    ui.perf.hsHz = num("hsDisplayHz", ui.perf.targetFps);
+                    ui.perf.hsDecodeMs = num("hsDecodeMs", -1);
+                }
                 ++rt.version;
             }
             if (IsAddonCard(k) && panelsChanged) // an add-on changed a panel
@@ -2392,6 +2442,15 @@ int RunOverlay()
                     vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, rt.holderDevice, &rt.grabOffset);
                     vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
                     rt.onHand = true;
+                    rt.placedFloating = false;
+                } else if (k == kCardPopup && popHead && c.floating) {
+                    // Eye mode, following the head: SteamVR keeps it on the headset, so it moves with you
+                    // with no lag. (Placed in the room again if it stops following.)
+                    const vr::HmdMatrix34_t rel = EyePopupOffset();
+                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width);
+                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, vr::k_unTrackedDeviceIndex_Hmd, &rel);
+                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    rt.onHand = false;
                     rt.placedFloating = false;
                 } else if (c.floating) {
                     const bool popping = CardPopping(k);
@@ -2527,8 +2586,11 @@ int RunOverlay()
             submitCards();
             vr::Texture_t tex{ panel.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
             const vr::EVROverlayError texErr = vr::VROverlay()->SetOverlayTexture(overlay, &tex);
-            if (texErr != vr::VROverlayError_None)
+            static vr::EVROverlayError lastTexErr = vr::VROverlayError_None; // (logged when it changes, not every frame)
+            if (texErr != lastTexErr) {
+                lastTexErr = texErr;
                 Log("SetOverlayTexture: %s", vr::VROverlay()->GetOverlayErrorNameFromEnum(texErr));
+            }
         }
         if (PlayMoving() || camera.Busy())
             PanelSleep(4);

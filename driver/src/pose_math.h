@@ -54,7 +54,6 @@ inline vr::HmdVector3_t Rotate(const vr::HmdQuaternion_t& q, const float v[3])
         static_cast<float>(v[2] + w * tz + (ux * ty - uy * tx)) } };
 }
 
-inline vr::HmdQuaternion_t Conjugate(const vr::HmdQuaternion_t& q) { return { q.w, -q.x, -q.y, -q.z }; }
 
 inline vr::HmdQuaternion_t Normalize(const vr::HmdQuaternion_t& q)
 {

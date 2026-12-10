@@ -41,7 +41,7 @@ void Text(ImFont* font, float size, const ImVec4& color, const char* text)
     ImGui::PopFont();
 }
 
-// Text with the logo's RGB-split fringe: magenta left, cyan right, white on top.
+// Text with the logo's RGB-split fringe: periwinkle (Accent2) left, pink (Accent) right, white on top.
 static void GlitchAt(ImDrawList* dl, ImVec2 p, float size, const char* text, float alpha = 1.0f)
 {
     const float o = std::max(1.0f, size * 0.05f);
@@ -162,25 +162,6 @@ bool Segmented(const std::vector<std::string>& options, float* value, float righ
     return changed;
 }
 
-// Rounded pill with a glowing dot, e.g. "Streaming".
-void Pill(const char* text, const ImVec4& color)
-{
-    ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.9f);
-    const ImVec2 ts = ImGui::CalcTextSize(text);
-    const float padX = 14 * S(), padY = 7 * S(), dot = 8 * S();
-    const ImVec2 size(ts.x + padX * 2 + dot + 8 * S(), ts.y + padY * 2);
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), U32(color, 0.12f), size.y * 0.5f);
-    dl->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(color, 0.40f), size.y * 0.5f, 0, 1.2f * S());
-    const ImVec2 d(p.x + padX + dot * 0.5f, p.y + size.y * 0.5f);
-    dl->AddCircleFilled(d, dot * 1.1f, U32(color, 0.25f));
-    dl->AddCircleFilled(d, dot * 0.5f, U32(color));
-    dl->AddText(ImVec2(p.x + padX + dot + 8 * S(), p.y + padY), U32(color), text);
-    ImGui::Dummy(size);
-    ImGui::PopFont();
-}
-
 // Small outlined tag, e.g. "RESTART STEAMVR".
 void Tag(const char* text, const ImVec4& color)
 {
@@ -195,7 +176,7 @@ void Tag(const char* text, const ImVec4& color)
     ImGui::PopFont();
 }
 
-// Transparent outlined button that lights up cyan on hover.
+// Transparent outlined button with a faint white fill on hover.
 bool GhostButton(const char* label, ImVec2 padding)
 {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
@@ -511,7 +492,7 @@ static void LevelMeter(const char* label, float rmsDb, float peakDb, float holdD
     const float yellow = p.x + width * x01(-18.0f), red = p.x + width * x01(-6.0f);
     dl->AddRectFilled(ImVec2(yellow, p.y), ImVec2(red, p.y + h), U32(col::Warn, 0.08f));
     dl->AddRectFilled(ImVec2(red, p.y), ImVec2(p.x + width - h * 0.5f, p.y + h), U32(col::Bad, 0.10f));
-    // Fill: cyan -> green -> amber -> red as it gets louder.
+    // Fill: Good (green) up to -30 dB, then through Warn to Bad as it gets louder.
     const float fill = width * x01(rmsDb);
     if (fill > 1.0f) {
         const ImVec4 stops[4] = { col::Good, col::Good, col::Warn, col::Bad };

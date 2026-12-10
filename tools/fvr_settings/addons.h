@@ -169,7 +169,10 @@ struct Addon
     bool notifying = false; // it used notify.kinds or notify.post: it gets a tab
     bool notifyGeneral = false; // addon.notifications = "general": its posts go in the general list, no tab of its own
     bool busy = false;
-    std::vector<AddonSetting> settings; // settings.define
+    std::vector<AddonSetting> settings;
+    // fvr.log: at most kLogLines lines per 10 s, so a script logging every frame can't flood the log file.
+    uint64_t logWindowAt = 0;
+    int logLines = 0; // settings.define
     std::deque<double> postTimes;
     bool postLimited = false; // (logged once)
 };

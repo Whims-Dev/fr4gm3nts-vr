@@ -213,7 +213,6 @@ private:
     std::set<fs::path> m_marked; // the files selected together (the rectangle, or the menu's Select all)
     bool m_dragging = false;
     ImVec2 m_dragFrom{}, m_dragTo{}; // list pixels: card pixels with the scroll added to y
-    std::set<fs::path> m_dragBase;   // marked before this rectangle started (kept)
     bool m_menuOpen = false;
     ImVec2 m_menuAt{};
     fs::path m_menuFolder; // the menu was opened on this folder ("" = on files)

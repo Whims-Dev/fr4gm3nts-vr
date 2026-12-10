@@ -71,9 +71,6 @@ public:
     uint64_t Version() const { return m_version; } // bumps whenever Get() changes
     void Send(Command c, double seconds = 0); // seconds: for Seek
 
-    // For screenshots: fixed content, no thread.
-    void SetDemo(const NowPlaying& np);
-
     // Where to report what happens (commands sent, Windows' answers, errors). Set before Start.
     std::function<void(const std::string&)> log;
 

@@ -54,7 +54,6 @@ public:
     bool Searching() const { return m_searching; }
     std::vector<Video> Results() const;
     std::string SearchError() const;
-    std::string LastQuery() const;
 
     // A video's sound, saved as <title>.m4a into `folder`.
     void Save(const Video& v, const fs::path& folder);

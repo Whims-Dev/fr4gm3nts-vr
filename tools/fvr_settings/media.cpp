@@ -117,13 +117,6 @@ void Player::Send(Command c, double seconds)
     m_commands.emplace_back(c, seconds);
 }
 
-void Player::SetDemo(const NowPlaying& np)
-{
-    std::lock_guard l(m_mutex);
-    m_now = np;
-    ++m_version;
-}
-
 void Player::Run()
 {
     try {

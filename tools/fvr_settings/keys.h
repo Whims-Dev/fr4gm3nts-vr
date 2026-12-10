@@ -21,7 +21,6 @@ class Field
 public:
     const std::string& Text() const { return m_text; }
     int Caret() const { return m_caret; }
-    int Anchor() const { return m_anchor; }
     bool HasSelection() const { return m_caret != m_anchor; }
     int SelStart() const { return m_caret < m_anchor ? m_caret : m_anchor; }
     int SelEnd() const { return m_caret < m_anchor ? m_anchor : m_caret; }

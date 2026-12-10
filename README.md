@@ -1,6 +1,6 @@
 # FragmentsVR
 
-Wireless PC VR streaming from SteamVR to a Quest Pro or Quest 2, built as an alternative to
+Wireless PC VR streaming from SteamVR to a Quest Pro, Quest 2 or Quest 3, built as an alternative to
 Steam Link and Virtual Desktop. SteamVR stays the runtime, so its dashboard and the
 Steam overlay (including in-VR store purchases) work as usual.
 
@@ -32,16 +32,17 @@ Steam overlay (including in-VR store purchases) work as usual.
   it the next time you leave it (no prompts after the installer's first install)
 - Play space: move the room by holding the right stick (Space drag), turn or flip it with the left (Space rotate,
   upside down included), gravity with Moon / Mars / Earth / Jupiter strength and throw momentum
-- Headset-aware: Quest Pro and Quest 2 tested (Quest 3/3S should work, untested). The panel hides eye/face
-  settings on headsets without them, and switching headsets needs no SteamVR restart (the driver starts
-  with the union of the headsets it has seen)
+- Headset-aware: Quest Pro, Quest 2 and Quest 3 tested (Quest 3S should work, untested). The panel hides eye/face
+  settings on headsets without them. SteamVR starts with the last headset's display, so switching to another
+  headset takes one SteamVR restart (the panel offers it); Display, "Ready for your other headsets" starts with every
+  headset it has seen instead, at the cost of rendering more pixels
 - Each headset's field of view and IPD passed to SteamVR
 - Troubleshooting on the panel's Overview: what's wrong (GPU, Wi-Fi, encoder, VRAM...) and what to do
 - Add-on store: the Add-ons page lists free add-ons kept in this repository (`addons/store.json`). Get / Update downloads one into your add-ons folder after checking its SHA-256; an update keeps your old copy as `.bak`. Run `scripts\make_store.ps1` after changing an add-on and push `addons/` so the list matches the files
-- Updates never lose your data: the installer deletes only files an earlier version installed and no longer ships (`installed_files.txt`), and your settings and add-ons in Documents are never touched. Bundled add-ons are refreshed only when you haven't edited them
-- Add-ons: Lua scripts that react to VRChat's log and show things on a wrist display you
-  place by grabbing it (see [`addons/README.md`](addons/README.md)); includes a SlashCo
-  round timer with the round's special items
+- Updates never lose your data: the installer deletes only files an earlier version installed and no longer ships (`installed_files.txt`), and your settings and add-ons in Documents are never touched
+- Add-ons: Lua scripts that react to VRChat's log (or anything else on the PC) and show things on the wrist watch,
+  post notifications, read device batteries and have their own settings (see [`addons/README.md`](addons/README.md)).
+  None are installed by default: get them from the store on the Add-ons page
 
 ## Status and limits
 
@@ -52,7 +53,7 @@ FragmentsVR is an early beta made and tested by one person. What to expect:
   installer says so and stops. To check a PC's encoder without SteamVR or a headset, run
   `fvr_enctest.exe` from the install folder (`fragments\bin\win64`): it encodes a few seconds
   of test video and writes a log to `%TEMP%\FragmentsVR-enctest`.
-- **Tested headsets:** Quest Pro and Quest 2. Quest 3 and 3S should work but have never been tried.
+- **Tested headsets:** Quest Pro, Quest 2 and Quest 3. Quest 3S should work but has never been tried.
   Eye and face tracking need a Quest Pro.
 - **Windows only**, with SteamVR as the runtime. Tested on Windows 11 on a single PC so far; the
   installer has not been tried on a clean machine.
@@ -92,13 +93,13 @@ over USB once.
 - Windows, SteamVR, an NVIDIA GPU (NVENC HEVC) or AMD GPU (AMF HEVC). Intel cards are not supported yet.
 - Visual Studio Build Tools (C++), CMake, Ninja, Python 3
 - For the Quest app: Android SDK + NDK r29, JDK 17, ADB
-- A Quest Pro or Quest 2 (Quest 3/3S untested; eye/face tracking needs a Quest Pro)
+- A Quest Pro, Quest 2 or Quest 3 (Quest 3S untested; eye/face tracking needs a Quest Pro)
 
 ## Build and run
 
 ```powershell
-.\scripts\fetch_deps.ps1     # OpenVR SDK, NVENC + AMF headers, OpenXR loader, Dear ImGui (pinned versions)
-.\scripts\build.ps1          # PC driver, settings panel, fvrctl, the installer program
+.\scripts\fetch_deps.ps1     # OpenVR SDK, NVENC + AMF headers, OpenXR loader, Dear ImGui, Lua (pinned versions)
+.\scripts\build.ps1          # PC driver, settings panel, fvrctl, fvr_enctest, the installer program
 .\quest\build.ps1            # the Quest app (add -Install to also put it on a plugged-in headset)
 .\scripts\make_installer.ps1 # build\installer\FragmentsVR-Setup-<version>.exe (needs both builds above)
 ```
@@ -109,9 +110,10 @@ registered at the same time (the installer replaces a development registration f
 
 ## Settings
 
-Open the SteamVR dashboard: the **FragmentsVR** tab shows live stats (frame rate,
-bitrate, encode time, tracking, battery) and has pages for Picture, Display, Audio
-(with live level meters), Controllers and Face & eyes. Most settings apply immediately;
+Open the SteamVR dashboard: the **FragmentsVR** tab has an Overview with live stats (frame rate,
+bitrate, encode time, tracking, battery, the headset's own load) and pages for Picture, Display, Audio
+(with live level meters), Controllers, Play space, Face & eyes (headsets with eye or face tracking), Watch,
+Notifications, Add-ons and Debug. Most settings apply immediately;
 ones marked "restart SteamVR" apply on the next start. Each changed setting has a
 reset-to-default button.
 

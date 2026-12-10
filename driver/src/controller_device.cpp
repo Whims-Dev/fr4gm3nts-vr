@@ -6,7 +6,6 @@
 #include "world_transform.h"
 
 #include <algorithm>
-#include <cmath>
 
 namespace fvr {
 
