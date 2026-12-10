@@ -144,7 +144,10 @@ void Store::Start(const std::filesystem::path& folder)
             m_settings.eyes = v != "0";
         else if (k == "quiet_busy")
             m_settings.quietBusy = v != "0";
-        else if (k == "kind") { // kind=<0|1>\t<file>/<kind>
+        else if (k == "addon") { // addon=<0|1>\t<file>
+            if (v.size() > 2 && v[1] == '\t')
+                m_settings.addonOn[v.substr(2)] = v[0] == '1';
+        } else if (k == "kind") { // kind=<0|1>\t<file>/<kind>
             if (v.size() > 2 && v[1] == '\t')
                 m_settings.kindPopup[v.substr(2)] = v[0] == '1';
         } else if (k == "popup")
@@ -183,6 +186,8 @@ void Store::Save() const
     f << "popup=" << (m_settings.popup ? 1 : 0) << "\n";
     f << "quiet_busy=" << (m_settings.quietBusy ? 1 : 0) << "\n";
     f << "eyes=" << (m_settings.eyes ? 1 : 0) << "\n";
+    for (const auto& [k, on] : m_settings.addonOn)
+        f << "addon=" << (on ? 1 : 0) << "\t" << k << "\n";
     for (const auto& [k, on] : m_settings.kindPopup)
         f << "kind=" << (on ? 1 : 0) << "\t" << k << "\n";
     for (const auto& [app, until] : m_settings.mutedUntil)
@@ -283,6 +288,8 @@ std::vector<uint64_t> Store::TakeFresh()
 void Store::PostFromAddon(const std::string& file, const std::string& name, const std::string& kind, bool kindDefault, const std::string& title,
     const std::string& body, const std::string& detail, const std::string& key, bool problem, int64_t time, bool replayed, bool noPopup)
 {
+    if (!AddonOn(file))
+        return; // its bell is off (the Add-ons page)
     Alert a;
     a.source = Source::Addon;
     a.app = name;
@@ -297,6 +304,21 @@ void Store::PostFromAddon(const std::string& file, const std::string& name, cons
     a.history = a.read = replayed;
     a.quiet = noPopup || !KindPopup(file, kind, kindDefault);
     Post(std::move(a));
+}
+
+bool Store::AddonOn(const std::string& file) const
+{
+    const auto it = m_settings.addonOn.find(file);
+    return it != m_settings.addonOn.end() && it->second;
+}
+
+void Store::SetAddonOn(const std::string& file, bool on)
+{
+    m_settings.addonOn[file] = on;
+    if (!on) // what it posted goes too (its tab is gone)
+        std::erase_if(m_list, [&](const Alert& a) { return a.source == Source::Addon && a.addonFile == file; });
+    Save();
+    ++m_version;
 }
 
 bool Store::KindPopup(const std::string& file, const std::string& kind, bool kindDefault) const

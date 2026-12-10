@@ -155,7 +155,7 @@ void DrawNotificationsPage(Ui& ui, float width)
     std::vector<addons::Addon*> addonTabs;
     if (ui.addons)
         for (const auto& a : ui.addons->List())
-            if (a->enabled && a->notifying)
+            if (a->enabled && a->notifying && !a->notifyGeneral && store->AddonOn(a->fileName)) // (its bell on the Add-ons page; general ones: only in All)
                 addonTabs.push_back(a.get());
     std::vector<std::pair<std::string, int>> tabList = { { "All", counts[0] }, { "Windows", counts[1] }, { "Apps", counts[2] } };
     for (const addons::Addon* a : addonTabs) {

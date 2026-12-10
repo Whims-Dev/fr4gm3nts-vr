@@ -583,6 +583,7 @@ void DrawPanel(DriverLink& link, Ui& ui);
 
 // hud.cpp
 float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float width, float scale);
+void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color); // a bell about `s` tall, centered on c
 void DrawHudWindow(Ui& ui);
 void DrawCardWindow(Ui& ui, int kind);
 

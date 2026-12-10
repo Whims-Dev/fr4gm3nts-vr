@@ -54,6 +54,7 @@ struct Settings
     bool popup = true;     // new ones pop up in front of you (in VR)
     bool quietBusy = true; // pop-ups wait while an add-on says you're busy (notify.busy)
     bool eyes = true;      // eye tracking: pop-ups wait at the left edge, open with a look, buttons by look + trigger
+    std::map<std::string, bool> addonOn;   // add-on file -> its notifications are wanted (the bell on the Add-ons page; default off)
     std::map<std::string, bool> kindPopup; // "<add-on file>/<kind>" -> pops up (set on the page; else the add-on's default)
     std::map<std::string, int64_t> mutedUntil; // app -> Unix seconds
 };
@@ -94,6 +95,8 @@ public:
     void PostFromAddon(const std::string& file, const std::string& name, const std::string& kind, bool kindDefault, const std::string& title,
         const std::string& body, const std::string& detail, const std::string& key, bool problem, int64_t time, bool replayed, bool noPopup = false);
     bool KindPopup(const std::string& file, const std::string& kind, bool kindDefault) const;
+    bool AddonOn(const std::string& file) const;
+    void SetAddonOn(const std::string& file, bool on);
     void SetKindPopup(const std::string& file, const std::string& kind, bool on);    // Screenshots: a believable list, no sources started; a source shown in some state.
     void Demo();
     void ShotState(Source s, SourceState::Kind k, const char* text) { SetState(s, k, text); }

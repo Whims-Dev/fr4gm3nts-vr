@@ -161,6 +161,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         file.erase(file.find_last_not_of(L" \"") + 1);
         addons::Host host;
         host.SetLogger([](const std::string& line) { Log("%s", line.c_str()); });
+        host.SetDevices([] { // (no SteamVR here: two made-up devices, so fvr.devices() can be tried)
+            addons::DeviceInfo hmd{ "headset", "", "Test headset", "TEST-HMD", 0.62f, false, true };
+            addons::DeviceInfo foot{ "tracker", "left_foot", "Test tracker", "TEST-LEFT_FOOT", 0.08f, false, true };
+            return std::vector<addons::DeviceInfo>{ hmd, foot };
+        });
         host.TestRun(ExeDir() / "addons", file);
         return 0;
     }

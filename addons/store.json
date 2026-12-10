@@ -1,6 +1,13 @@
 {
     "addons":  [
                    {
+                       "file":  "battery.lua",
+                       "name":  "Battery",
+                       "version":  "1.0",
+                       "description":  "A notification when your headset, a controller or a tracker runs low. Each kind of device has its own level: open Settings.",
+                       "sha256":  "cd0081b4802f2f52cf5278163e2d6ffc6bc4b856fb4beedc237c40791fcdc307"
+                   },
+                   {
                        "file":  "slashco.lua",
                        "name":  "SlashCo",
                        "version":  "2.0",
@@ -31,9 +38,9 @@
                    {
                        "file":  "vrchat_survive_the_night.lua",
                        "name":  "Survive the Night",
-                       "version":  "1.15",
+                       "version":  "1.14",
                        "description":  "Time until dawn or nightfall, the game\u0027s clock, and whether Uncanny is on you (with a notification in front of you when it turns to you).",
-                       "sha256":  "3be5e11f9192b484dfe34f378db3edf854221c545e2ecaf3b6d412d2489835fa"
+                       "sha256":  "8854c98d8b5a17813582e44443a56a3091a3dbdbc3e11f3842ac5675abe25fec"
                    }
                ]
 }

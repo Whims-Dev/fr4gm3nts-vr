@@ -628,6 +628,158 @@ struct Api
         lua_pushboolean(L, std::find(h.m_processes.begin(), h.m_processes.end(), want) != h.m_processes.end());
         return 1;
     }
+    // Settings values travel encoded (see AddonSetting): from / to the Lua value on the stack.
+    static bool EncodeValue(lua_State* L, int idx, std::string* out)
+    {
+        switch (lua_type(L, idx)) {
+        case LUA_TBOOLEAN:
+            *out = lua_toboolean(L, idx) ? "b1" : "b0";
+            return true;
+        case LUA_TNUMBER: {
+            char b[48];
+            snprintf(b, sizeof(b), "n%.17g", lua_tonumber(L, idx));
+            *out = b;
+            return true;
+        }
+        case LUA_TSTRING:
+            *out = std::string("s") + lua_tostring(L, idx);
+            return out->size() <= 200;
+        default:
+            return false;
+        }
+    }
+    static void PushValue(lua_State* L, const std::string& v)
+    {
+        if (v.size() >= 2 && v[0] == 'b')
+            lua_pushboolean(L, v[1] == '1');
+        else if (!v.empty() && v[0] == 'n')
+            lua_pushnumber(L, std::strtod(v.c_str() + 1, nullptr));
+        else if (!v.empty() && v[0] == 's')
+            lua_pushstring(L, v.c_str() + 1);
+        else
+            lua_pushnil(L);
+    }
+    // settings.define{ { id, label, detail, default, options = { {"Off", 0}, {"15%", 15}, ... } }, ... }:
+    // this add-on's settings, shown on its row on the Add-ons page (a switch when the default is
+    // true / false, else a row of choices) and kept between sessions. Up to 16. Call it at the top.
+    static int SettingsDefine(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        Addon* a = Self(L);
+        Host& h = *g_host;
+        h.LoadSettings();
+        const auto saved = h.m_savedSettings.find(a->fileName);
+        std::vector<AddonSetting> list;
+        for (lua_Integer i = 1, n = luaL_len(L, 1); i <= n && list.size() < 16; ++i) {
+            if (lua_geti(L, 1, i) != LUA_TTABLE) {
+                lua_pop(L, 1);
+                continue;
+            }
+            const int e = lua_gettop(L);
+            AddonSetting s;
+            s.id = Field(L, e, "id", 40);
+            s.label = Field(L, e, "label", 80);
+            s.detail = Field(L, e, "detail", 200);
+            lua_getfield(L, e, "default");
+            const bool ok = EncodeValue(L, -1, &s.def);
+            lua_pop(L, 1);
+            if (!NameOk(s.id) || s.label.empty() || !ok) {
+                lua_pop(L, 1);
+                return luaL_error(L, "settings.define: entry %d needs an id (letters, digits, _), a label and a default", static_cast<int>(i));
+            }
+            s.toggle = s.def[0] == 'b';
+            if (!s.toggle) {
+                if (lua_getfield(L, e, "options") == LUA_TTABLE) {
+                    for (lua_Integer j = 1, m = luaL_len(L, -1); j <= m && s.options.size() < 8; ++j) {
+                        const int t = lua_geti(L, -1, j);
+                        std::string label, value;
+                        if (t == LUA_TSTRING) { // a plain string is its own label and value
+                            label = lua_tostring(L, -1);
+                            EncodeValue(L, -1, &value);
+                        } else if (t == LUA_TTABLE) { // { label, value }
+                            lua_geti(L, -1, 1);
+                            if (lua_type(L, -1) == LUA_TSTRING)
+                                label = lua_tostring(L, -1);
+                            lua_pop(L, 1);
+                            lua_geti(L, -1, 2);
+                            EncodeValue(L, -1, &value);
+                            lua_pop(L, 1);
+                        }
+                        lua_pop(L, 1);
+                        if (!label.empty() && !value.empty())
+                            s.options.push_back({ label.substr(0, 24), value });
+                    }
+                }
+                lua_pop(L, 1);
+                if (s.options.empty()) {
+                    lua_pop(L, 1);
+                    return luaL_error(L, "settings.define: \"%s\" needs options (its default isn't true / false)", s.id.c_str());
+                }
+            }
+            // The saved value if it's still a valid one, else the default.
+            s.value = s.def;
+            if (saved != h.m_savedSettings.end())
+                if (const auto v = saved->second.find(s.id); v != saved->second.end()) {
+                    const bool valid = s.toggle ? v->second[0] == 'b'
+                                                : std::any_of(s.options.begin(), s.options.end(), [&](const auto& o) { return o.second == v->second; });
+                    if (valid)
+                        s.value = v->second;
+                }
+            list.push_back(std::move(s));
+            lua_pop(L, 1);
+        }
+        a->settings = std::move(list);
+        return 0;
+    }
+    // settings.get(id): that setting's value now (nil for an unknown id).
+    static int SettingsGet(lua_State* L)
+    {
+        const std::string id = luaL_checkstring(L, 1);
+        for (const AddonSetting& s : Self(L)->settings)
+            if (s.id == id) {
+                PushValue(L, s.value);
+                return 1;
+            }
+        lua_pushnil(L);
+        return 1;
+    }
+    // fvr.devices(): SteamVR's connected headset, controllers and trackers, as a list of
+    // { kind, role, model, id, battery (0..1, nil if it doesn't report one), charging, tracking }.
+    // Read at most every 2 s (like the watch's batteries).
+    static int Devices(lua_State* L)
+    {
+        Host& h = *g_host;
+        const uint64_t now = GetTickCount64();
+        if (h.m_readDevices && (h.m_devicesAt == 0 || now - h.m_devicesAt > 2000)) {
+            h.m_devicesAt = now;
+            h.m_devices = h.m_readDevices();
+        }
+        lua_createtable(L, static_cast<int>(h.m_devices.size()), 0);
+        int i = 0;
+        for (const DeviceInfo& d : h.m_devices) {
+            lua_createtable(L, 0, 7);
+            lua_pushstring(L, d.kind.c_str());
+            lua_setfield(L, -2, "kind");
+            if (!d.role.empty()) {
+                lua_pushstring(L, d.role.c_str());
+                lua_setfield(L, -2, "role");
+            }
+            lua_pushstring(L, d.model.c_str());
+            lua_setfield(L, -2, "model");
+            lua_pushstring(L, d.id.c_str());
+            lua_setfield(L, -2, "id");
+            if (d.battery >= 0) {
+                lua_pushnumber(L, d.battery);
+                lua_setfield(L, -2, "battery");
+            }
+            lua_pushboolean(L, d.charging);
+            lua_setfield(L, -2, "charging");
+            lua_pushboolean(L, d.tracking);
+            lua_setfield(L, -2, "tracking");
+            lua_rawseti(L, -2, ++i);
+        }
+        return 1;
+    }
     // fvr.launch_steam(appid): starts one of the user's Steam games / apps (steam://rungameid/N).
     // The only way an add-on can start anything; at most once every 3 seconds.
     static int LaunchSteam(lua_State* L)
@@ -822,6 +974,54 @@ std::vector<NotifyPost> Host::TakePosts()
     return out;
 }
 
+void Host::LoadSettings()
+{
+    if (m_settingsLoaded || m_folder.empty())
+        return;
+    m_settingsLoaded = true;
+    std::istringstream in(ReadFile(m_folder / "addon_settings.ini"));
+    std::string line;
+    while (std::getline(in, line)) { // <file>\t<id>\t<encoded value>
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const size_t a = line.find('\t'), b = a == std::string::npos ? a : line.find('\t', a + 1);
+        if (b != std::string::npos)
+            m_savedSettings[line.substr(0, a)][line.substr(a + 1, b - a - 1)] = line.substr(b + 1);
+    }
+}
+
+void Host::SaveSettings() const
+{
+    if (m_folder.empty() || m_demo)
+        return;
+    std::ofstream f(m_folder / "addon_settings.ini", std::ios::binary);
+    for (const auto& [file, values] : m_savedSettings)
+        for (const auto& [id, v] : values)
+            f << file << '\t' << id << '\t' << v << '\n';
+}
+
+void Host::SetSetting(Addon& a, const std::string& id, const std::string& value)
+{
+    for (AddonSetting& s : a.settings) {
+        if (s.id != id || s.value == value)
+            continue;
+        s.value = value;
+        LoadSettings();
+        m_savedSettings[a.fileName][id] = value;
+        SaveSettings();
+        Log("add-ons: " + a.fileName + " setting " + id + " changed");
+        if (a.L && a.error.empty() && lua_getglobal(a.L, "on_setting") == LUA_TFUNCTION) {
+            lua_pushstring(a.L, id.c_str());
+            Api::PushValue(a.L, value);
+            Call(a, "on_setting", 2);
+        } else if (a.L) {
+            lua_pop(a.L, 1);
+        }
+        ++m_hudVersion;
+        return;
+    }
+}
+
 std::string Host::Busy() const
 {
     for (const auto& a : m_addons)
@@ -882,8 +1082,9 @@ void Host::Load(Addon& a)
     a.error.clear();
     a.notifyKinds.clear();
     a.notifySummary.clear();
-    a.notifying = a.busy = a.postLimited = false;
+    a.notifying = a.notifyGeneral = a.busy = a.postLimited = false;
     a.postTimes.clear();
+    a.settings.clear();
     const std::string code = ReadFile(a.file);
     lua_State* L = luaL_newstate();
     if (!L) {
@@ -916,7 +1117,7 @@ void Host::Load(Addon& a)
     lua_pop(L, 1);
 
     const luaL_Reg fvr[] = { { "time", Api::Time }, { "log", Api::LogFn }, { "format_duration", Api::FormatDuration },
-        { "process_running", Api::ProcessRunning }, { "launch_steam", Api::LaunchSteam },
+        { "process_running", Api::ProcessRunning }, { "launch_steam", Api::LaunchSteam }, { "devices", Api::Devices },
         { nullptr, nullptr } };
     luaL_newlib(L, fvr);
     lua_pushboolean(L, 0);
@@ -941,6 +1142,9 @@ void Host::Load(Addon& a)
         { "busy", Api::NotifyBusy }, { nullptr, nullptr } };
     luaL_newlib(L, notify);
     lua_setglobal(L, "notify");
+    const luaL_Reg settings[] = { { "define", Api::SettingsDefine }, { "get", Api::SettingsGet }, { nullptr, nullptr } };
+    luaL_newlib(L, settings);
+    lua_setglobal(L, "settings");
 
     lua_sethook(L, Watchdog, LUA_MASKCOUNT, 10000);
 
@@ -981,6 +1185,11 @@ void Host::Load(Addon& a)
         };
         names("provides", &a.provides);
         names("requires", &a.requires_);
+        // notifications = "general": it posts notifications, into the general list (no tab of its own).
+        std::string kind;
+        field("notifications", &kind);
+        if (kind == "general")
+            a.notifying = a.notifyGeneral = true;
     }
     lua_pop(L, 1);
 
@@ -1552,6 +1761,21 @@ void Host::FillDemo()
     b->name = "my_test";
     b->error = "my_test.lua:12: attempt to call a nil value (global 'hud_set') (in event vrchat.log)";
     m_addons.push_back(std::move(b));
+    {   // An add-on with settings and general notifications (its settings open with FVR_SHOT_ADDON_SETTINGS=1).
+        auto d = std::make_unique<Addon>();
+        d->fileName = "battery.lua";
+        d->name = "Battery";
+        d->version = "1.0";
+        d->description = "A notification when your headset, a controller or a tracker runs low. Each kind of device has its own level: open Settings.";
+        d->notifying = d->notifyGeneral = true;
+        const std::vector<std::pair<std::string, std::string>> levels = { { "Off", "n0" }, { "10%", "n10" }, { "15%", "n15" }, { "20%", "n20" },
+            { "30%", "n30" }, { "40%", "n40" } };
+        d->settings = { { "headset", "Headset", "Warn when the headset gets this low.", false, levels, "n30", "n30" },
+            { "controller", "Controllers", "Each controller on its own.", false, levels, "n30", "n30" },
+            { "tracker", "Full body trackers", "Each tracker on its own (SlimeVR, Vive trackers...).", false, levels, "n15", "n15" },
+            { "last", "Last warning at 5%", "Once more, just before it turns off.", true, {}, "b1", "b1" } };
+        m_addons.insert(m_addons.begin(), std::move(d));
+    }
     auto c = std::make_unique<Addon>();
     c->fileName = "world_clock.lua";
     c->name = "World clock";

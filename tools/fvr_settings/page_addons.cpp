@@ -1,6 +1,7 @@
 // Add-ons page: installed add-ons and the add-on store, as compact rows with an icon tile each.
 
 #include "panel.h"
+#include "alerts.h"
 
 namespace panel {
 
@@ -111,6 +112,64 @@ static void SubTabs(std::initializer_list<const char*> labels, int* selected)
     ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + h + 4 * S()));
     ImGui::Dummy(ImVec2(total, 0));
     ImGui::PopFont();
+}
+
+// Add-ons whose settings are open (their row's Settings button).
+static std::set<std::string> g_openSettings = [] {
+    std::set<std::string> s;
+    if (std::getenv("FVR_SHOT_ADDON_SETTINGS")) // (screenshots: the demo Battery add-on's open)
+        s.insert("battery.lua");
+    return s;
+}();
+
+// An add-on's settings (settings.define), under its row from the text column to the right edge:
+// each a label with a line under it, and a switch or a row of choices at the right.
+static void AddonSettings(addons::Host& host, addons::Addon& a, float x0, float right)
+{
+    for (const addons::AddonSetting& s : a.settings) {
+        ImGui::PushID(s.id.c_str());
+        const float y = ImGui::GetCursorPosY();
+        const float segH = LineHeightOf(g_fonts.semibold, g_fonts.base * 0.9f) + 16 * S();
+        float controlW = 54 * S();
+        std::vector<std::string> labels;
+        if (!s.toggle) {
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.9f);
+            controlW = 8 * S();
+            for (const auto& o : s.options) {
+                labels.push_back(o.first);
+                controlW += ImGui::CalcTextSize(o.first.c_str()).x + 32 * S();
+            }
+            ImGui::PopFont();
+        }
+        ImGui::SetCursorPos(ImVec2(x0, y));
+        ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(right - controlW - 24 * S());
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S())); // (as in the rows above)
+        Text(g_fonts.semibold, g_fonts.base * 0.95f, col::Text, s.label.c_str());
+        if (!s.detail.empty())
+            Text(g_fonts.regular, g_fonts.base * 0.82f, col::Dim, s.detail.c_str());
+        ImGui::PopStyleVar();
+        ImGui::PopTextWrapPos();
+        ImGui::EndGroup();
+        const float h = std::max(ImGui::GetItemRectSize().y, s.toggle ? 28 * S() : segH);
+        if (s.toggle) {
+            ImGui::SetCursorPos(ImVec2(right - 54 * S(), CenteredY(y, h, 28 * S())));
+            bool on = s.value == "b1";
+            if (Switch("v", &on))
+                host.SetSetting(a, s.id, on ? "b1" : "b0");
+        } else {
+            float idx = 0;
+            for (size_t i = 0; i < s.options.size(); ++i)
+                if (s.options[i].second == s.value)
+                    idx = static_cast<float>(i);
+            ImGui::SetCursorPos(ImVec2(x0, CenteredY(y, h, segH) + 6 * S())); // (Segmented lifts itself by 6)
+            if (Segmented(labels, &idx, right))
+                host.SetSetting(a, s.id, s.options[static_cast<size_t>(idx + 0.5f)].second);
+        }
+        ImGui::SetCursorPos(ImVec2(x0, y + h + 14 * S()));
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::PopID();
+    }
 }
 
 // The add-on store: free add-ons from the FragmentsVR repository, the ones you don't have
@@ -252,6 +311,7 @@ void DrawAddonsPage(Ui& ui, float width)
     bool first = true;
     for (const auto& a : host.List()) {
         ImGui::PushID(a->fileName.c_str());
+        const float rowLeft = ImGui::GetCursorPosX(), rowRight = rowLeft + ImGui::GetContentRegionAvail().x;
         AddonRow(
             a->name, a->fileName, first,
             [&] {
@@ -277,14 +337,55 @@ void DrawAddonsPage(Ui& ui, float width)
                     Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, a->description.c_str());
                 if (a->enabled && a->L && !a->note.empty())
                     Text(g_fonts.regular, g_fonts.base * 0.85f, col::Warn, a->note.c_str());
+                if (a->enabled && !a->settings.empty()) { // its settings open under the row
+                    ImGui::Dummy(ImVec2(0, 4 * S()));
+                    const bool open = g_openSettings.count(a->fileName) > 0;
+                    if (GhostButton(open ? "Hide settings" : "Settings", ImVec2(14, 5))) {
+                        if (open)
+                            g_openSettings.erase(a->fileName);
+                        else
+                            g_openSettings.insert(a->fileName);
+                    }
+                }
             },
             [&](float right, float top, float rowH) {
+                // Its notifications (only for add-ons that post them): a bell left of the switch, off by default.
+                if (ui.alerts && a->enabled && a->notifying) {
+                    const bool bell = ui.alerts->AddonOn(a->fileName);
+                    const float d = 44 * S();
+                    ImGui::SetCursorPos(ImVec2(right - 54 * S() - 14 * S() - d, CenteredY(top, rowH, d)));
+                    const ImVec2 p = ImGui::GetCursorScreenPos();
+                    if (ImGui::InvisibleButton("bell", ImVec2(d, d)))
+                        ui.alerts->SetAddonOn(a->fileName, !bell);
+                    const bool hovered = ImGui::IsItemHovered();
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    const ImVec2 c(p.x + d * 0.5f, p.y + d * 0.5f);
+                    // Off: an opaque fill (the row's color, lighter when hovered) so the slash can cut the bell.
+                    const float lift = hovered ? 0.07f : 0.0f;
+                    const ImVec4 under(col::Bg.x + (1 - col::Bg.x) * lift, col::Bg.y + (1 - col::Bg.y) * lift, col::Bg.z + (1 - col::Bg.z) * lift, 1); // (rows have no fill: the page's)
+                    dl->AddCircleFilled(c, d * 0.5f, bell ? U32(col::Accent, hovered ? 0.32f : 0.22f) : U32(under), 32);
+                    dl->AddCircle(c, d * 0.5f - 1, U32(bell ? col::Accent : col::Track), 32, std::max(1.5f, 1.5f * S()));
+                    const ImU32 ink = U32(bell ? col::Text : col::Dim);
+                    DrawBellIcon(dl, ImVec2(c.x, c.y + 1 * S()), 24 * S(), ink);
+                    if (!bell) { // a slash through it, with a gap cut into the bell on each side: off
+                        const ImVec2 s0(c.x - 12 * S(), c.y - 12 * S()), s1(c.x + 12 * S(), c.y + 12 * S());
+                        dl->AddLine(s0, s1, U32(under), 7.0f * S());
+                        dl->AddLine(s0, s1, ink, 2.4f * S());
+                    }
+                    if (hovered)
+                        Hint(bell ? "Notifications from this add-on are on: they go in the Notifications list (and may pop up). Click to turn them off."
+                                  : ("Notifications from this add-on are off. Click to turn them on: they'll go in the Notifications list, " + std::string(a->notifyGeneral ? "with the others." : "with its own tab.")).c_str());
+                }
                 ImGui::SetCursorPos(ImVec2(right - 54 * S(), CenteredY(top, rowH, 28 * S())));
                 bool on = a->enabled;
                 if (Switch("on", &on))
                     host.SetEnabled(*a, on);
             },
-            54 * S());
+            ui.alerts && a->enabled && a->notifying ? (54 + 14 + 44) * S() : 54 * S());
+        if (a->enabled && !a->settings.empty() && g_openSettings.count(a->fileName)) {
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 4 * S());
+            AddonSettings(host, *a, rowLeft + (kAddonIcon + 20) * S(), rowRight);
+        }
         ImGui::PopID();
         first = false;
     }

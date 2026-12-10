@@ -212,6 +212,8 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             a->notifySummary = { { "In Movie & Chill", 0.75f, 0, "label" }, { "12 here now", 0.9f, 0 }, { "Today", 0.75f, 0, "label" },
                 { "19 videos asked for, 4 didn't play", 0.8f, 0 }, { "3 invites and requests", 0.8f, 0 } };
             const int64_t t = static_cast<int64_t>(std::time(nullptr));
+            if (!std::getenv("FVR_SHOT_BELL_OFF")) // its bell on (the demo store isn't saved anywhere)
+                alertStore.SetAddonOn(a->fileName, true);
             alertStore.PostFromAddon(a->fileName, a->name, "video", true, "A video didn't play", "YouTube: Requested format is not available \xC2\xB7 Movie & Chill",
                 "youtube.com/watch?v=dQw4w9WgXcQ", "video:x", true, t - 120, false);
             alertStore.PostFromAddon(a->fileName, a->name, "invite", true, "Kestrel wants to join you", "you're in Movie & Chill", "", "ask:1", false, t - 400, false);

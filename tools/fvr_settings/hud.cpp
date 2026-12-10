@@ -916,7 +916,7 @@ static void DrawSoundboardIcon(ImDrawList* dl, ImVec2 c, float s, const ImVec4& 
 }
 
 // A bell, about `s` tall: a dome flaring into a rim, and the clapper under it.
-static void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
+void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
 {
     const float u = s / 24.0f;
     auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };

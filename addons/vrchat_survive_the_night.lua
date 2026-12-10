@@ -37,7 +37,7 @@ addon = {
     name = "Survive the Night",
     description = "Time until dawn or nightfall, the game's clock, and whether Uncanny is on you "
         .. "(with a notification in front of you when it turns to you).",
-    version = "1.15",
+    version = "1.14",
     requires = "vrchat",
 }
 
@@ -76,9 +76,7 @@ local state, state_at = nil, nil -- what Uncanny is doing (0 roam, 1 stalk, 2 in
 local STATE_FRESH = 10        -- seconds a state line counts for
 local STATES = { [0] = "Roaming", [2] = "Investigating", [3] = "Leaving" }
 
-if notify then -- (panels before 0.1.14 have no notifications: the rest still works there)
-    notify.kinds{ { id = "uncanny", label = "Uncanny is on you", popup = true } }
-end
+notify.kinds{ { id = "uncanny", label = "Uncanny is on you", popup = true } }
 local ON_YOU_AGAIN = 60       -- seconds off you before a new hunt gets its own notification
 local RECENT = 30             -- seconds: what says it's on you must be this new (not replayed from before)
 local on_you_since = nil      -- when it turned to you (nil: it isn't on you)
@@ -136,17 +134,6 @@ local function handle_log(message, time)
     local gone = message:match("^%[Behaviour%] OnPlayerLeft (.-) %(usr_")
     if gone then
         left_name, left_at = gone, time
-        return
-    end
-    -- The world's own "Start Day" / "Start Night" lines: the exact dawn and nightfall, logged by everyone (owner or
-    -- not) on every change (Dec 7-9 logs; 14:04:50 day -> 14:18:38 night = DAY_LENGTH). They win outright. Right
-    -- after joining it logs the phase you joined in (20:23:07, 12 s in), which isn't a change, so not then. Uncanny's
-    -- own lines below can be missing all session (2026-12-09 20:22: none at all, so the clock never synced).
-    local start = message:match("^Start (%a+)%s*$")
-    if start == "Day" or start == "Night" then
-        if not (joined_at and time - joined_at < JOIN_GRACE) then
-            day_at, held_at = (start == "Day") and time or time - DAY_LENGTH, nil
-        end
         return
     end
     if message:find("^%[GameManager%] Spawning treasure") then
@@ -269,7 +256,7 @@ function on_update()
     -- A notification when it turns to you (once per hunt).
     if on_you and not on_you_since then
         on_you_since = now
-        if notify and not (off_you_at and now - off_you_at < ON_YOU_AGAIN) then
+        if not (off_you_at and now - off_you_at < ON_YOU_AGAIN) then
             notify.post{ kind = "uncanny", tone = "problem", title = "Uncanny is on you",
                 body = on_you_doing .. " \u{B7} " .. game_clock(left) .. (night and " until dawn" or ""), key = "uncanny:" .. math.floor(now) }
         end

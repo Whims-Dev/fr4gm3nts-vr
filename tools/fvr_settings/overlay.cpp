@@ -242,6 +242,54 @@ static int TrackerRoleFromName(const std::string& names)
     return Ui::Unknown;
 }
 
+// Every connected headset, controller and tracker, for add-ons (fvr.devices()).
+static std::vector<addons::DeviceInfo> ReadDevices()
+{
+    std::vector<addons::DeviceInfo> out;
+    vr::IVRSystem* sys = vr::VRSystem();
+    if (!sys)
+        return out;
+    vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
+    sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount);
+    static const char* kRoles[Ui::RoleCount] = { "hips", "left_foot", "right_foot", "", "chest", "left_knee", "right_knee", "left_elbow",
+        "right_elbow", "left_shoulder", "right_shoulder" };
+    for (vr::TrackedDeviceIndex_t i = 0; i < vr::k_unMaxTrackedDeviceCount; ++i) {
+        if (!sys->IsTrackedDeviceConnected(i))
+            continue;
+        const vr::ETrackedDeviceClass cls = sys->GetTrackedDeviceClass(i);
+        if (cls != vr::TrackedDeviceClass_HMD && cls != vr::TrackedDeviceClass_Controller && cls != vr::TrackedDeviceClass_GenericTracker)
+            continue;
+        addons::DeviceInfo d;
+        vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+        auto str = [&](vr::ETrackedDeviceProperty prop) {
+            char s[128] = {};
+            sys->GetStringTrackedDeviceProperty(i, prop, s, sizeof(s), &err);
+            return std::string(s);
+        };
+        d.model = str(vr::Prop_ModelNumber_String);
+        d.id = str(vr::Prop_SerialNumber_String);
+        if (cls == vr::TrackedDeviceClass_HMD) {
+            d.kind = "headset";
+        } else if (cls == vr::TrackedDeviceClass_Controller) {
+            d.kind = "controller";
+            const vr::ETrackedControllerRole role = sys->GetControllerRoleForTrackedDeviceIndex(i);
+            d.role = role == vr::TrackedControllerRole_LeftHand ? "left" : role == vr::TrackedControllerRole_RightHand ? "right" : "";
+        } else {
+            d.kind = "tracker";
+            d.role = kRoles[TrackerRoleFromName(str(vr::Prop_ControllerType_String) + " " + d.id)];
+        }
+        if (sys->GetBoolTrackedDeviceProperty(i, vr::Prop_DeviceProvidesBatteryStatus_Bool, &err) && err == vr::TrackedProp_Success) {
+            const float level = sys->GetFloatTrackedDeviceProperty(i, vr::Prop_DeviceBatteryPercentage_Float, &err);
+            if (err == vr::TrackedProp_Success)
+                d.battery = std::clamp(level, 0.0f, 1.0f);
+            d.charging = sys->GetBoolTrackedDeviceProperty(i, vr::Prop_DeviceIsCharging_Bool);
+        }
+        d.tracking = poses[i].bPoseIsValid && poses[i].eTrackingResult == vr::TrackingResult_Running_OK;
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
 int RunOverlay()
 {
     g_cardFx = true;
@@ -287,6 +335,7 @@ int RunOverlay()
     // Add-ons and their wrist display: a small overlay on the left controller, like a watch.
     addons::Host addonHost;
     addonHost.SetLogger([](const std::string& line) { Log("%s", line.c_str()); });
+    addonHost.SetDevices(ReadDevices); // fvr.devices()
     addonHost.Start(ExeDir() / "addons");
     ui.addons = &addonHost;
     ui.wrist = LoadWrist(addonHost.Folder());

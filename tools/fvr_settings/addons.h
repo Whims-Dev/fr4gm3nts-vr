@@ -100,6 +100,28 @@ struct LogSource
 
 // Notifications from add-ons (notify.*, see addons/README.md): the kinds an add-on posts (each gets a
 // "pop up in front of me" switch on the Notifications page), and one posted notification.
+// A SteamVR device, as fvr.devices() gives it to add-ons.
+struct DeviceInfo
+{
+    std::string kind;   // "headset", "controller", "tracker"
+    std::string role;   // controllers "left" / "right"; trackers "hips", "chest", "left_foot", "left_knee", ... ("" unknown)
+    std::string model;  // e.g. "SlimeVR Tracker", "Meta Quest Pro"
+    std::string id;     // its serial (stable across restarts: tells trackers apart)
+    float battery = -1; // 0..1, -1 = doesn't report one
+    bool charging = false;
+    bool tracking = false; // its position is good right now
+};
+
+// One of an add-on's settings (settings.define), shown on its row on the Add-ons page. Values are
+// kept encoded: "b1" / "b0" (true / false), "n<number>", "s<text>".
+struct AddonSetting
+{
+    std::string id, label, detail;
+    bool toggle = false; // a switch; else a row of choices
+    std::vector<std::pair<std::string, std::string>> options; // choices: label, encoded value
+    std::string def, value;
+};
+
 struct NotifyKind
 {
     std::string id, label;
@@ -145,7 +167,9 @@ struct Addon
     std::vector<NotifyKind> notifyKinds;
     std::vector<HudLine> notifySummary;
     bool notifying = false; // it used notify.kinds or notify.post: it gets a tab
+    bool notifyGeneral = false; // addon.notifications = "general": its posts go in the general list, no tab of its own
     bool busy = false;
+    std::vector<AddonSetting> settings; // settings.define
     std::deque<double> postTimes;
     bool postLimited = false; // (logged once)
 };
@@ -157,6 +181,8 @@ public:
     ~Host();
 
     void SetLogger(std::function<void(const std::string&)> log) { m_log = std::move(log); }
+    // Where fvr.devices() gets SteamVR's devices (the overlay sets it; elsewhere add-ons get an empty list).
+    void SetDevices(std::function<std::vector<DeviceInfo>()> read) { m_readDevices = std::move(read); }
     // Every VRChat log line as it's read (the panel's own features use them too, like the
     // join/leave feed). At startup the current log's earlier lines arrive first.
     // Finds the folder, installs the bundled examples (once each) from `bundled`, loads all.
@@ -189,6 +215,9 @@ public:
     };
     SlotPanel PanelAt(int slot); // the panel in that slot, if any
 
+    // The user changed one of an add-on's settings (encoded value, see AddonSetting): saved,
+    // and the add-on is told (on_setting(id, value)).
+    void SetSetting(Addon& a, const std::string& id, const std::string& value);
     // Notifications posted since the last call (notify.post), oldest first.
     std::vector<NotifyPost> TakePosts();
     // Some running add-on says you're busy (notify.busy): its name, else "".
@@ -238,6 +267,14 @@ private:
     uint64_t m_hudVersion = 1;
     std::vector<std::string> m_processes; // lower-case exe names running now (fvr.process_running), refreshed every 2 s
     uint64_t m_processesAt = 0;           // GetTickCount64 of that
+    // Add-on settings as saved (addon_settings.ini in the folder): file -> id -> encoded value.
+    std::map<std::string, std::map<std::string, std::string>> m_savedSettings;
+    bool m_settingsLoaded = false;
+    void LoadSettings();
+    void SaveSettings() const;
+    std::function<std::vector<DeviceInfo>()> m_readDevices;
+    std::vector<DeviceInfo> m_devices;    // fvr.devices(), refreshed at most every 2 s
+    uint64_t m_devicesAt = 0;
     uint64_t m_lastLaunch = 0;            // ... and of the last fvr.launch_steam
     uint64_t m_panelCounter = 0; // orders panels by when they were opened
     std::vector<std::pair<Addon*, std::string>> m_evicted; // panels pushed out by newer ones: their add-ons are told in Update
