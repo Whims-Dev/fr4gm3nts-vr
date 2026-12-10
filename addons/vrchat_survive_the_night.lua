@@ -28,13 +28,16 @@
 -- had gone to Sprinki while stalking, then investigated, and the watch still said "after Sprinki").
 -- (Other monsters aren't shown: Lanky only shows in the log when he grabs someone, so it can't be
 -- told reliably whether he's out. Removed in 1.6 at the user's request.)
+-- From 1.14 it also posts a notification (notify.post) when Uncanny turns to you: it pops up in front of you
+-- (the panel's Notifications page has the switch). Once per hunt: not again until it's been off you for a minute.
 -- (The flare timer was removed in 1.8 at the user's request: firing isn't logged, so it was an
 -- estimate from picking up and letting go of the gun, and putting it away unfired started one.)
 
 addon = {
     name = "Survive the Night",
-    description = "Time until dawn or nightfall, the game's clock, and whether Uncanny is on you.",
-    version = "1.13",
+    description = "Time until dawn or nightfall, the game's clock, and whether Uncanny is on you "
+        .. "(with a notification in front of you when it turns to you).",
+    version = "1.15",
     requires = "vrchat",
 }
 
@@ -73,6 +76,14 @@ local state, state_at = nil, nil -- what Uncanny is doing (0 roam, 1 stalk, 2 in
 local STATE_FRESH = 10        -- seconds a state line counts for
 local STATES = { [0] = "Roaming", [2] = "Investigating", [3] = "Leaving" }
 
+if notify then -- (panels before 0.1.14 have no notifications: the rest still works there)
+    notify.kinds{ { id = "uncanny", label = "Uncanny is on you", popup = true } }
+end
+local ON_YOU_AGAIN = 60       -- seconds off you before a new hunt gets its own notification
+local RECENT = 30             -- seconds: what says it's on you must be this new (not replayed from before)
+local on_you_since = nil      -- when it turned to you (nil: it isn't on you)
+local off_you_at = nil        -- when it last stopped being on you
+
 local MOVES = { ["SEEK COVER"] = "hiding", LURK = "lurking", APPROACH = "coming at you", RETREAT = "backing off",
     STAND = "standing still", ROAM = "roaming", STALK = "stalking you", INVESTIGATE = "investigating", LEAVE = "leaving" }
 
@@ -90,6 +101,7 @@ local function reset()
     guess_at = DAY_START
     owner, owner_at, move, move_at = nil, nil, nil, nil
     state, state_at = nil, nil
+    on_you_since, off_you_at = nil, nil
     hud.clear()
 end
 
@@ -124,6 +136,17 @@ local function handle_log(message, time)
     local gone = message:match("^%[Behaviour%] OnPlayerLeft (.-) %(usr_")
     if gone then
         left_name, left_at = gone, time
+        return
+    end
+    -- The world's own "Start Day" / "Start Night" lines: the exact dawn and nightfall, logged by everyone (owner or
+    -- not) on every change (Dec 7-9 logs; 14:04:50 day -> 14:18:38 night = DAY_LENGTH). They win outright. Right
+    -- after joining it logs the phase you joined in (20:23:07, 12 s in), which isn't a change, so not then. Uncanny's
+    -- own lines below can be missing all session (2026-12-09 20:22: none at all, so the clock never synced).
+    local start = message:match("^Start (%a+)%s*$")
+    if start == "Day" or start == "Night" then
+        if not (joined_at and time - joined_at < JOIN_GRACE) then
+            day_at, held_at = (start == "Day") and time or time - DAY_LENGTH, nil
+        end
         return
     end
     if message:find("^%[GameManager%] Spawning treasure") then
@@ -228,6 +251,7 @@ function on_update()
     -- Uncanny: on you (and what it's doing), who it's after, or what it's doing instead. Goes by its state when
     -- the sync lines are coming; without them, by an owner change this night (as before 1.13).
     local fresh = state and now - state_at < STATE_FRESH
+    local on_you, on_you_doing = false, nil
     if night and fresh and state ~= 1 then
         local doing = STATES[state] or "Around"
         lines[#lines + 1] = { text = "Uncanny is " .. doing:lower(), style = "stats", size = 0.8, color = PINK, chips = { "Uncanny is|" .. doing } }
@@ -235,10 +259,22 @@ function on_update()
         local mine = owner == "you" or owner == me
         if mine then
             local doing = move and (move:sub(1, 1):upper() .. move:sub(2)) or "Hunting you"
+            on_you = (fresh and now - state_at < RECENT) or (owner_at and now - owner_at < RECENT) or (move_at and now - move_at < RECENT)
+            on_you_doing = doing
             lines[#lines + 1] = { text = "Uncanny is on you: " .. doing, style = "stats", size = 0.8, color = PINK, chips = { "Uncanny is on you|" .. doing } }
         else
             lines[#lines + 1] = { text = "Uncanny is after " .. owner, style = "stats", size = 0.8, color = PERI, chips = { "Uncanny is after|" .. owner } }
         end
+    end
+    -- A notification when it turns to you (once per hunt).
+    if on_you and not on_you_since then
+        on_you_since = now
+        if notify and not (off_you_at and now - off_you_at < ON_YOU_AGAIN) then
+            notify.post{ kind = "uncanny", tone = "problem", title = "Uncanny is on you",
+                body = on_you_doing .. " \u{B7} " .. game_clock(left) .. (night and " until dawn" or ""), key = "uncanny:" .. math.floor(now) }
+        end
+    elseif not on_you and on_you_since then
+        on_you_since, off_you_at = nil, now
     end
     -- Still guessing: let the clock be lined up with the one in the world.
     if not day_at then
