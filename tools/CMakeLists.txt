@@ -30,6 +30,7 @@ set(FVR_SETTINGS_SOURCES # see fvr_settings/panel.h for what each file holds
     fvr_settings/files.cpp
     fvr_settings/keys.cpp
     fvr_settings/thumbs.cpp
+fvr_settings/discord_voice.cpp
     fvr_settings/youtube.cpp
     fvr_settings/page_playspace.cpp
     fvr_settings/page_watch.cpp

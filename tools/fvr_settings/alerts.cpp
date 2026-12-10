@@ -6,6 +6,8 @@
 #include <iphlpapi.h>
 #include <windows.h>
 
+#include <winsqlite/winsqlite3.h> // (Windows' own SQLite: reading the notification database)
+#pragma comment(lib, "winsqlite3.lib")
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.ApplicationModel.h>
@@ -13,6 +15,11 @@
 #include <winrt/Windows.UI.Notifications.Management.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string_view>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -88,6 +95,46 @@ std::string UdpPortOwner(unsigned short port)
 
 } // namespace
 
+std::string ImageLink(const std::string& text, size_t* at, size_t* length)
+{
+    for (size_t from = 0;;) {
+        const size_t s = text.find("https://", from);
+        if (s == std::string::npos)
+            return {};
+        size_t e = s;
+        while (e < text.size() && static_cast<unsigned char>(text[e]) > 32 && std::string_view("<>\"'`|").find(text[e]) == std::string_view::npos)
+            ++e;
+        while (e > s + 8 && std::string_view(").,!?:;]").find(text[e - 1]) != std::string_view::npos)
+            --e;
+        from = e;
+        std::string url = text.substr(s, e - s);
+        std::string low = url;
+        for (char& c : low)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const size_t hostEnd = low.find_first_of("/?#", 8);
+        const std::string host = low.substr(8, hostEnd == std::string::npos ? std::string::npos : hostEnd - 8);
+        std::string path = hostEnd == std::string::npos ? std::string() : low.substr(hostEnd);
+        path = path.substr(0, path.find_first_of("?#"));
+        auto ends = [&](const char* x) { const size_t n = std::strlen(x); return path.size() >= n && path.compare(path.size() - n, n, x) == 0; };
+        const bool picture = ends(".png") || ends(".jpg") || ends(".jpeg") || ends(".gif") || ends(".webp") || ends(".bmp");
+        const bool video = ends(".mp4") || ends(".mov") || ends(".webm") || ends(".mkv") || ends(".mp3") || ends(".ogg") || ends(".wav");
+        const bool discord = (host == "cdn.discordapp.com" || host == "media.discordapp.net") && path.rfind("/attachments/", 0) == 0;
+        // A GIF site's page (Discord's GIF picker sends these: KLIPY now, Tenor before): thumbs reads the page's
+        // og:image to get the GIF itself.
+        const bool gifPage = ((host == "tenor.com" || host == "www.tenor.com") && path.rfind("/view/", 0) == 0) ||
+                             ((host == "giphy.com" || host == "www.giphy.com") && path.rfind("/gifs/", 0) == 0) ||
+                             ((host == "klipy.com" || host == "www.klipy.com") &&
+                                 (path.rfind("/gifs/", 0) == 0 || path.rfind("/clips/", 0) == 0 || path.rfind("/stickers/", 0) == 0));
+        if (url.size() < 2000 && (picture || gifPage || (discord && !video))) {
+            if (at)
+                *at = s;
+            if (length)
+                *length = e - s;
+            return url;
+        }
+    }
+}
+
 std::string Ago(int64_t time, int64_t now)
 {
     const int64_t d = std::max<int64_t>(0, now - time);
@@ -128,6 +175,8 @@ void Store::Start(const std::filesystem::path& folder)
             m_settings.apps = v != "0";
         else if (k == "eyes")
             m_settings.eyes = v != "0";
+        else if (k == "voice_in_view")
+            m_settings.voiceInView = v != "0";
         else if (k == "eyes_follow")
             m_settings.eyesFollow = v != "0";
         else if (k == "quiet_busy")
@@ -175,6 +224,7 @@ void Store::Save() const
     f << "quiet_busy=" << (m_settings.quietBusy ? 1 : 0) << "\n";
     f << "eyes=" << (m_settings.eyes ? 1 : 0) << "\n";
     f << "eyes_follow=" << (m_settings.eyesFollow ? 1 : 0) << "\n";
+    f << "voice_in_view=" << (m_settings.voiceInView ? 1 : 0) << "\n";
     for (const auto& [k, on] : m_settings.addonOn)
         f << "addon=" << (on ? 1 : 0) << "\t" << k << "\n";
     for (const auto& [k, on] : m_settings.kindPopup)
@@ -367,6 +417,8 @@ uint64_t Store::Merge(Alert a)
             merged.history = merged.history && a.history;
             merged.body = a.body;
             merged.detail = a.detail;
+            if (!a.icon.empty())
+                merged.icon = a.icon;
             m_list.erase(it);
             m_list.push_front(std::move(merged));
             return m_list.front().id;
@@ -419,6 +471,62 @@ bool Store::Update()
     return false;
 }
 
+// The picture a toast shows in place of its app's logo (Discord: the sender's avatar, a file it writes to %TEMP%
+// and reuses for that sender). The listener API only gives the text, so it's read from Windows' own notification
+// database: read-only (Windows' SQLite, winsqlite3), one row by the toast's id, nothing written. A local file only
+// (not an app package's ms-appx: picture). Empty when there's none. 2026-12-09: "the newest %TEMP% file before the
+// toast" only worked for a sender's first message.
+static std::string ToastLogo(uint32_t id)
+{
+    static bool failedOnce = false;
+    wchar_t local[MAX_PATH]{};
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH))
+        return {};
+    const std::u8string dbPath = (std::filesystem::path(local) / L"Microsoft" / L"Windows" / L"Notifications" / L"wpndatabase.db").u8string();
+    sqlite3* db = nullptr;
+    std::string payload;
+    int rc = sqlite3_open_v2(reinterpret_cast<const char*>(dbPath.c_str()), &db, SQLITE_OPEN_READONLY, nullptr);
+    if (rc == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 200);
+        sqlite3_stmt* st = nullptr;
+        rc = sqlite3_prepare_v2(db, "SELECT Payload FROM Notification WHERE Id = ?", -1, &st, nullptr);
+        if (rc == SQLITE_OK) {
+            sqlite3_bind_int64(st, 1, id);
+            rc = sqlite3_step(st);
+            if (rc == SQLITE_ROW)
+                payload.assign(static_cast<const char*>(sqlite3_column_blob(st, 0)), static_cast<size_t>(sqlite3_column_bytes(st, 0)));
+            sqlite3_finalize(st);
+        }
+    }
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE && !failedOnce) {
+        failedOnce = true;
+        panel::Log("alerts: Windows: can't read the notification database (%d), so no avatars", rc);
+    }
+    if (db)
+        sqlite3_close(db);
+    const size_t logo = payload.find("appLogoOverride");
+    if (logo == std::string::npos)
+        return {};
+    // The <image ...> element around it, and its src="..."
+    const size_t open = payload.rfind('<', logo), close = payload.find('>', logo);
+    if (open == std::string::npos || close == std::string::npos)
+        return {};
+    const std::string tag = payload.substr(open, close - open);
+    const size_t s = tag.find("src=\"");
+    if (s == std::string::npos)
+        return {};
+    std::string src = tag.substr(s + 5, tag.find('"', s + 5) - (s + 5));
+    if (src.rfind("file:///", 0) == 0)
+        src = src.substr(8);
+    if (src.size() < 4 || src[1] != ':' || src.find("&amp;") != std::string::npos) // a plain local path only
+        return {};
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::path(net::Widen(src));
+    if (!std::filesystem::is_regular_file(p, ec) || std::filesystem::file_size(p, ec) > 4u * 1024 * 1024)
+        return {};
+    return src;
+}
+
 // ---- Windows: the notification listener, polled once a second.
 void Store::StartWindows()
 {
@@ -445,7 +553,7 @@ void Store::StartWindows()
             while (m_windowsRun) {
                 try {
                     std::set<uint32_t> now;
-                    int added = 0;
+                    int added = 0, pictures = 0;
                     for (const UserNotification& n : listener.GetNotificationsAsync(NotificationKinds::Toast).get()) {
                         now.insert(n.Id());
                         if (seen.count(n.Id()))
@@ -470,6 +578,8 @@ void Store::StartWindows()
                             }
                         }
                         a.time = static_cast<int64_t>(winrt::clock::to_time_t(n.CreationTime()));
+                        a.icon = ToastLogo(n.Id()); // (Discord: the sender's avatar)
+                        pictures += !a.icon.empty();
                         a.key = "w\x1f" + a.app + "\x1f" + a.title + "\x1f" + a.body;
                         if (a.title.empty() && a.body.empty())
                             continue;
@@ -477,7 +587,7 @@ void Store::StartWindows()
                         ++added;
                     }
                     if (first)
-                        panel::Log("alerts: Windows: %d already in the notification center", added);
+                        panel::Log("alerts: Windows: %d already in the notification center (%d with their own picture)", added, pictures);
                     seen.swap(now);
                     first = false;
                     failures = 0;
@@ -613,6 +723,12 @@ void Store::Demo()
     add(Source::Windows, "OBS Studio", "Replay saved", "Replay 2026-12-09 16-41-07.mp4", 12 * 60, false);
     add(Source::Apps, "VRCX", "Kestrel sent you an invite", "to Movie & Chill", 9 * 60, false);
     add(Source::Windows, "Discord", "Sprinki", "are you still in survive the night? we're about to start another round", 3 * 60, false, 3);
+    if (const char* b = std::getenv("FVR_SHOT_ALERT_BODY")) // screenshots: the newest one says this (a picture link...)
+        add(Source::Windows, "Discord", "Sprinki", b, 20, false);
+    if (const char* icon = std::getenv("FVR_SHOT_ALERT_ICON")) // screenshots: Discord ones get this picture as the avatar
+        for (Alert& a : m_list)
+            if (a.app == "Discord")
+                a.icon = icon;
     m_settings.mutedUntil["Slack"] = now + 37 * 60;
     SetState(Source::Windows, SourceState::Ok, "Allowed");
     SetState(Source::Apps, SourceState::Ok, "Listening");

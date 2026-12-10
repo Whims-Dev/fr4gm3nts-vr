@@ -222,7 +222,7 @@ ImTextureID ThumbTexture(const std::string& url, const media::Picture** picture)
 {
     if (picture)
         *picture = nullptr;
-    struct Tex { std::shared_ptr<const media::Picture> pic; ComPtr<ID3D11ShaderResourceView> srv; double used = 0; };
+    struct Tex { std::shared_ptr<const media::Picture> pic; ComPtr<ID3D11ShaderResourceView> srv; double used = 0; int frame = -1; };
     static std::map<std::string, Tex> cache;
     const double now = media::SteadyNow();
     const std::shared_ptr<const media::Picture> pic = thumbs::Get(url);
@@ -231,13 +231,45 @@ ImTextureID ThumbTexture(const std::string& url, const media::Picture** picture)
     Tex& t = cache[url];
     if (t.pic != pic) {
         t.pic = pic;
-        t.srv = MakeTexture(g_thumbDevice.Get(), pic->width, pic->height, pic->pixels);
+        t.frame = -1;
+        if (pic->frames.empty()) {
+            t.srv = MakeTexture(g_thumbDevice.Get(), pic->width, pic->height, pic->pixels);
+        } else { // animated: one texture, its pixels swapped as the frames go by
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = pic->width;
+            td.Height = pic->height;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{ pic->frames[0].data(), static_cast<UINT>(pic->width * 4), 0 };
+            ComPtr<ID3D11Texture2D> tex;
+            t.srv = nullptr;
+            if (SUCCEEDED(g_thumbDevice->CreateTexture2D(&td, &init, tex.GetAddressOf())))
+                g_thumbDevice->CreateShaderResourceView(tex.Get(), nullptr, t.srv.GetAddressOf());
+            t.frame = 0;
+        }
+    }
+    if (!pic->frames.empty() && pic->totalMs > 0 && t.srv) { // which frame now (looping), put in if it changed
+        int at = static_cast<int>(std::fmod(now * 1000.0, static_cast<double>(pic->totalMs))), f = 0;
+        while (f + 1 < static_cast<int>(pic->delaysMs.size()) && at >= pic->delaysMs[f])
+            at -= pic->delaysMs[f++];
+        if (f != t.frame) {
+            t.frame = f;
+            ComPtr<ID3D11Resource> res;
+            ComPtr<ID3D11DeviceContext> ctx;
+            t.srv->GetResource(res.GetAddressOf());
+            g_thumbDevice->GetImmediateContext(ctx.GetAddressOf());
+            ctx->UpdateSubresource(res.Get(), 0, nullptr, pic->frames[f].data(), static_cast<UINT>(pic->width * 4), 0);
+        }
     }
     t.used = now;
     if (picture)
         *picture = pic.get();
     for (auto it = cache.begin(); it != cache.end();)
-        it = now - it->second.used > (it->first.rfind("big:", 0) == 0 ? 10.0 : 30.0) ? cache.erase(it) : std::next(it);
+        it = now - it->second.used > (it->first.rfind("big:", 0) == 0 ? 10.0 : it->first.rfind("web:", 0) == 0 ? 60.0 : 30.0) ? cache.erase(it) : std::next(it);
     return t.srv ? reinterpret_cast<ImTextureID>(t.srv.Get()) : 0;
 }
 

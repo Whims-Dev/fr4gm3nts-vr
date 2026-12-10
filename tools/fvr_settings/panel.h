@@ -19,6 +19,7 @@
 #include <imgui_impl_win32.h>
 
 #include "addons.h"
+#include "discord_voice.h"
 #include "lyrics.h"
 #include "media.h"
 #include "perf.h"
@@ -100,22 +101,27 @@ constexpr int kPanelSlots = addons::Host::kPanelSlots;
 // kCardSound is the soundboard, kCardFiles the Files card, kCardKeyboard the keyboard, kCardPhoto a
 // photo opened from the Files card's picture grid (added last: wrist.ini keys are card<index>_...).
 enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound = 2 + kPanelSlots, kCardFiles = 3 + kPanelSlots, kCardKeyboard = 4 + kPanelSlots,
-    kCardPhoto = 5 + kPanelSlots, kCardPopup = 6 + kPanelSlots, kCardAlerts = 7 + kPanelSlots, kCardCount = 8 + kPanelSlots };
+    kCardPhoto = 5 + kPanelSlots, kCardPopup = 6 + kPanelSlots, kCardAlerts = 7 + kPanelSlots, kCardVoice = 8 + kPanelSlots, kCardTalk = 9 + kPanelSlots, kCardCount = 10 + kPanelSlots };
 // kCardPopup: a notification popping up in front of you (a chip that opens into a card);
-// kCardAlerts: the notification list (the watch's bell).
+// kCardAlerts: the notification list (the watch's bell). kCardVoice: the Discord voice channel (discord_voice.h; the
+// watch's headset button, there while you're in a voice channel). kCardTalk: who's talking in Discord, a list down
+// the left of your view (head-locked; Ui::talk), when the "in view" setting is on.
 // Each card's texture size: all kStatsWidth x kStatsHeight, but the Files card, twice that each way
 // (an Explorer with a side pane and columns; it only floats, never on the wrist).
 // The keyboard is as wide as the Files card and as tall as its keys need.
 // The photo card is as big as the Files card.
-constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : k == kCardPopup ? 1000 : k == kCardAlerts ? 1000 : kStatsWidth; }
-constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 380 : k == kCardAlerts ? 860 : kStatsHeight; }
+constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : k == kCardPopup ? 1000 : k == kCardAlerts ? 1000 : k == kCardVoice ? 600 : k == kCardTalk ? 400 : kStatsWidth; }
+constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 380 : k == kCardAlerts ? 860 : k == kCardVoice ? 900 : k == kCardTalk ? 600 : kStatsHeight; }
 // Cards that only float in front of you (never on the wrist) and show even with the watch off.
-constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts; }
+constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts || k == kCardVoice || k == kCardTalk; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
 // The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
-// 5 the Now playing card's button, 6 mic mute, 7 the soundboard card, 8 notifications. The Now playing card uses the
+// 5 the Now playing card's button, 6 mic mute, 7 the soundboard card, 8 notifications, 9 Discord voice. The Now playing card uses the
 // same numbers for its own.
-enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchButtons = 9 };
+enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchVoice = 9, kWatchButtons = 10 };
+// The voice card's (CardView::media): your mute and deafen in Discord, and Connect (when Discord isn't signed in).
+// kVoiceClose: its header's x, picked by the eyes (the pointer uses CardView::buttons[1]).
+enum { kVoiceMute = 0, kVoiceDeaf = 1, kVoiceConnect = 2, kVoiceTargets = 3, kVoiceClose = 3 };
 // The soundboard card's pointer targets (CardView::media): 0-7 pads, then stop, the volume bar,
 // the "Hear it too" switch, the Edit / Done pill (removing sounds) and the playing sound's
 // progress bar (drag along it to move through the sound). With more than one page, pad 7 is split:
@@ -133,10 +139,11 @@ enum { kListTabs = 0, kListClear = 3, kListUnmute = 4, kListPopup = 5, kListHide
 constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make way for the next
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
-constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 520.0f, 20.0f };
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f, 100.0f, 100.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 520.0f, 20.0f, 20.0f, 20.0f };
 constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
-    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts" };
+    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts", "fragmentsvr.voicecard", "fragmentsvr.talking" };
+constexpr double kTalkGray = 2.0, kTalkFade = 0.6; // the talking list: gray this long after someone stops, then fades out
 constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
@@ -293,6 +300,23 @@ struct Ui
     const SystemSnapshot* sys = nullptr; // set each frame from the driver link
     addons::Host* addons = nullptr;      // add-on scripts (null where they don't run)
     alerts::Store* alerts = nullptr;     // notifications (alerts.h; null where they don't run)
+    discord::Client* discord = nullptr;  // Discord voice (discord_voice.h; null where it doesn't run)
+    discord::Voice voice;                // its latest state, copied when it changes (the screenshot sets a made-up one)
+    // Who's talking, for the list in view (kCardTalk): lit while they talk, gray once they stop, gone kTalkGray +
+    // kTalkFade seconds later. Kept by RunOverlay from `voice` (you aren't listed).
+    struct TalkRow
+    {
+        std::string id, name, avatarUrl;
+        bool speaking = false;
+        double stoppedAt = 0; // media::SteadyNow() when they stopped
+    };
+    std::vector<TalkRow> talk;
+    float talkLook = 0; // 0..1: how far a look at the list has got to opening the Voice card (its chip fills)
+    // Eye tracking: the headset has sent where your eyes are in the last 30 s (a Quest Pro with it turned on). Without
+    // it the eye-only things are gone: their options on the Notifications page, the talking list in view (2026-12-10,
+    // user). voiceInView: that list's setting and eyes both (the watch's headset button shows otherwise).
+    bool eyesAvailable = false;
+    bool voiceInView = false;
     ImDrawList* hudList = nullptr;       // this frame's wrist display (see DrawHudWindow)
     WristSettings wrist;
     uint64_t wristVersion = 1;           // bumped on every change: re-place and redraw
@@ -364,7 +388,8 @@ struct Ui
         double phaseAt = 0; // media::SteadyNow() when this phase began
         float ring = 1;
         int more = 0;
-        bool opened = false; // it became the card (Leaving: shrink from the card, not the chip)
+        bool opened = false; // it's the card now (Leaving: shrink from the card, not the chip)
+        bool folded = false; // eye mode: the card folded back into the chip when you looked away (Chip: shrink from the card)
         bool eyes = false;   // eye mode: placed at the left edge, opened by looking, pressed by look + trigger
     } popup;
     int alertsTab = 0; // the notification list card's tab: 0 all, 1 Windows, 2 apps
@@ -619,7 +644,7 @@ extern ImTextureID g_iconSoundboard, g_iconControllers, g_iconAddons; // render.
 // The media card's cover: a texture for `art` in ui.texArt (null clears it).
 void SetMediaArt(ID3D11Device* device, Ui& ui, const std::shared_ptr<const media::Art>& art);
 // A web picture (thumbs.h) as a texture, 0 until it has arrived.
-ImTextureID ThumbTexture(const std::string& url, const media::Picture** picture = nullptr); // picture: its size
+ImTextureID ThumbTexture(const std::string& url, const media::Picture** picture = nullptr); // picture: its size (frames: animated, plays itself)
 // Tiled images (halftone, static): ImGui's DX11 backend clamps textures, so a draw callback
 // switches to a wrapping sampler for just those quads. TilingReady() is false until RenderTo
 // has run once (then DrawTiled draws nothing rather than a stretched streak).

@@ -37,6 +37,7 @@ struct Alert
     bool history = false;      // was already there when we started looking: never pops up
     bool quiet = false;        // its kind is set to list only: never pops up
     std::string addonFile, kind; // add-ons: which one ("vrchat_notify.lua") and the kind it posted
+    std::string icon;          // a picture for its tile (UTF-8 path): the sender's avatar (Discord); empty: the letter
 };
 
 // How a source is doing, for the tab.
@@ -54,6 +55,7 @@ struct Settings
     bool popup = true;     // new ones pop up in front of you (in VR)
     bool quietBusy = true; // pop-ups wait while an add-on says you're busy (notify.busy)
     bool eyes = true;      // eye tracking: pop-ups wait at the top left, open with a look, buttons by look + trigger
+    bool voiceInView = false; // Discord voice: who's talking shows at the top right of your view (else only the watch's Voice card)
     bool eyesFollow = true; // with eyes: the pop-up stays at the top left of your view as you turn (head-locked)
     std::map<std::string, bool> addonOn;   // add-on file -> its notifications are wanted (the bell on the Add-ons page; default off)
     std::map<std::string, bool> kindPopup; // "<add-on file>/<kind>" -> pops up (set on the page; else the add-on's default)
@@ -128,5 +130,10 @@ private:
 
 // "now", "4 min", "1 h", "yesterday", "3 Dec"
 std::string Ago(int64_t time, int64_t now);
+// The first link to a picture in `text` ("https://..." ending .png .jpg .jpeg .gif .webp .bmp, a Discord
+// attachment that isn't a video, or a Tenor / Giphy / KLIPY GIF page), with where it sits in `text` (at, length);
+// empty when there's none.
+// The pop-up shows it as the picture once you open it.
+std::string ImageLink(const std::string& text, size_t* at = nullptr, size_t* length = nullptr);
 
 } // namespace alerts

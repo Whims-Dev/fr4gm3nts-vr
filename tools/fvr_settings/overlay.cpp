@@ -290,11 +290,26 @@ static std::vector<addons::DeviceInfo> ReadDevices()
     return out;
 }
 
-// Eye mode with "Follow my head": where the pop-up sits relative to the headset (0.55 m left, 0.06 m up,
-// 0.85 m ahead: the same spot it gets in the room, ~33 degrees out at the top left), turned to face the eyes.
-static vr::HmdMatrix34_t EyePopupOffset()
+// Eye mode: where the pop-up waits, from the headset: centred 23 degrees left (1 m out) and 0.06 m up, 0.35 m
+// wide. The opened card (956 of 1000 px) then spans ~13.5-32.5 degrees and the chip (the middle 600 px) ~17-29.
+// The Quest Pro shows both eyes only out to ~40.7 degrees (left eye tan 1.40 / 0.86) and is only sharp well inside
+// that. History (2026-12-09, user): 0.5 m at 33 degrees was half off screen; 0.375 m at 29 degrees still went
+// off screen when it opened and the chip was barely visible, tucked in the corner; keep it out of the middle third.
+constexpr float kEyePopSide = -0.391f, kEyePopUp = 0.06f, kEyePopAhead = 0.921f, kEyePopWidth = 0.35f;
+
+// Who's talking in Discord (kCardTalk): the top right of your view (the eye-mode pop-up has the top left), riding the
+// headset. Its right edge (the chip, the rows hug it) ~27 degrees right of the middle (0.47 m at 0.92 m; both eyes
+// see to ~40.7 degrees); rows start ~6 degrees above eye level. History (2026-12-10, user): -0.34 m on the left was
+// too close to the middle; +0.44 (edge at ~30 degrees) put the chip too far into the corner.
+constexpr float kTalkSide = 0.37f, kTalkUp = -0.05f, kTalkAhead = 0.92f, kTalkWidth = 0.2f;
+// Looking at that list for a second turns it into the Voice card in the same spot (smaller than the one the watch
+// opens: ~13 to ~27 degrees right, ~9 above to ~15 below eye level); looking away 1.2 s turns it back.
+constexpr float kVoiceLookSide = 0.35f, kVoiceLookUp = -0.05f, kVoiceLookWidth = 0.26f;
+
+// A spot riding the headset (side, up, ahead in meters), turned to face the eyes.
+static vr::HmdMatrix34_t HeadOffset(float side, float up, float ahead)
 {
-    const float p[3] = { -0.55f, 0.06f, -0.85f };
+    const float p[3] = { side, up, -ahead };
     float z[3] = { -p[0], -p[1], -p[2] };
     const float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
     for (float& v : z)
@@ -311,6 +326,12 @@ static vr::HmdMatrix34_t EyePopupOffset()
         m.m[r][3] = p[r];
     }
     return m;
+}
+
+// Eye mode with "Follow my head": the pop-up's spot above.
+static vr::HmdMatrix34_t EyePopupOffset()
+{
+    return HeadOffset(kEyePopSide, kEyePopUp, kEyePopAhead);
 }
 
 int RunOverlay()
@@ -366,6 +387,9 @@ int RunOverlay()
     alerts::Store alertStore;
     alertStore.Start(addonHost.Folder());
     ui.alerts = &alertStore;
+    discord::Client discordVoice; // (idle until a Discord app is set up: see discord_voice.h)
+    discordVoice.Start();
+    ui.discord = &discordVoice;
     // Play space tools (space drag, gravity, floor, saved spots) and the body-tracking view.
     playspace::Engine playEngine;
     // While Space drag / rotate moves the room, the loop runs ~250 times a second (not ~64), so
@@ -464,7 +488,7 @@ int RunOverlay()
     } cardRt[kCardCount];
     for (int k = 0; k < kCardCount; ++k) {
         cardRt[k].texture.Create(device.Get(), CardW(k), CardH(k));
-        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : k == kCardPopup ? "FragmentsVR notification" : k == kCardAlerts ? "FragmentsVR notifications" : "FragmentsVR people", &cardRt[k].overlay);
+        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : k == kCardPopup ? "FragmentsVR notification" : k == kCardAlerts ? "FragmentsVR notifications" : k == kCardVoice ? "FragmentsVR voice" : k == kCardTalk ? "FragmentsVR talking" : "FragmentsVR people", &cardRt[k].overlay);
     }
     perf::Probe probe;
     uint64_t filesSeen = 0; // the Files card's content, as last drawn
@@ -502,9 +526,14 @@ int RunOverlay()
     float gazeDir[3] = {};
     double gazeAt = -1;
     bool popEyes = false, eyeTrigArmed[2] = {}, eyeGripArmed[2] = {};
+    // The Voice card opened by looking at the talking list (riding the headset), and the eyes on it.
+    bool voiceByLook = false, voiceTrigArmed[2] = {};
+    bool voiceHeadLocked = false; // its overlay rides the headset (opened by a look; kept while its turn-off plays)
+    float talkLook = 0, voiceAway = 0;
     bool popHead = false; // eye mode with "Follow my head": the pop-up rides the headset (EyePopupOffset)
     float popAway = 0;
     uint64_t alertsSeen = 0;
+    uint64_t voiceSeen = 0;
     bool alertsListWas = false;
     struct KeyAim { int key = -1; std::chrono::steady_clock::time_point at; };
     constexpr int kKeyTrail = 32; // each hand's recent keyboard keys (~0.3 s at 90 Hz)
@@ -961,10 +990,10 @@ int RunOverlay()
             fz /= len;
             // (Files: twice as big. A notification pops up lower, ~23 degrees under where you look, so it
             // never covers what you're looking at; the notification list a bit higher than most.)
-            const float dist = card == kCardFiles || card == kCardPopup ? 0.85f : card == kCardAlerts ? 0.75f : 0.7f;
-            // (Eye mode: the pop-up waits up at the top left instead, ~33 degrees out and a little above eye
-            // level, where a glance doesn't land on it by accident; 2026-12-09, user: it was too big and too near.)
-            const float below = card == kCardFiles ? 0.12f : card == kCardPopup ? (popEyes ? -0.06f : 0.36f) : card == kCardAlerts ? 0.15f : 0.25f;
+            const float dist = card == kCardPopup && popEyes ? kEyePopAhead : card == kCardFiles || card == kCardPopup ? 0.85f : card == kCardAlerts ? 0.75f : 0.7f;
+            // (Eye mode: the pop-up waits up at the top left instead, a little above eye level, where a glance
+            // doesn't land on it by accident: see kEyePopSide.)
+            const float below = card == kCardFiles ? 0.12f : card == kCardPopup ? (popEyes ? -kEyePopUp : 0.36f) : card == kCardAlerts ? 0.15f : 0.25f;
             const float px = E.m[0][3] + fx * dist - fz * side, py = E.m[1][3] - below, pz = E.m[2][3] + fz * dist + fx * side;
             // Its +Z (the side you see) points back at your eyes; +Y stays mostly up.
             float zx = E.m[0][3] - px, zy = E.m[1][3] - py, zz = E.m[2][3] - pz;
@@ -977,7 +1006,7 @@ int RunOverlay()
             WristSettings::Card& c = ui.wrist.cards[card];
             const float pose[3][4] = { { xx, yx, zx, px }, { 0, yy, zy, py }, { xz, yz, zz, pz } };
             std::memcpy(c.pose, pose, sizeof(pose));
-            c.width = card == kCardFiles ? 0.8f : card == kCardPopup ? (popEyes ? 0.5f : 0.62f) : card == kCardAlerts ? 0.62f : 0.42f;
+            c.width = card == kCardFiles ? 0.8f : card == kCardPopup ? (popEyes ? kEyePopWidth : 0.62f) : card == kCardAlerts ? 0.62f : card == kCardVoice ? 0.34f : 0.42f;
             c.floating = true;
             cardRt[card].moved = true;
             if (card != kCardPopup) // (a pop-up's place isn't worth a write)
@@ -1140,6 +1169,18 @@ int RunOverlay()
             if (const std::filesystem::path* p = ui.photoView.Current())
                 Log("photo: showing %s (%d of %d)", Utf8String(p->filename().c_str()).c_str(), ui.photoView.index + 1, static_cast<int>(ui.photoView.list.size()));
         }
+        { // the opened pop-up's picture came (or didn't)
+            static uint64_t popThumbsSeen = 0;
+            if (thumbs::Version() != popThumbsSeen) { // (its picture, or an avatar: the pop-up's or the list's)
+                popThumbsSeen = thumbs::Version();
+                if (ui.popup.phase != Ui::Popup::None)
+                    ++cardRt[kCardPopup].version;
+                if (ui.wrist.cards[kCardAlerts].open)
+                    ++cardRt[kCardAlerts].version;
+                if (ui.wrist.cards[kCardVoice].open) // (an avatar)
+                    ++cardRt[kCardVoice].version;
+            }
+        }
         if (ui.wrist.cards[kCardPhoto].open) {
             const double t = media::SteadyNow();
             const bool armed = ui.photoView.deleteArmedUntil > t, message = !ui.photoView.message.empty() && t - ui.photoView.messageAt < 3.0;
@@ -1166,6 +1207,81 @@ int RunOverlay()
         if (alertsListWas && !ui.wrist.cards[kCardAlerts].open)
             alertStore.MarkAllRead();
         alertsListWas = ui.wrist.cards[kCardAlerts].open;
+        if (discordVoice.Version() != voiceSeen) { // Discord voice: who's talking, mute; the watch's headset button
+            voiceSeen = discordVoice.Version();
+            const bool wasIn = ui.voice.kind == discord::Voice::InCall;
+            ui.voice = discordVoice.Get();
+            if (wasIn && ui.voice.kind != discord::Voice::InCall && ui.wrist.cards[kCardVoice].open) { // (you left the call)
+                if (cardRt[kCardVoice].shown)
+                    g_cardCloseAt[kCardVoice] = media::SteadyNow(); // switches off like an old TV
+                ui.wrist.cards[kCardVoice].open = false;
+            }
+            ++cardRt[kCardVoice].version;
+            ++cardRt[kCardTalk].version; // (its chip: how many, your mute)
+            ++watchVersion;
+        }
+        { // Who's talking, for the list in view: lit while they talk, gray once they stop, then gone.
+            const bool eyesNow = gazeAt > 0 && media::SteadyNow() - gazeAt < 30.0;
+            if (eyesNow != ui.eyesAvailable) {
+                ui.eyesAvailable = eyesNow;
+                Log("eyes: %s", eyesNow ? "eye tracking is on" : "no eye tracking (eye-only options hidden)");
+            }
+            const bool listWanted = alertStore.Get().voiceInView && ui.eyesAvailable;
+            if (listWanted != ui.voiceInView) {
+                ui.voiceInView = listWanted;
+                ++watchVersion; // (the headset button comes or goes)
+            }
+            const bool inView = listWanted && ui.voice.kind == discord::Voice::InCall;
+            const double tnow = media::SteadyNow();
+            bool changed = false, fading = false;
+            if (!inView) {
+                changed = !ui.talk.empty();
+                ui.talk.clear();
+            } else {
+                for (const discord::Member& m : ui.voice.members) {
+                    if (m.me)
+                        continue;
+                    auto it = std::find_if(ui.talk.begin(), ui.talk.end(), [&](const Ui::TalkRow& r) { return r.id == m.id; });
+                    if (m.speaking && it == ui.talk.end()) {
+                        ui.talk.push_back({ m.id, m.name, m.avatarUrl, true, 0 });
+                        changed = true;
+                    } else if (it != ui.talk.end() && it->speaking != m.speaking) {
+                        it->speaking = m.speaking;
+                        it->stoppedAt = tnow;
+                        changed = true;
+                    }
+                }
+                for (Ui::TalkRow& r : ui.talk) // (left the call mid-sentence)
+                    if (r.speaking && std::none_of(ui.voice.members.begin(), ui.voice.members.end(), [&](const discord::Member& m) { return m.id == r.id; })) {
+                        r.speaking = false;
+                        r.stoppedAt = tnow;
+                        changed = true;
+                    }
+                const size_t before = ui.talk.size();
+                ui.talk.erase(std::remove_if(ui.talk.begin(), ui.talk.end(),
+                                  [&](const Ui::TalkRow& r) { return !r.speaking && tnow - r.stoppedAt > kTalkGray + kTalkFade; }),
+                    ui.talk.end());
+                changed |= ui.talk.size() != before;
+                for (const Ui::TalkRow& r : ui.talk)
+                    fading |= !r.speaking && tnow - r.stoppedAt > kTalkGray;
+            }
+            if (!inView && voiceByLook) { // (left the call, or turned the setting off)
+                voiceByLook = false;
+                if (ui.wrist.cards[kCardVoice].open) {
+                    g_cardCloseAt[kCardVoice] = media::SteadyNow();
+                    ui.wrist.cards[kCardVoice].open = false;
+                }
+            }
+            WristSettings::Card& tc = ui.wrist.cards[kCardTalk];
+            tc.floating = true;
+            const bool showList = inView && !voiceByLook; // (its chip stays while you're in the call: something to look at)
+            if (tc.open != showList) {
+                tc.open = showList;
+                changed = true;
+            }
+            if (changed || fading) // (fading: every frame)
+                ++cardRt[kCardTalk].version;
+        }
         if (alertStore.Version() != alertsSeen) {
             alertsSeen = alertStore.Version();
             ++cardRt[kCardAlerts].version;
@@ -1333,7 +1449,13 @@ int RunOverlay()
                     continue;
                 t.texW = static_cast<float>(CardW(k));
                 t.texH = static_cast<float>(CardH(k));
-                if (k == kCardPopup && popHead && valid(vr::k_unTrackedDeviceIndex_Hmd)) {
+                if ((k == kCardTalk || (k == kCardVoice && voiceHeadLocked)) && valid(vr::k_unTrackedDeviceIndex_Hmd)) {
+                    t.on = true; // (riding the headset, like the pop-up below)
+                    t.world = Mul(poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking,
+                        k == kCardTalk ? HeadOffset(kTalkSide, kTalkUp, kTalkAhead) : HeadOffset(kVoiceLookSide, kVoiceLookUp, kTalkAhead));
+                    t.widthM = k == kCardTalk ? kTalkWidth : kVoiceLookWidth;
+                    t.range = kFloatRange;
+                } else if (k == kCardPopup && popHead && valid(vr::k_unTrackedDeviceIndex_Hmd)) {
                     // Riding the headset: where it is this frame (kept in its card too, for anything that reads it).
                     t.on = true;
                     t.world = Mul(poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking, EyePopupOffset());
@@ -1476,7 +1598,7 @@ int RunOverlay()
                         ++cardRt[k].version;
                     }
                     int mhover = -1; // the Now playing card's media buttons / bar, the soundboard's pads, the Files card's targets
-                    for (int b = 0; on && hover < 0 && (k == kCardMedia ? b < kWatchButtons : k == kCardSound ? b < kCardTargets : k == kCardPhoto ? b < kPhotoTargets : k == kCardPopup ? b < kPopupTargets : k == kCardAlerts && b < kListTargets); ++b)
+                    for (int b = 0; on && hover < 0 && (k == kCardMedia ? b < kWatchButtons : k == kCardSound ? b < kCardTargets : k == kCardPhoto ? b < kPhotoTargets : k == kCardPopup ? b < kPopupTargets : (k == kCardAlerts ? b < kListTargets : k == kCardVoice && b < kVoiceTargets)); ++b)
                         if (view.media[b].z > view.media[b].x && inButton(view.media[b], u, v, 5))
                             mhover = b;
                     for (int b = 0; on && hover < 0 && k == kCardFiles && b < static_cast<int>(ui.files.targets.size()); ++b)
@@ -1536,7 +1658,7 @@ int RunOverlay()
                         u = ((o[0] + d[0] * t) / tg.widthM + 0.5f) * tg.texW;
                         v = (0.5f - (o[1] + d[1] * t) / heightM) * tg.texH;
                         const ImVec4& r = view.rect;
-                        constexpr float kSlack = 45; // (px: the eyes' few degrees)
+                        constexpr float kSlack = 70; // (px, ~1.4 degrees: the eyes are less exact this far out)
                         on = r.z > r.x && u > r.x - kSlack && u < r.z + kSlack && v > r.y - kSlack && v < r.w + kSlack;
                     }
                 }
@@ -1566,6 +1688,99 @@ int RunOverlay()
                     eyeTrigArmed[h] = eyeOpen && eyeButton >= 0 && hit[h].target < 0 && (eyeTrigArmed[h] || trigger[h] < 0.3f);
                     eyeGripArmed[h] = eyeOpen && on && hit[h].target < 0 && (eyeGripArmed[h] || grip[h] < 0.3f);
                 }
+            }
+            // The talking list (kCardTalk) and the Voice card opened from it: where the eyes meet them (their pixels),
+            // like the pop-up above. A second on the list opens the card in its spot; on the card, the eyes pick a
+            // button for the trigger (Mute, Deafen); 1.2 s looking elsewhere turns it back into the list.
+            int voiceEyeButton = -1;
+            {
+                auto gazeUV = [&](int k, float& u, float& v) {
+                    const Target& tg = targets[1 + k];
+                    if (!eyesFresh || !tg.on || !valid(vr::k_unTrackedDeviceIndex_Hmd))
+                        return false;
+                    const vr::HmdMatrix34_t& E = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
+                    float w[3];
+                    for (int r = 0; r < 3; ++r)
+                        w[r] = E.m[r][0] * gazeDir[0] + E.m[r][1] * gazeDir[1] + E.m[r][2] * gazeDir[2];
+                    const vr::HmdMatrix34_t L = Inverse(tg.world);
+                    float o[3], d[3];
+                    for (int r = 0; r < 3; ++r) {
+                        o[r] = L.m[r][0] * E.m[0][3] + L.m[r][1] * E.m[1][3] + L.m[r][2] * E.m[2][3] + L.m[r][3];
+                        d[r] = L.m[r][0] * w[0] + L.m[r][1] * w[1] + L.m[r][2] * w[2];
+                    }
+                    if (o[2] <= 0.05f || d[2] >= -0.05f)
+                        return false;
+                    const float t = -o[2] / d[2];
+                    u = ((o[0] + d[0] * t) / tg.widthM + 0.5f) * tg.texW;
+                    v = (0.5f - (o[1] + d[1] * t) / (tg.widthM * tg.texH / tg.texW)) * tg.texH;
+                    return true;
+                };
+                auto inRect = [](const ImVec4& r, float u, float v, float slack) {
+                    return r.z > r.x && u > r.x - slack && u < r.z + slack && v > r.y - slack && v < r.w + slack;
+                };
+                float u = 0, v = 0;
+                if (ui.wrist.cards[kCardTalk].open) {
+                    const bool looked = (gazeUV(kCardTalk, u, v) && inRect(ui.cards[kCardTalk].rect, u, v, 60)) || pointedBy(1 + kCardTalk) >= 0;
+                    talkLook = looked ? talkLook + dt : 0.0f;
+                    const float shown = std::clamp(talkLook, 0.0f, 1.0f);
+                    if (shown != ui.talkLook) { // (the chip fills while you look: every frame then)
+                        ui.talkLook = shown;
+                        ++cardRt[kCardTalk].version;
+                    }
+                    if (talkLook > 1.0f) { // (kEyeOpenSeconds, like the pop-up)
+                        Log("voice: opened with a look");
+                        talkLook = 0;
+                        voiceAway = 0;
+                        voiceByLook = true;
+                        voiceHeadLocked = true;
+                        WristSettings::Card& vc = ui.wrist.cards[kCardVoice];
+                        vc.floating = true;
+                        vc.open = true;
+                        g_cardCloseAt[kCardVoice] = 0;
+                        ui.wrist.cards[kCardTalk].open = false;
+                        ui.talkLook = 0;
+                        ++cardRt[kCardVoice].version;
+                        ++cardRt[kCardTalk].version;
+                    }
+                } else {
+                    talkLook = 0;
+                    ui.talkLook = 0;
+                }
+                Ui::CardView& view = ui.cards[kCardVoice];
+                bool on = false;
+                if (voiceByLook && ui.wrist.cards[kCardVoice].open) {
+                    on = gazeUV(kCardVoice, u, v) && inRect(view.rect, u, v, 60);
+                    if (on) {
+                        float best = 60; // px from a button's edge
+                        for (int b = 0; b <= kVoiceClose; ++b) {
+                            const ImVec4& br = b == kVoiceClose ? view.buttons[1] : view.media[b];
+                            if (br.z <= br.x)
+                                continue;
+                            const float dx = std::max({ br.x - u, 0.0f, u - br.z }), dy = std::max({ br.y - v, 0.0f, v - br.w });
+                            const float dist = std::sqrt(dx * dx + dy * dy);
+                            if (dist < best)
+                                best = dist, voiceEyeButton = b;
+                        }
+                    }
+                    voiceAway = on || pointedBy(1 + kCardVoice) >= 0 ? 0.0f : voiceAway + dt;
+                    if (voiceAway > 1.2f) { // looked away: back into the list
+                        Log("voice: folded back into the list");
+                        voiceByLook = false;
+                        g_cardCloseAt[kCardVoice] = media::SteadyNow();
+                        ui.wrist.cards[kCardVoice].open = false;
+                        on = false;
+                        voiceEyeButton = -1;
+                    }
+                }
+                if (on != view.eyeOn || voiceEyeButton != view.eyeHover || (on && (std::fabs(u - view.eye.x) > 3 || std::fabs(v - view.eye.y) > 3))) {
+                    view.eyeOn = on;
+                    view.eye = ImVec2(u, v);
+                    view.eyeHover = voiceEyeButton;
+                    ++cardRt[kCardVoice].version;
+                }
+                // The trigger is ours only once your eyes are on a button, and only if it was let go there.
+                for (int h = 0; h < 2; ++h)
+                    voiceTrigArmed[h] = voiceByLook && voiceEyeButton >= 0 && hit[h].target < 0 && (voiceTrigArmed[h] || trigger[h] < 0.3f);
             }
             auto redrawPanels = [&] { // (add-on buttons live on the panel cards too)
                 for (int k = kCardAddon; k < kCardAddon + kPanelSlots; ++k)
@@ -1615,6 +1830,7 @@ int RunOverlay()
                         continue;
                     pop.id = id;
                     pop.opened = false;
+                    pop.folded = false;
                     pop.ring = 1;
                     popLeft = kPopSeconds;
                     popLook = 0;
@@ -1624,7 +1840,7 @@ int RunOverlay()
                     popHead = popEyes && alertStore.Get().eyesFollow;
                     if (pop.eyes)
                         popLeft = kEyeSeconds;
-                    placeInFront(kCardPopup, pop.eyes ? -0.55f : 0.0f);
+                    placeInFront(kCardPopup, pop.eyes ? kEyePopSide : 0.0f);
                     g_cardCloseAt[kCardPopup] = 0;
                     pc.open = true;
                     setPhase(Ui::Popup::Chip);
@@ -1666,9 +1882,15 @@ int RunOverlay()
                     } else if (!exists) {
                         setPhase(Ui::Popup::Leaving);
                     } else if (pop.eyes && pop.phase == Ui::Popup::Card && popAway > 1.2f) {
-                        setPhase(Ui::Popup::Leaving); // read it and looked away
+                        // Looked away: it folds back into the chip, which waits out the rest of its time (a look
+                        // opens it again). 2026-12-09, user: closing on a look away made the card's ring pointless.
+                        pop.opened = false;
+                        pop.folded = true;
+                        popLook = 0;
+                        setPhase(Ui::Popup::Chip);
                     } else if (pop.phase == Ui::Popup::Chip && at - pop.phaseAt > 0.25 && (pointed || popLook > (pop.eyes ? kEyeOpenSeconds : 0.5f))) {
                         pop.opened = true;
+                        pop.folded = false;
                         popLeft = total;
                         alertStore.MarkRead(pop.id);
                         setPhase(Ui::Popup::Card);
@@ -1817,9 +2039,13 @@ int RunOverlay()
                 triggerWasDown[h] = trigger[h] > 0.7f || (triggerWasDown[h] && trigger[h] > 0.3f);
                 // Eye mode: a hand aimed at nothing presses the pop-up button your eyes are on.
                 const bool byEye = hit[h].target < 0 && eyeButton >= 0 && eyeTrigArmed[h];
+                // ... or the Voice card button they're on (opened by a look at the talking list).
+                const bool byEyeVoice = !byEye && hit[h].target < 0 && voiceEyeButton >= 0 && voiceTrigArmed[h];
                 if (byEye)
                     handMedia[h] = eyeButton;
-                const int i = byEye ? 1 + kCardPopup : hit[h].target;
+                if (byEyeVoice)
+                    handMedia[h] = voiceEyeButton;
+                const int i = byEye ? 1 + kCardPopup : byEyeVoice ? 1 + kCardVoice : hit[h].target;
                 const int button = handButton[h];
                 const bool onAddonButton = handAddon[h] >= 0;
                 if (i < 0 || (button < 0 && !onAddonButton && handMedia[h] < 0))
@@ -1985,6 +2211,27 @@ int RunOverlay()
                     ui.cards[kCardPopup].mediaPress = t;
                     cardPressedAt = now;
                     ++cardRt[kCardPopup].version;
+                } else if (handMedia[h] >= 0 && i == 1 + kCardVoice) { // the voice card: mute, deafen, connect
+                    const int t = handMedia[h];
+                    if (t == kVoiceMute) {
+                        discordVoice.SetMute(!ui.voice.selfMute);
+                        Log("voice: %s", ui.voice.selfMute ? "unmuted" : "muted");
+                    } else if (t == kVoiceDeaf) {
+                        discordVoice.SetDeaf(!ui.voice.selfDeaf);
+                        Log("voice: %s", ui.voice.selfDeaf ? "undeafened" : "deafened");
+                    } else if (t == kVoiceConnect) {
+                        discordVoice.AuthorizeAgain();
+                        Log("voice: asking Discord again");
+                    } else if (t == kVoiceClose) { // (the x, by eye)
+                        Log("voice: closed with a look");
+                        voiceByLook = false;
+                        openCard(kCardVoice, false);
+                        ui.cards[kCardVoice].eyeOn = false;
+                        ui.cards[kCardVoice].eyeHover = -1;
+                    }
+                    ui.cards[kCardVoice].mediaPress = t;
+                    cardPressedAt = now;
+                    ++cardRt[kCardVoice].version;
                 } else if (handMedia[h] >= 0 && i == 1 + kCardAlerts) { // the list card's tabs, Clear all, Unmute, switches
                     const int t = handMedia[h];
                     alerts::Settings s = alertStore.Get();
@@ -2030,6 +2277,17 @@ int RunOverlay()
                             openCard(kCardAlerts, false);
                         else
                             ui.alertsWanted = true;
+                    } else if (button == kWatchVoice) {
+                        Log("watch: pressed voice");
+                        if (ui.wrist.cards[kCardVoice].open) {
+                            openCard(kCardVoice, false);
+                            voiceByLook = false;
+                        } else {
+                            voiceByLook = false;
+                            voiceHeadLocked = false; // (in front of you, in the room)
+                            placeInFront(kCardVoice, 0.0f);
+                            openCard(kCardVoice, true);
+                        }
                     } else if (button == kWatchSound) {
                         Log("watch: pressed soundboard");
                         openCard(kCardSound, !ui.wrist.cards[kCardSound].open);
@@ -2060,10 +2318,12 @@ int RunOverlay()
                         ++cardRt[k].version;
                         continue;
                     }
-                    Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : k == kCardAlerts ? "notifications" : "add-on",
+                    Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : k == kCardAlerts ? "notifications" : k == kCardVoice ? "voice" : "add-on",
                         button == 1 ? "closed" : c.floating ? "back on the wrist" : "popped out");
                     if (button == 1) {
                         openCard(k, false);
+                        if (k == kCardVoice) // (opened by a look: the talking list comes back)
+                            voiceByLook = false;
                     } else if (!c.floating) { // pop out: stays exactly where it is, now in the room
                         // Floating cards are drawn in the middle of their image, not at its
                         // bottom: move the overlay down by that much so the card stays put.
@@ -2442,6 +2702,20 @@ int RunOverlay()
                     vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, rt.holderDevice, &rt.grabOffset);
                     vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
                     rt.onHand = true;
+                    rt.placedFloating = false;
+                } else if (k == kCardVoice && voiceHeadLocked) { // opened by a look at the talking list: in its spot (and while it switches off)
+                    static const vr::HmdMatrix34_t rel = HeadOffset(kVoiceLookSide, kVoiceLookUp, kTalkAhead);
+                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, kVoiceLookWidth);
+                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, vr::k_unTrackedDeviceIndex_Hmd, &rel);
+                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    rt.onHand = false;
+                    rt.placedFloating = false;
+                } else if (k == kCardTalk) { // who's talking: always riding the headset
+                    static const vr::HmdMatrix34_t rel = HeadOffset(kTalkSide, kTalkUp, kTalkAhead);
+                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, kTalkWidth);
+                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, vr::k_unTrackedDeviceIndex_Hmd, &rel);
+                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    rt.onHand = false;
                     rt.placedFloating = false;
                 } else if (k == kCardPopup && popHead && c.floating) {
                     // Eye mode, following the head: SteamVR keeps it on the headset, so it moves with you

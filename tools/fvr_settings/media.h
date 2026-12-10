@@ -29,9 +29,18 @@ struct Picture
     int width = 0, height = 0;
     int sourceWidth = 0, sourceHeight = 0; // the image's own size, before scaling
     std::vector<uint32_t> pixels;
+    // An animated GIF (DecodeAnimation): every frame, composed, at width x height (pixels is the first),
+    // and how long each one shows. Empty for a still picture.
+    std::vector<std::vector<uint32_t>> frames;
+    std::vector<int> delaysMs;
+    int totalMs = 0;
 };
 // Scaled to cover w x h and cropped to it, or (fit) scaled to fit inside w x h, never enlarged.
 std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, int h, bool fit = false);
+// An animated GIF: every frame composed (offsets, transparency, disposal) and fitted inside w x h, at most
+// maxBytes of frames in all (past that, frames are skipped and their time given to the ones kept). A GIF with
+// one frame, or anything else: DecodePicture(fit). (Any thread.)
+std::shared_ptr<const Picture> DecodeAnimation(const std::string& bytes, int w, int h, size_t maxBytes);
 
 // Seconds on a steady clock (what NowPlaying::positionAt is measured in).
 double SteadyNow();

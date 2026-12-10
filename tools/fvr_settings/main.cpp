@@ -19,6 +19,7 @@
 
 #include "panel.h"
 #include "photo.h"
+#include "discord_voice.h"
 
 using namespace panel;
 
@@ -150,6 +151,28 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
                 show("vrchat.lua turned on again");
                 break;
             }
+        return 0;
+    }
+    if (a.find(L"--discord-test") != std::wstring::npos) {
+        // --discord-test: connect to Discord (asking to Authorize the first time) and log what the voice
+        // channel looks like for 3 minutes (counts and states only, no names), in fvr_discord_test.log.
+        OpenLog(L"fvr_discord_test.log");
+        discord::Client client;
+        client.Start();
+        uint64_t seen = 0;
+        for (int i = 0; i < 1800; ++i) {
+            Sleep(100);
+            if (client.Version() == seen)
+                continue;
+            seen = client.Version();
+            const discord::Voice v = client.Get();
+            int speaking = 0, muted = 0, avatars = 0;
+            for (const auto& m : v.members)
+                speaking += m.speaking, muted += m.muted, avatars += !m.avatarUrl.empty();
+            Log("test: kind %d, \"%s\", %zu in the channel (%d speaking, %d muted, %d avatars), me muted %d deafened %d",
+                (int)v.kind, v.text.c_str(), v.members.size(), speaking, muted, avatars, (int)v.selfMute, (int)v.selfDeaf);
+        }
+        client.Stop();
         return 0;
     }
     const size_t addonTest = a.find(L"--test-addons");

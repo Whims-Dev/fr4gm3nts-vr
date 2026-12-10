@@ -1,6 +1,7 @@
 #include "media.h"
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -323,4 +324,141 @@ std::shared_ptr<const Picture> DecodePicture(const std::string& bytes, int w, in
     }
 }
 
+std::shared_ptr<const Picture> DecodeAnimation(const std::string& bytes, int w, int h, size_t maxBytes)
+{
+    if (bytes.size() < 6 || bytes.compare(0, 4, "GIF8") != 0)
+        return DecodePicture(bytes, w, h, true);
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (...) {
+    }
+    try {
+        winrt::Windows::Storage::Streams::InMemoryRandomAccessStream stream;
+        winrt::Windows::Storage::Streams::DataWriter writer(stream);
+        writer.WriteBytes(winrt::array_view<const uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()),
+            reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size()));
+        writer.StoreAsync().get();
+        writer.DetachStream();
+        stream.Seek(0);
+        const auto decoder = imaging::BitmapDecoder::CreateAsync(stream).get();
+        const uint32_t count = decoder.FrameCount();
+        if (count < 2)
+            return DecodePicture(bytes, w, h, true);
+        auto u16 = [](const imaging::BitmapPropertySet& set, const wchar_t* key, int fallback) {
+            if (const auto v = set.TryLookup(key)) {
+                const auto box = v.Value();
+                if (const auto x = box.try_as<winrt::Windows::Foundation::IReference<uint16_t>>())
+                    return static_cast<int>(x.Value());
+                if (const auto x = box.try_as<winrt::Windows::Foundation::IReference<uint8_t>>())
+                    return static_cast<int>(x.Value());
+            }
+            return fallback;
+        };
+        // The canvas: the GIF's own screen size.
+        int cw = static_cast<int>(decoder.PixelWidth()), ch = static_cast<int>(decoder.PixelHeight());
+        try {
+            const auto screen = decoder.BitmapContainerProperties().GetPropertiesAsync(std::vector<winrt::hstring>{ L"/logscrdesc/Width", L"/logscrdesc/Height" }).get();
+            cw = u16(screen, L"/logscrdesc/Width", cw);
+            ch = u16(screen, L"/logscrdesc/Height", ch);
+        } catch (...) {
+        }
+        if (cw <= 0 || ch <= 0 || cw > 4096 || ch > 4096)
+            return DecodePicture(bytes, w, h, true);
+        const double s = std::min({ 1.0, static_cast<double>(w) / cw, static_cast<double>(h) / ch });
+        const int ow = std::max(1, static_cast<int>(std::lround(cw * s))), oh = std::max(1, static_cast<int>(std::lround(ch * s)));
+        // Keep every step-th frame so the frames fit in maxBytes.
+        const size_t frameBytes = static_cast<size_t>(ow) * oh * 4;
+        const uint32_t keep = std::max<uint32_t>(1, static_cast<uint32_t>(maxBytes / frameBytes));
+        const uint32_t step = (count + keep - 1) / keep;
+
+        auto pic = std::make_shared<Picture>();
+        pic->width = ow;
+        pic->height = oh;
+        pic->sourceWidth = cw;
+        pic->sourceHeight = ch;
+        std::vector<uint32_t> canvas(static_cast<size_t>(cw) * ch, 0), saved;
+        int pending = 0; // time of skipped frames, added to the next one kept
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto frame = decoder.GetFrameAsync(i).get();
+            int left = 0, top = 0, delay = 10, disposal = 0;
+            try {
+                const auto p = frame.BitmapProperties().GetPropertiesAsync(
+                    std::vector<winrt::hstring>{ L"/imgdesc/Left", L"/imgdesc/Top", L"/grctlext/Delay", L"/grctlext/Disposal" }).get();
+                left = u16(p, L"/imgdesc/Left", 0);
+                top = u16(p, L"/imgdesc/Top", 0);
+                delay = u16(p, L"/grctlext/Delay", 10);
+                disposal = u16(p, L"/grctlext/Disposal", 0);
+            } catch (...) {
+            }
+            const int fw = static_cast<int>(frame.PixelWidth()), fh = static_cast<int>(frame.PixelHeight());
+            const auto data = frame.GetPixelDataAsync(imaging::BitmapPixelFormat::Rgba8, imaging::BitmapAlphaMode::Straight, imaging::BitmapTransform(),
+                                       imaging::ExifOrientationMode::IgnoreExifOrientation, imaging::ColorManagementMode::DoNotColorManage)
+                                  .get();
+            const winrt::com_array<uint8_t> px = data.DetachPixelData();
+            if (px.size() < static_cast<size_t>(fw) * fh * 4)
+                break;
+            if (disposal == 3)
+                saved = canvas;
+            for (int y = 0; y < fh; ++y) { // (a GIF's transparency is all or nothing: see-through keeps what's under it)
+                const int cy = top + y;
+                if (cy < 0 || cy >= ch)
+                    continue;
+                for (int x = 0; x < fw; ++x) {
+                    const int cx = left + x;
+                    if (cx < 0 || cx >= cw)
+                        continue;
+                    uint32_t v;
+                    std::memcpy(&v, &px[(static_cast<size_t>(y) * fw + x) * 4], 4);
+                    if (v >> 24)
+                        canvas[static_cast<size_t>(cy) * cw + cx] = v | 0xFF000000u;
+                }
+            }
+            const int ms = delay <= 1 ? 100 : delay * 10; // (browsers: 0 or 1 hundredths = 100 ms)
+            if (i % step == 0) {
+                // Scaled down to ow x oh (each output pixel the average of the canvas pixels under it).
+                std::vector<uint32_t> out(static_cast<size_t>(ow) * oh);
+                for (int y = 0; y < oh; ++y) {
+                    const int y0 = y * ch / oh, y1 = std::max(y0 + 1, (y + 1) * ch / oh);
+                    for (int x = 0; x < ow; ++x) {
+                        const int x0 = x * cw / ow, x1 = std::max(x0 + 1, (x + 1) * cw / ow);
+                        uint32_t r = 0, g = 0, b = 0, a = 0, n = 0;
+                        for (int yy = y0; yy < y1; ++yy)
+                            for (int xx = x0; xx < x1; ++xx) {
+                                const uint32_t v = canvas[static_cast<size_t>(yy) * cw + xx];
+                                const uint32_t al = v >> 24;
+                                r += (v & 0xFF) * al, g += ((v >> 8) & 0xFF) * al, b += ((v >> 16) & 0xFF) * al, a += al, ++n;
+                            }
+                        out[static_cast<size_t>(y) * ow + x] = a == 0 ? 0u : (r / a) | ((g / a) << 8) | ((b / a) << 16) | ((a / n) << 24);
+                    }
+                }
+                pic->frames.push_back(std::move(out));
+                pic->delaysMs.push_back(ms + pending);
+                pending = 0;
+            } else if (!pic->delaysMs.empty()) {
+                pic->delaysMs.back() += ms;
+            } else {
+                pending += ms;
+            }
+            if (disposal == 2) { // back to the background (see-through) where this frame was
+                for (int y = std::max(0, top); y < std::min(ch, top + fh); ++y)
+                    std::fill(canvas.begin() + static_cast<size_t>(y) * cw + std::max(0, left), canvas.begin() + static_cast<size_t>(y) * cw + std::min(cw, left + fw), 0u);
+            } else if (disposal == 3 && !saved.empty()) {
+                canvas.swap(saved);
+            }
+        }
+        if (pic->frames.empty())
+            return nullptr;
+        pic->pixels = pic->frames.front();
+        for (const int d : pic->delaysMs)
+            pic->totalMs += d;
+        if (pic->frames.size() < 2) { // (one frame left: a still picture)
+            pic->frames.clear();
+            pic->delaysMs.clear();
+            pic->totalMs = 0;
+        }
+        return pic;
+    } catch (...) {
+        return nullptr;
+    }
+}
 } // namespace media

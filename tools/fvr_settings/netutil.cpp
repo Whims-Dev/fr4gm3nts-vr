@@ -7,6 +7,7 @@
 #include <bcrypt.h>
 #include <winhttp.h>
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -197,4 +198,74 @@ bool Sha256File(const fs::path& file, std::string& hex)
     return true;
 }
 
+bool HttpPostForm(const std::string& url, const std::string& body, std::string& answer, int& status, std::string& error)
+{
+    answer.clear();
+    status = 0;
+    std::wstring wurl = Widen(url);
+    URL_COMPONENTS uc{ sizeof uc };
+    wchar_t host[256]{}, path[2048]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 2048;
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        error = "Bad address";
+        return false;
+    }
+    HINTERNET ses = WinHttpOpen(L"FragmentsVR", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    if (!ses) {
+        error = "Could not start the connection";
+        return false;
+    }
+    WinHttpSetTimeouts(ses, 10000, 10000, 20000, 20000);
+    HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    bool ok = false;
+    if (req) {
+        const wchar_t* headers = L"Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n";
+        if (WinHttpSendRequest(req, headers, (DWORD)-1, const_cast<char*>(body.data()), (DWORD)body.size(), (DWORD)body.size(), 0) &&
+            WinHttpReceiveResponse(req, nullptr)) {
+            DWORD st = 0, sz = sizeof st;
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &st, &sz, WINHTTP_NO_HEADER_INDEX);
+            status = static_cast<int>(st);
+            std::vector<char> buf(16 * 1024);
+            ok = true;
+            for (;;) {
+                DWORD got = 0;
+                if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got)) {
+                    error = "The connection dropped";
+                    ok = false;
+                    break;
+                }
+                if (got == 0 || answer.size() > 1024 * 1024)
+                    break;
+                answer.append(buf.data(), got);
+            }
+        } else {
+            error = "Could not reach the server (no internet?)";
+        }
+    } else {
+        error = "Could not open the connection";
+    }
+    if (req)
+        WinHttpCloseHandle(req);
+    if (con)
+        WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    return ok;
+}
+
+std::string FormEncode(const std::string& s)
+{
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (const unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+            out += static_cast<char>(c);
+        else
+            out += '%', out += hex[c >> 4], out += hex[c & 15];
+    }
+    return out;
+}
 } // namespace net

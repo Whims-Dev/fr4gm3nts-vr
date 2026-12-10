@@ -476,6 +476,47 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         }
         ui.wrist.cards[kCardPopup].open = true;
     }
+    // FVR_SHOT_VOICE=<n>: in a made-up Discord voice channel with n people (the watch's headset button, the
+    // voice card open); FVR_SHOT_VOICE_STATE=<kind> instead shows the card out of a call (discord::Voice::Kind).
+    static discord::Client shotDiscord; // (never started)
+    if (const char* n = std::getenv("FVR_SHOT_VOICE")) {
+        ui.discord = &shotDiscord;
+        discord::Voice& v = ui.voice;
+        v.kind = discord::Voice::InCall;
+        v.channel = "Late night VR";
+        const char* names[] = { "Sprinki", "Moth", "a_very_long_display_name_here", "Pip", "Lumen", "Rook", "Kestrel", "Nova", "Wren", "Juniper", "Ash", "Fern" };
+        for (int i = 0; i < std::min(std::atoi(n), 12); ++i) {
+            discord::Member m;
+            m.id = std::to_string(i);
+            m.name = names[i];
+            m.me = i == 0;
+            m.speaking = i == 1 || i == 3;
+            m.muted = i == 2;
+            m.deafened = i == 4;
+            if (i == 1)
+                m.avatarUrl = "https://cdn.discordapp.com/embed/avatars/2.png"; // (Discord's stock avatar)
+            v.members.push_back(m);
+        }
+        v.selfMute = std::getenv("FVR_SHOT_VOICE_MUTED") != nullptr;
+        if (const char* k = std::getenv("FVR_SHOT_VOICE_STATE")) {
+            v.kind = static_cast<discord::Voice::Kind>(std::atoi(k));
+            v.text = v.kind == discord::Voice::Denied ? "Not authorized in Discord" : "Discord isn't running";
+        }
+        ui.wrist.cards[kCardVoice].floating = true;
+        ui.wrist.cards[kCardVoice].open = true;
+        if (const char* hover = std::getenv("FVR_SHOT_VOICE_HOVER"))
+            ui.cards[kCardVoice].mediaHover[1] = std::atoi(hover);
+    }
+    // FVR_SHOT_TALK=1: the talking list in view (made-up people: talking, just stopped, fading, talking).
+    if (std::getenv("FVR_SHOT_TALK")) {
+        const double t = media::SteadyNow();
+        ui.talk = { { "1", "Moth", "https://cdn.discordapp.com/embed/avatars/2.png", false, t - 2.3 }, { "2", "Pip", "", false, t - 0.8 },
+            { "3", "a_very_long_display_name_here", "", true, 0 }, { "4", "Lumen", "", true, 0 } };
+        ui.wrist.cards[kCardTalk].floating = ui.wrist.cards[kCardTalk].open = true;
+        if (const char* look = std::getenv("FVR_SHOT_TALK_LOOK")) // (how far a look has got, 0..1)
+            ui.talkLook = static_cast<float>(std::atof(look));
+    }
+    ui.eyesAvailable = std::getenv("FVR_SHOT_NO_EYES") == nullptr; // (screenshots: as with a Quest Pro, unless this)
     if (std::getenv("FVR_SHOT_LIST")) {
         ui.wrist.cards[kCardAlerts].open = true;
         if (const char* tab = std::getenv("FVR_SHOT_LIST_TAB"))
@@ -593,6 +634,12 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             Sleep(50);
         }
     }
+    if (ui.popup.phase == Ui::Popup::Card) // the opened pop-up's picture link: wait for it (up to 10 s)
+        if (const alerts::Alert* al = alertStore.Find(ui.popup.id)) {
+            const std::string key = "web:" + alerts::ImageLink(al->body);
+            for (int i = 0; key.size() > 4 && i < 200 && !thumbs::Get(key) && !thumbs::Failed(key); ++i)
+                Sleep(50);
+        }
     for (int i = 0; i < 8; ++i) { // a few frames so layout settles (auto-sized cards take a couple)
         io.DeltaTime = 1.0f / 60.0f;
         if (g_shotHover >= 0 && g_shotHover < 3 && ui.watchButtons[g_shotHover].z > 0) { // --hover: the pointer dot on it too
@@ -641,7 +688,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (!ui.wrist.cards[k].open)
             continue;
         std::filesystem::path cardOut = out;
-        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardPopup ? "_popup.png" : k == kCardAlerts ? "_list.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardPopup ? "_popup.png" : k == kCardAlerts ? "_list.png" : k == kCardVoice ? "_voice.png" : k == kCardTalk ? "_talk.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
         ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
     }
     link.Stop();

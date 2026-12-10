@@ -2,6 +2,7 @@
 
 #include "panel.h"
 #include "alerts.h"
+#include "thumbs.h"
 
 static constexpr float kPi = 3.14159265f;
 
@@ -916,6 +917,16 @@ static void DrawSoundboardIcon(ImDrawList* dl, ImVec2 c, float s, const ImVec4& 
 }
 
 // A bell, about `s` tall: a dome flaring into a rim, and the clapper under it.
+static void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
+{
+    const float u = s / 24.0f;
+    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
+    dl->PathArcTo(P(12, 13), 8.2f * u, kPi, 2 * kPi, 18); // the band
+    dl->PathStroke(color, 0, 2.4f * u);
+    dl->AddRectFilled(P(3, 12.5f), P(8, 20.5f), color, 2.2f * u); // the ear cups
+    dl->AddRectFilled(P(16, 12.5f), P(21, 20.5f), color, 2.2f * u);
+}
+
 void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
 {
     const float u = s / 24.0f;
@@ -1027,6 +1038,24 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                     dl->AddCircleFilled(dot, 8.5f, U32(kCardFill), 20);
                     dl->AddCircleFilled(dot, 6.5f, U32(col::Accent), 20);
                 }
+            }
+        }
+        // Discord voice: a headset (lime while someone talks, coral when you're muted). Not with the list in view: its
+        // chip does this (2026-12-10, user).
+        if (ui.discord && ui.voice.kind == discord::Voice::InCall && !ui.voiceInView) {
+            const ImVec2 bc(left - 12 - r, c.y);
+            left = bc.x - r;
+            ui.watchButtons[kWatchVoice] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
+            if (dl) {
+                bool talking = false;
+                for (const discord::Member& m : ui.voice.members)
+                    talking |= m.speaking;
+                const bool open = ui.wrist.cards[kCardVoice].open, hover = ui.watchHover == kWatchVoice, pressed = ui.watchPress == kWatchVoice;
+                const ImVec4 tint = ui.voice.selfMute || ui.voice.selfDeaf ? col::Warn : talking || open ? col::Good : col::Text;
+                if (talking)
+                    dl->AddCircle(bc, r + 5, U32(col::Good, 0.45f), 40, 4.0f);
+                DrawRoundButton(dl, bc, r, tint, open, hover, pressed);
+                DrawHeadsetIcon(dl, bc, 28, U32(tint));
             }
         }
         if (ui.addons) {
@@ -1406,6 +1435,8 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         title = "PHOTO";
     if (kind == kCardAlerts)
         title = "NOTIFICATIONS";
+    if (kind == kCardVoice)
+        title = "VOICE";
     if (IsAddonCard(kind)) {
         const addons::Panel* panel = ui.addons ? ui.addons->PanelAt(kind - kCardAddon).panel : nullptr;
         title = panel ? panel->title : "";
@@ -1425,9 +1456,11 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         view.buttons[i] = ImVec4(c.x - r - origin.x, c.y - r - origin.y, c.x + r - origin.x, c.y + r - origin.y);
         if (!dl)
             continue;
-        const bool hover = view.hover == i, pressed = view.press == i;
+        const bool hover = view.hover == i || (kind == kCardVoice && i == 1 && view.eyeOn && view.eyeHover == kVoiceClose), pressed = view.press == i;
         dl->AddCircleFilled(c, r, U32(col::Text, pressed ? 0.3f : hover ? 0.16f : 0.06f), 28);
         dl->AddCircle(c, r, U32(col::Text, hover || pressed ? 0.85f : 0.35f), 28, hover || pressed ? 2.5f : 1.5f);
+        if (kind == kCardVoice && i == 1 && view.eyeOn && view.eyeHover == kVoiceClose) // (looked at: like its buttons)
+            dl->AddCircle(c, r + 6, U32(col::Good), 28, 4.0f);
         const ImU32 ic = U32(col::Text, 0.9f);
         if (i == 0 && kind == kCardSound) { // the soundboard's add sounds: +
             dl->AddLine(ImVec2(c.x - 7, c.y), ImVec2(c.x + 7, c.y), ic, 2.4f);
@@ -1460,6 +1493,13 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
             else
                 snprintf(what, sizeof(what), "All caught up");
             dl->AddText(g_fonts.bold, 29, ImVec2(p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 20, cy - 29 * 0.64f), U32(col::Text), what);
+        }
+        if (kind == kCardVoice) { // the channel's name
+            const std::string what = ui.voice.kind == discord::Voice::InCall ? ui.voice.channel : "Discord";
+            const float x = p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 20;
+            dl->PushClipRect(ImVec2(x, cy - 30), ImVec2(p.x + width - 2 * (2 * r + gap), cy + 30), true);
+            dl->AddText(g_fonts.bold, 29, ImVec2(x, cy - 29 * 0.64f), U32(col::Text), what.c_str());
+            dl->PopClipRect();
         }
         if (kind == kCardPhoto && ui.photoView.list.size() > 1) { // "3 of 12"
             char of[32];
@@ -2678,6 +2718,12 @@ static ImVec4 AlertTint(const alerts::Alert& a)
 // The app's tile: its first letter on the source's color (round: the chip's).
 static void DrawAlertTile(ImDrawList* dl, ImVec2 a, float s, const alerts::Alert& al, float alpha, bool round)
 {
+    if (!al.icon.empty()) // the sender's avatar (Discord), once it's loaded
+        if (const ImTextureID tex = ThumbTexture("icon:" + al.icon)) {
+            dl->AddImageRounded(tex, a, ImVec2(a.x + s, a.y + s), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, static_cast<int>(255 * alpha)),
+                round ? s * 0.5f : s * 0.24f);
+            return;
+        }
     const ImVec4 tint = AlertTint(al);
     if (round)
         dl->AddCircleFilled(ImVec2(a.x + s * 0.5f, a.y + s * 0.5f), s * 0.5f, U32(tint, alpha), 40);
@@ -2768,13 +2814,25 @@ static void DrawPopupWindow(Ui& ui)
     // pixel, 0.85 m away, so 24 px is about the smallest that reads comfortably.
     const float pad = 22, inner = 30, tile = 84, closeR = 28;
     const float cardL = origin.x + pad, cardR = origin.x + W - pad;
-    const float textX = cardL + inner + tile + 26, textW = cardR - inner - (2 * closeR + 20) - textX;
+    // A link to a picture (a Discord image, a .png...): once it's open, the picture goes beside the text, left of
+    // the close button, and the link leaves the text. It's only fetched then (2026-12-09, user).
+    size_t linkAt = 0, linkLen = 0;
+    const std::string link = hidden ? std::string() : alerts::ImageLink(al->body, &linkAt, &linkLen);
+    const bool hasPic = !link.empty();
+    constexpr float picW = 280, picH = 190;
+    const float picR = cardR - inner - 2 * closeR - 16, picL = picR - picW;
+    const float textX = cardL + inner + tile + 26, textW = (hasPic ? picL - 20 : cardR - inner - (2 * closeR + 20)) - textX;
     const float labelPx = 20, titlePx = 40, bodyPx = 29, btnPx = 26, lineH = bodyPx * 1.22f;
-    const std::string body = hidden ? "Message hidden" : al->body;
+    std::string body = hidden ? "Message hidden" : al->body;
+    if (hasPic) {
+        body.erase(linkAt, linkLen);
+        const size_t b0 = body.find_first_not_of(" \t\r\n"), b1 = body.find_last_not_of(" \t\r\n");
+        body = b0 == std::string::npos ? std::string() : body.substr(b0, b1 - b0 + 1);
+    }
     const float bodyFull = body.empty() ? 0.0f : g_fonts.regular->CalcTextSizeA(bodyPx, FLT_MAX, textW, body.c_str()).y;
     const float bodyH = std::min(bodyFull, 3 * lineH);
     const float btnH = 60;
-    const float cardH = inner + labelPx + 10 + 46 + (bodyH > 0 ? 6 + bodyH : 0) + 24 + btnH + inner;
+    const float cardH = inner + std::max(labelPx + 10 + 46 + (bodyH > 0 ? 6 + bodyH : 0), hasPic ? picH : 0.0f) + 24 + btnH + inner;
     const float midY = origin.y + H * 0.5f;
     const ImVec2 cardA(cardL, midY - cardH * 0.5f), cardB(cardR, midY + cardH * 0.5f);
     const float chipW = 600, chipH = 110;
@@ -2784,7 +2842,11 @@ static void DrawPopupWindow(Ui& ui)
     auto easeOut = [](float t) { t = std::clamp(t, 0.0f, 1.0f); return 1 - (1 - t) * (1 - t) * (1 - t); };
     float grow = 0, alpha = 1, drop = 0, scale = 1;
     bool animating = false;
-    if (pop.phase == Ui::Popup::Chip) {
+    if (pop.phase == Ui::Popup::Chip && pop.folded) { // folding back from the card
+        const float t = static_cast<float>(age / 0.24);
+        grow = 1 - easeOut(t);
+        animating = t < 1;
+    } else if (pop.phase == Ui::Popup::Chip) {
         const float t = static_cast<float>(age / 0.22);
         scale = 0.7f + 0.3f * easeOut(t);
         alpha = std::min(1.0f, t * 1.5f);
@@ -2863,6 +2925,25 @@ static void DrawPopupWindow(Ui& ui)
             dl->PopClipRect();
             y += bodyH;
         }
+        if (hasPic) {
+            y = std::max(y, top + picH);
+            const ImVec2 b0(picL, top), b1(picR, top + picH);
+            const media::Picture* pp = nullptr;
+            const std::string key = "web:" + link;
+            const ImTextureID tex = ThumbTexture(key, &pp);
+            if (tex && pp && pp->width > 0 && pp->height > 0) {
+                const float s = std::min(picW / pp->width, picH / pp->height), w = pp->width * s, h = pp->height * s;
+                const ImVec2 p0(b0.x + (picW - w) * 0.5f, b0.y + (picH - h) * 0.5f);
+                dl->AddImageRounded(tex, p0, ImVec2(p0.x + w, p0.y + h), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, static_cast<int>(255 * f)), 14);
+                if (!pp->frames.empty())
+                    g_cardAppearing[kind] = true; // an animated GIF: redrawn every frame while it shows
+            } else {
+                dl->AddRectFilled(b0, b1, U32(col::Text, 0.05f * f), 14);
+                const char* note = thumbs::Failed(key) ? "Picture didn't load" : "Loading picture...";
+                const ImVec2 ns = g_fonts.regular->CalcTextSizeA(23, FLT_MAX, 0, note);
+                dl->AddText(g_fonts.regular, 23, ImVec2((b0.x + b1.x - ns.x) * 0.5f, (b0.y + b1.y - ns.y) * 0.5f), U32(col::Dim, f), note);
+            }
+        }
         y += 24;
         // [Mute Discord for 1 hour] [Open the list]                    2 more waiting
         const bool live = pop.phase == Ui::Popup::Card && grow >= 0.999f;
@@ -2884,7 +2965,8 @@ static void DrawPopupWindow(Ui& ui)
         const ImVec2 cc(cardR - inner - closeR, top + closeR - 4);
         const bool ch = lit(kPopupClose);
         dl->AddCircleFilled(cc, closeR - 5, U32(col::Text, (view.mediaPress == kPopupClose ? 0.3f : ch ? 0.16f : 0.05f) * f), 32);
-        DrawCountdownRing(dl, cc, closeR, pop.ring, f);
+        if (!pop.eyes) // (eye mode: looking away folds it back into the chip, whose ring is the time left)
+            DrawCountdownRing(dl, cc, closeR, pop.ring, f);
         if (ch)
             dl->AddCircle(cc, closeR - 5, U32(col::Good, f), 32, 2.5f);
         dl->AddLine(ImVec2(cc.x - 8, cc.y - 8), ImVec2(cc.x + 8, cc.y + 8), U32(col::Text, f), 2.8f);
@@ -2908,6 +2990,109 @@ static void DrawPopupWindow(Ui& ui)
 
 // The list card's body (under its NOTIFICATIONS header): All / Windows / Apps tabs and Clear all,
 // the newest notifications (as many as fit), a muted app with Unmute, and two switches.
+// The voice card (kCardVoice): everyone in your Discord voice channel, a row each (avatar, a lime ring and lit row while
+// they talk, their name, a coral badge when muted or deafened), then your own Mute and Deafen. Not in a call: why, and Connect when
+// Discord said no.
+static float DrawVoiceBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float height, Ui::CardView& view, ImVec2 origin)
+{
+    if (!dl)
+        return height;
+    for (int t = 0; t < kVoiceTargets; ++t)
+        view.media[t] = ImVec4(0, 0, 0, 0);
+    auto put = [&](int t, ImVec2 a, ImVec2 b) { view.media[t] = ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y); };
+    auto lit = [&](int t) { return view.mediaHover[0] == t || view.mediaHover[1] == t || (view.eyeOn && view.eyeHover == t); };
+    // A pill button: filled when `on`.
+    auto pill = [&](int t, ImVec2 a, ImVec2 b, const char* label, bool on, const ImVec4& tint) {
+        put(t, a, b);
+        const float rr = (b.y - a.y) * 0.5f;
+        const bool hover = lit(t), pressed = view.mediaPress == t;
+        // Pointed or looked at: a lime ring around it, a little out from its edge (clear even on a filled button).
+        if (hover) {
+            dl->AddRect(ImVec2(a.x - 6, a.y - 6), ImVec2(b.x + 6, b.y + 6), U32(col::Good), rr + 6, 0, 4.0f);
+            dl->AddRectFilled(ImVec2(a.x - 6, a.y - 6), ImVec2(b.x + 6, b.y + 6), U32(col::Good, 0.12f), rr + 6);
+        }
+        if (on)
+            dl->AddRectFilled(a, b, U32(tint, pressed ? 0.75f : 1.0f), rr);
+        else
+            dl->AddRectFilled(a, b, U32(col::Text, pressed ? 0.3f : hover ? 0.2f : 0.05f), rr);
+        dl->AddRect(a, b, U32(on ? tint : col::Text, hover ? 0.95f : 0.4f), rr, 0, hover ? 3.0f : 2.0f);
+        const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(28, FLT_MAX, 0, label);
+        dl->AddText(g_fonts.semibold, 28, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), U32(on ? col::Ink : col::Text), label);
+    };
+    const discord::Voice& v = ui.voice;
+    if (v.kind != discord::Voice::InCall) {
+        const char* why = v.kind == discord::Voice::NoApp ? "No Discord app set up yet" : v.text.empty() ? "Not connected" : v.text.c_str();
+        const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(30, FLT_MAX, 0, why);
+        dl->AddText(g_fonts.semibold, 30, ImVec2(p.x + (width - ts.x) * 0.5f, p.y + height * 0.35f), U32(col::Dim), why);
+        if (v.kind == discord::Voice::Denied || v.kind == discord::Voice::Failed) {
+            const float bw = 260, bh = 64, x = p.x + (width - bw) * 0.5f, y = p.y + height * 0.35f + 70;
+            pill(kVoiceConnect, ImVec2(x, y), ImVec2(x + bw, y + bh), "Connect", false, col::Good);
+        }
+        return height;
+    }
+    // Your own buttons along the bottom.
+    const float bh = 68, by = p.y + height - bh, bw = (width - 20) * 0.5f;
+    pill(kVoiceMute, ImVec2(p.x, by), ImVec2(p.x + bw, by + bh), v.selfMute ? "Unmute" : "Mute", v.selfMute, col::Warn);
+    pill(kVoiceDeaf, ImVec2(p.x + bw + 20, by), ImVec2(p.x + width, by + bh), v.selfDeaf ? "Undeafen" : "Deafen", v.selfDeaf, col::Warn);
+    // Everyone, one to a row (past what fits, "+N more").
+    // (This card is ~0.57 mm a pixel, ~0.7 m away: names at 30 px.)
+    const float rowH = 84, rowGap = 10, s = 66, namePx = 30;
+    const int room = std::max(1, static_cast<int>((by - 20 - p.y + rowGap) / (rowH + rowGap)));
+    const int n = static_cast<int>(v.members.size()), shown = n > room ? room - 1 : n;
+    for (int i = 0; i < shown; ++i) {
+        const discord::Member& m = v.members[i];
+        const float ty = p.y + i * (rowH + rowGap);
+        const ImVec2 r0(p.x, ty), r1(p.x + width, ty + rowH);
+        dl->AddRectFilled(r0, r1, U32(m.speaking ? col::Good : col::Text, m.speaking ? 0.1f : 0.04f), rowH * 0.5f);
+        if (m.speaking)
+            dl->AddRect(r0, r1, U32(col::Good, 0.55f), rowH * 0.5f, 0, 2.5f);
+        const ImVec2 c(p.x + 9 + s * 0.5f, ty + rowH * 0.5f);
+        if (m.speaking)
+            dl->AddCircle(c, s * 0.5f + 4, U32(col::Good), 40, 4.5f);
+        const ImTextureID tex = m.avatarUrl.empty() ? ImTextureID{} : ThumbTexture("web:" + m.avatarUrl);
+        if (tex) {
+            dl->AddImageRounded(tex, ImVec2(c.x - s * 0.5f, c.y - s * 0.5f), ImVec2(c.x + s * 0.5f, c.y + s * 0.5f), ImVec2(0, 0), ImVec2(1, 1),
+                IM_COL32(255, 255, 255, 255), s * 0.5f);
+        } else {
+            dl->AddCircleFilled(c, s * 0.5f, U32(col::Accent, 0.85f), 40);
+            const std::string letter = m.name.empty() ? "?" : m.name.substr(0, 1);
+            const ImVec2 ls = g_fonts.bold->CalcTextSizeA(32, FLT_MAX, 0, letter.c_str());
+            dl->AddText(g_fonts.bold, 32, ImVec2(c.x - ls.x * 0.5f, c.y - ls.y * 0.5f), U32(col::Ink), letter.c_str());
+        }
+        // Muted / deafened: a coral badge at the row's right end.
+        float nameRight = r1.x - 24;
+        if (m.muted || m.deafened) {
+            const ImVec2 bc(r1.x - 24 - 18, c.y);
+            dl->AddCircleFilled(bc, 20, U32(col::Warn), 24);
+            if (m.deafened)
+                DrawHeadsetIcon(dl, bc, 22, U32(col::Ink));
+            else
+                DrawMicIcon(dl, bc, 22, U32(col::Ink), true, U32(col::Warn));
+            nameRight = bc.x - 30;
+        }
+        const float nx = c.x + s * 0.5f + 18;
+        const std::string name = Ellipsize(g_fonts.semibold, namePx, m.name + (m.me ? " (you)" : ""), nameRight - nx);
+        dl->AddText(g_fonts.semibold, namePx, ImVec2(nx, ty + (rowH - namePx) * 0.5f - 2), U32(m.speaking ? col::Good : col::Text), name.c_str());
+    }
+    if (n > shown) {
+        const float ty = p.y + shown * (rowH + rowGap);
+        const std::string more = "+" + std::to_string(n - shown) + " more";
+        dl->AddText(g_fonts.semibold, namePx, ImVec2(p.x + 24, ty + (rowH - namePx) * 0.5f - 2), U32(col::Dim), more.c_str());
+    }
+    if (n == 0) {
+        const char* empty = "Nobody else here";
+        const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(28, FLT_MAX, 0, empty);
+        dl->AddText(g_fonts.semibold, 28, ImVec2(p.x + (width - ts.x) * 0.5f, p.y + (by - p.y) * 0.4f), U32(col::Dim), empty);
+    }
+    // Opened by a look: a ring where your eyes are, like the notification pop-up's (no fill: it never hides anything).
+    if (view.eyeOn) {
+        const ImVec2 e(origin.x + view.eye.x, origin.y + view.eye.y);
+        dl->AddCircle(e, 15, U32(col::Pale, 0.45f), 24, 2.0f);
+        dl->AddCircleFilled(e, 3.5f, U32(col::Pale, 0.55f), 12);
+    }
+    return height;
+}
+
 static float DrawAlertsBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float height, Ui::CardView& view, ImVec2 origin)
 {
     if (!dl || !ui.alerts)
@@ -3080,8 +3265,96 @@ static float DrawAlertsBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float
     return height;
 }
 
+// Who's talking in Discord (kCardTalk): a chip (headset, how many) for as long as you're in the call, then a pill
+// per person down the card's right edge (it sits at the right of your
+// view, so they hug the outside), the newest last. Lit (lime ring) while they
+// talk; gray once they stop; kTalkGray seconds later it fades and slides out over kTalkFade.
+static void DrawTalkWindow(Ui& ui)
+{
+    constexpr int kind = kCardTalk;
+    Ui::CardView& view = ui.cards[kind];
+    view.list = nullptr;
+    view.rect = view.buttons[0] = view.buttons[1] = ImVec4(0, 0, 0, 0);
+    if (!ui.wrist.cards[kind].open)
+        return;
+    const ImVec2 origin(kCardX[kind], kCardY[kind]);
+    const float W = static_cast<float>(CardW(kind)), H = static_cast<float>(CardH(kind));
+    ImGui::SetNextWindowPos(origin);
+    ImGui::SetNextWindowSize(ImVec2(W, H));
+    ImGui::Begin("##card_talk", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    view.list = dl;
+    const double now = media::SteadyNow();
+    // (0.2 m across 400 px at 0.92 m: 0.5 mm a pixel, names at 34 px.)
+    const float rowH = 84, gap = 12, av = 68, namePx = 34;
+    float y = origin.y + 8;
+    ImVec2 lo(origin.x + W, origin.y + H), hi(origin.x, origin.y); // what's drawn (view.rect: where a look counts)
+    auto grow = [&](ImVec2 a, ImVec2 b) {
+        lo = ImVec2(std::min(lo.x, a.x), std::min(lo.y, a.y));
+        hi = ImVec2(std::max(hi.x, b.x), std::max(hi.y, b.y));
+    };
+    { // The chip on top, there all through the call: a headset and how many are in it (coral: you're muted).
+        // Look at it (or the list) for a second: the Voice card opens here.
+        const bool off = ui.voice.selfMute || ui.voice.selfDeaf;
+        const std::string count = std::to_string(ui.voice.members.size());
+        const float cw = g_fonts.bold->CalcTextSizeA(30, FLT_MAX, 0, count.c_str()).x, chipH = 60, chipW = 30 + 34 + 12 + cw + 24;
+        const ImVec2 p0(origin.x + W - 8 - chipW, y), p1(origin.x + W - 8, y + chipH);
+        const ImVec4 tint = off ? col::Warn : col::Text;
+        const float look = ui.talkLook; // looking at it: lime, filling from the left until the card opens (1 s)
+        dl->AddRectFilled(p0, p1, IM_COL32(20, 17, 48, 215), chipH * 0.5f);
+        if (look > 0) {
+            dl->PushClipRect(p0, ImVec2(p0.x + (p1.x - p0.x) * look, p1.y), true);
+            dl->AddRectFilled(p0, p1, U32(col::Good, 0.3f), chipH * 0.5f);
+            dl->PopClipRect();
+            dl->AddRect(ImVec2(p0.x - 5, p0.y - 5), ImVec2(p1.x + 5, p1.y + 5), U32(col::Good), chipH * 0.5f + 5, 0, 4.0f);
+        }
+        dl->AddRect(p0, p1, U32(tint, off ? 0.8f : 0.25f), chipH * 0.5f, 0, 2.5f);
+        DrawHeadsetIcon(dl, ImVec2(p0.x + 30 + 17, y + chipH * 0.5f), 30, U32(tint));
+        dl->AddText(g_fonts.bold, 30, ImVec2(p0.x + 30 + 34 + 12, y + (chipH - 30) * 0.5f - 2), U32(tint), count.c_str());
+        grow(p0, p1);
+        y += chipH + gap;
+    }
+    for (const Ui::TalkRow& r : ui.talk) {
+        if (y + rowH > origin.y + H)
+            break;
+        const double t = r.speaking ? 0.0 : now - r.stoppedAt;
+        const float a = t < kTalkGray ? 1.0f : std::clamp(1.0f - static_cast<float>((t - kTalkGray) / kTalkFade), 0.0f, 1.0f);
+        const std::string name = Ellipsize(g_fonts.bold, namePx, r.name, W - 16 - av - 46);
+        const float nw = g_fonts.bold->CalcTextSizeA(namePx, FLT_MAX, 0, name.c_str()).x;
+        const float pillW = av + 16 + nw + 30;
+        const float x = origin.x + W - 8 - pillW + 24 * (1 - a); // (fading: slides out to the right)
+        const ImVec2 p0(x, y), p1(x + pillW, y + rowH);
+        dl->AddRectFilled(p0, p1, IM_COL32(20, 17, 48, static_cast<int>(220 * a)), rowH * 0.5f);
+        dl->AddRect(p0, p1, r.speaking ? U32(col::Good, 0.6f * a) : U32(col::Text, 0.14f * a), rowH * 0.5f, 0, 2.5f);
+        const ImVec2 c(x + 8 + av * 0.5f, y + rowH * 0.5f);
+        if (r.speaking)
+            dl->AddCircle(c, av * 0.5f + 4, U32(col::Good, a), 40, 5.0f);
+        const ImU32 tint = r.speaking ? IM_COL32(255, 255, 255, static_cast<int>(255 * a)) : IM_COL32(120, 118, 135, static_cast<int>(255 * a));
+        if (const ImTextureID tex = r.avatarUrl.empty() ? ImTextureID{} : ThumbTexture("web:" + r.avatarUrl)) {
+            dl->AddImageRounded(tex, ImVec2(c.x - av * 0.5f, c.y - av * 0.5f), ImVec2(c.x + av * 0.5f, c.y + av * 0.5f), ImVec2(0, 0), ImVec2(1, 1), tint, av * 0.5f);
+        } else {
+            dl->AddCircleFilled(c, av * 0.5f, r.speaking ? U32(col::Accent, a) : U32(col::Dim, 0.6f * a), 40);
+            const std::string letter = r.name.empty() ? "?" : r.name.substr(0, 1);
+            const ImVec2 ls = g_fonts.bold->CalcTextSizeA(32, FLT_MAX, 0, letter.c_str());
+            dl->AddText(g_fonts.bold, 32, ImVec2(c.x - ls.x * 0.5f, c.y - ls.y * 0.5f), U32(col::Ink, a), letter.c_str());
+        }
+        dl->AddText(g_fonts.bold, namePx, ImVec2(x + av + 22, y + (rowH - namePx) * 0.5f - 2), r.speaking ? U32(col::Text, a) : U32(col::Dim, a), name.c_str());
+        if (a > 0.5f)
+            grow(p0, p1);
+        y += rowH + gap;
+    }
+    view.rect = ImVec4(lo.x - origin.x, lo.y - origin.y, hi.x - origin.x, hi.y - origin.y);
+    ImGui::End();
+}
+
 void DrawCardWindow(Ui& ui, int kind)
 {
+    if (kind == kCardTalk) {
+        DrawTalkWindow(ui);
+        return;
+    }
     if (kind == kCardPopup) {
         DrawPopupWindow(ui);
         return;
@@ -3106,7 +3379,7 @@ void DrawCardWindow(Ui& ui, int kind)
     const ImVec2 origin(kCardX[kind], kCardY[kind]);
     ImGui::SetNextWindowPos(origin);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(CardW(kind)), static_cast<float>(CardH(kind))));
-    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardPhoto ? "##card_photo" : kind == kCardAlerts ? "##card_alerts" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
+    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardPhoto ? "##card_photo" : kind == kCardAlerts ? "##card_alerts" : kind == kCardVoice ? "##card_voice" : kind == kCardTalk ? "##card_talk" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -3123,6 +3396,8 @@ void DrawCardWindow(Ui& ui, int kind)
             return DrawSoundBody(ui, d, at, contentW, view, origin);
         if (kind == kCardFiles) // fills the card (header: 2r + 10 = 44)
             return DrawFilesBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
+        if (kind == kCardVoice) // fills the card (header: 44, like Files)
+            return DrawVoiceBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
         if (kind == kCardAlerts) // fills the card (header: 44, like Files)
             return DrawAlertsBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
         if (kind == kCardPhoto) // fills the card (header: 44, like Files)

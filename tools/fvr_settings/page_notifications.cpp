@@ -14,50 +14,67 @@ namespace {
 
 const ImVec4 kSourceTone[] = { col::Accent2, col::Good, col::Pale }; // Windows, Apps, Add-ons
 
-// A tab strip on the left: All 6 | Windows 3 | Apps 2. Returns the chosen one.
-int SourceTabs(int selected, const std::vector<std::pair<std::string, int>>& tabs)
+// A tab strip on the left: All 6 | Windows 3 | Apps 2. Wider than `maxW` (many add-on tabs, big counts): it carries
+// on in a second strip under the first, so it never runs into the settings column. Returns the chosen one.
+int SourceTabs(int selected, const std::vector<std::pair<std::string, int>>& tabs, float maxW)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.9f);
     const float padX = 18 * S(), h = ImGui::GetTextLineHeight() + 14 * S(), countGap = 7 * S(), countSize = g_fonts.base * 0.68f;
+    const float pad = 3 * S(), rowGap = 8 * S();
     std::vector<float> widths;
-    float total = 0;
     for (const auto& t : tabs) {
         const std::string n = std::to_string(t.second);
         widths.push_back(ImGui::CalcTextSize(t.first.c_str()).x + countGap + g_fonts.bold->CalcTextSizeA(countSize, FLT_MAX, 0, n.c_str()).x + padX * 2);
-        total += widths.back();
+    }
+    // Which tabs go in which strip.
+    std::vector<std::pair<size_t, size_t>> rows; // [first, end)
+    float used = 0, widest = 0;
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        if (rows.empty() || (used + widths[i] + 2 * pad > maxW && i > rows.back().first)) {
+            rows.push_back({ i, i });
+            used = 0;
+        }
+        used += widths[i];
+        rows.back().second = i + 1;
+        widest = std::max(widest, used + 2 * pad);
     }
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    const float pad = 3 * S();
-    dl->AddRectFilled(p, ImVec2(p.x + total + 2 * pad, p.y + h + 2 * pad), U32(ImVec4(0.086f, 0.071f, 0.122f, 1)), (h + 2 * pad) * 0.5f);
-    dl->AddRect(p, ImVec2(p.x + total + 2 * pad, p.y + h + 2 * pad), U32(col::Track), (h + 2 * pad) * 0.5f, 0, std::max(1.5f, 1.5f * S()));
-    float x = p.x + pad;
     int chosen = selected;
-    for (size_t i = 0; i < tabs.size(); ++i) {
-        ImGui::SetCursorScreenPos(ImVec2(x, p.y + pad));
-        ImGui::PushID(static_cast<int>(i));
-        if (ImGui::InvisibleButton("tab", ImVec2(widths[i], h)))
-            chosen = static_cast<int>(i);
-        const bool hovered = ImGui::IsItemHovered();
-        ImGui::PopID();
-        const bool on = static_cast<int>(i) == selected;
-        if (on)
-            dl->AddRectFilled(ImVec2(x, p.y + pad), ImVec2(x + widths[i], p.y + pad + h), U32(col::Pale), h * 0.5f);
-        else if (hovered)
-            dl->AddRect(ImVec2(x, p.y + pad), ImVec2(x + widths[i], p.y + pad + h), U32(col::Line), h * 0.5f, 0, 1.5f * S());
-        const ImU32 ink = U32(on ? col::Ink : hovered ? col::Text : col::Dim);
-        const float ty = p.y + pad + (h - ImGui::GetTextLineHeight()) * 0.5f;
-        dl->AddText(ImVec2(x + padX, ty), ink, tabs[i].first.c_str());
-        const float nx = x + padX + ImGui::CalcTextSize(tabs[i].first.c_str()).x + countGap;
-        dl->AddText(g_fonts.bold, countSize, ImVec2(nx, ty + (ImGui::GetTextLineHeight() - countSize) * 0.62f), ink, std::to_string(tabs[i].second).c_str());
-        x += widths[i];
+    float y = p.y;
+    for (const auto& [first, end] : rows) {
+        float total = 0;
+        for (size_t i = first; i < end; ++i)
+            total += widths[i];
+        dl->AddRectFilled(ImVec2(p.x, y), ImVec2(p.x + total + 2 * pad, y + h + 2 * pad), U32(ImVec4(0.086f, 0.071f, 0.122f, 1)), (h + 2 * pad) * 0.5f);
+        dl->AddRect(ImVec2(p.x, y), ImVec2(p.x + total + 2 * pad, y + h + 2 * pad), U32(col::Track), (h + 2 * pad) * 0.5f, 0, std::max(1.5f, 1.5f * S()));
+        float x = p.x + pad;
+        for (size_t i = first; i < end; ++i) {
+            ImGui::SetCursorScreenPos(ImVec2(x, y + pad));
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::InvisibleButton("tab", ImVec2(widths[i], h)))
+                chosen = static_cast<int>(i);
+            const bool hovered = ImGui::IsItemHovered();
+            ImGui::PopID();
+            const bool on = static_cast<int>(i) == selected;
+            if (on)
+                dl->AddRectFilled(ImVec2(x, y + pad), ImVec2(x + widths[i], y + pad + h), U32(col::Pale), h * 0.5f);
+            else if (hovered)
+                dl->AddRect(ImVec2(x, y + pad), ImVec2(x + widths[i], y + pad + h), U32(col::Line), h * 0.5f, 0, 1.5f * S());
+            const ImU32 ink = U32(on ? col::Ink : hovered ? col::Text : col::Dim);
+            const float ty = y + pad + (h - ImGui::GetTextLineHeight()) * 0.5f;
+            dl->AddText(ImVec2(x + padX, ty), ink, tabs[i].first.c_str());
+            const float nx = x + padX + ImGui::CalcTextSize(tabs[i].first.c_str()).x + countGap;
+            dl->AddText(g_fonts.bold, countSize, ImVec2(nx, ty + (ImGui::GetTextLineHeight() - countSize) * 0.62f), ink, std::to_string(tabs[i].second).c_str());
+            x += widths[i];
+        }
+        y += h + 2 * pad + rowGap;
     }
     ImGui::PopFont();
-    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h + 2 * pad));
-    ImGui::Dummy(ImVec2(total + 2 * pad, 0));
+    ImGui::SetCursorScreenPos(ImVec2(p.x, y - rowGap));
+    ImGui::Dummy(ImVec2(std::min(widest, maxW), 0));
     return chosen;
 }
-
 // One on/off row (like the Watch page's): title and help on the left, the switch at the right edge.
 bool OptionRow(const char* id, const char* title, const char* detail, bool* value, bool first)
 {
@@ -166,7 +183,10 @@ void DrawNotificationsPage(Ui& ui, float width)
     }
     if (tab >= static_cast<int>(tabList.size()))
         tab = 0;
-    tab = SourceTabs(tab, tabList);
+    if (std::getenv("FVR_SHOT_ALERTS_MORE_TABS")) // (screenshots: more add-on tabs than fit on one row)
+        for (const char* n : { "Survive the Night", "SlashCo", "Battery" })
+            tabList.push_back({ n, 12 });
+    tab = SourceTabs(tab, tabList, leftW);
     const addons::Addon* tabAddon = tab >= 3 ? addonTabs[tab - 3] : nullptr;
     ImGui::Dummy(ImVec2(0, 8 * S()));
     BeginCard("alerts", leftW);
@@ -206,8 +226,12 @@ void DrawNotificationsPage(Ui& ui, float width)
 
             // Icon tile: the app's first letter in ink on the source's color.
             const ImVec2 tp = ImGui::GetCursorScreenPos();
-            dl->AddRectFilled(tp, ImVec2(tp.x + ts, tp.y + ts), U32(tone, a.read ? 0.75f : 1.0f), 14 * S());
-            {
+            const ImTextureID avatar = a.icon.empty() ? 0 : ThumbTexture("icon:" + a.icon); // the sender's (Discord)
+            if (avatar)
+                dl->AddImageRounded(avatar, tp, ImVec2(tp.x + ts, tp.y + ts), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, a.read ? 191 : 255), 14 * S());
+            else
+                dl->AddRectFilled(tp, ImVec2(tp.x + ts, tp.y + ts), U32(tone, a.read ? 0.75f : 1.0f), 14 * S());
+            if (!avatar) {
                 std::string letter = a.app.empty() ? "?" : a.app.substr(0, 1);
                 if (letter[0] >= 'a' && letter[0] <= 'z')
                     letter[0] = static_cast<char>(letter[0] - 32);
@@ -341,11 +365,15 @@ void DrawNotificationsPage(Ui& ui, float width)
     changed |= OptionRow("windows", "Windows notifications", "Discord, messages, anything that pops up on the desktop", &settings.windows, true);
     changed |= OptionRow("apps", "Apps", "VRCX and other apps that send notifications to VR overlays", &settings.apps, false);
     changed |= OptionRow("popup", "Pop up in front of me", "New ones show low in your view in VR. Off: only collected here", &settings.popup, false);
-    changed |= OptionRow("eyes", "Use my eyes (Quest Pro)", "Pop-ups wait at the top left: look for a second to open, look at a button and pull the trigger, grip puts it away", &settings.eyes, false);
-    if (settings.eyes)
+    // Eye-only options: only with eye tracking (a Quest Pro with it on). Without it, pop-ups come up in the middle.
+    if (ui.eyesAvailable)
+        changed |= OptionRow("eyes", "Use my eyes (Quest Pro)", "Pop-ups wait at the top left: look for a second to open, look at a button and pull the trigger, grip puts it away", &settings.eyes, false);
+    if (ui.eyesAvailable && settings.eyes)
         changed |= OptionRow("eyesfollow", "Follow my head", "The pop-up stays at the top left of your view as you turn. Off: it stays where it appeared", &settings.eyesFollow, false);
     changed |= OptionRow("busy", "Wait while I'm busy", "Pop-ups hold back while an add-on says you're in the middle of something", &settings.quietBusy, false);
     changed |= OptionRow("hide", "Hide message text", "For streaming: who it's from, not what they said", &settings.hideText, false);
+    if (ui.eyesAvailable)
+        changed |= OptionRow("voiceview", "Discord: who's talking in view", "People show at the top right of your view while they talk, gray when they stop, gone 2 s later; look at it for the controls. Off: the watch's headset button instead", &settings.voiceInView, false);
     if (changed)
         store->Set(settings);
 
