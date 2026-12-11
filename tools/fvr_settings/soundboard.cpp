@@ -659,6 +659,7 @@ void Board::Stop()
         m_scanThread.join();
     if (m_audioThread.joinable())
         m_audioThread.join();
+    WriteIni(); // a change in the last moment
     std::vector<Voice> dead;
     std::lock_guard l(m_mutex);
     dead.swap(m_voices);
@@ -936,9 +937,24 @@ void Board::Load()
     }
 }
 
+void Board::WriteIni()
+{
+    std::lock_guard w(m_iniWriteMutex);
+    std::string text;
+    {
+        std::lock_guard l(m_mutex);
+        if (!m_iniDirty)
+            return;
+        text.swap(m_iniText);
+        m_iniDirty = false;
+    }
+    std::ofstream f(m_ini, std::ios::trunc);
+    f << text;
+}
+
 void Board::Save() const
 {
-    std::ofstream f(m_ini, std::ios::trunc);
+    std::ostringstream f;
     f << "volume=" << m_volume << "\nhearToo=" << (m_hearToo ? 1 : 0) << "\nautoLevel=" << (m_autoLevel ? 1 : 0) << "\n";
     for (const Entry& e : m_entries) {
         const bool trimmed = e.info.trimmed || e.trimWanted;
@@ -957,6 +973,8 @@ void Board::Save() const
             else
                 f << "sound=" << s.gainDb << "|" << s.level << "|" << (s.trimmed ? 1 : 0) << "|" << s.file << "\n";
         }
+    m_iniText = f.str();
+    m_iniDirty = true; // written by the scan thread within ~0.1 s (WriteIni)
 }
 
 void Board::ScanWorker()
@@ -966,6 +984,7 @@ void Board::ScanWorker()
     auto last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     while (m_running) {
         RunJobs();
+        WriteIni();
         if (m_rescan.exchange(false) || std::chrono::steady_clock::now() - last > std::chrono::seconds(2)) {
             last = std::chrono::steady_clock::now();
             Scan();

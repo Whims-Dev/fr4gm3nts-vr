@@ -327,6 +327,8 @@ void AudioBridge::CaptureThread()
     // Every 2 s: are Steam's devices there now (added while SteamVR runs), and if we're on the
     // default output, is it still the default?
     auto lastLook = std::chrono::steady_clock::now();
+    // Windows sets this when captured sound is ready (each audio period, ~10 ms): no 2 ms polling.
+    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     while (m_running) {
         const std::wstring source = m_gameRenderId.empty() ? defaultOutput() : m_gameRenderId;
         m_gameSource = source.empty() ? 0 : m_gameRenderId.empty() ? 2 : 1;
@@ -335,8 +337,19 @@ void AudioBridge::CaptureThread()
         ComPtr<IAudioCaptureClient> capture;
         WAVEFORMATEX* mix = nullptr;
         HRESULT hr = E_FAIL;
+        bool evented = false;
         if (dev && SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) && SUCCEEDED(client->GetMixFormat(&mix))) {
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000 /* 20 ms */, 0, mix, nullptr);
+            if (ready) {
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    200000 /* 20 ms */, 0, mix, nullptr);
+                evented = SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(ready));
+                if (!evented) { // a fresh client (one Initialize each), polled as before
+                    client.Reset();
+                    hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client);
+                }
+            }
+            if (!evented && client)
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000 /* 20 ms */, 0, mix, nullptr);
             if (SUCCEEDED(hr))
                 hr = client->GetService(IID_PPV_ARGS(&capture));
             if (SUCCEEDED(hr))
@@ -355,12 +368,16 @@ void AudioBridge::CaptureThread()
             continue;
         }
         m_captureFormat = FormatName(fmt);
-        Log("audio: capturing game sound from %s (%s)", m_gameRenderId.empty() ? "the PC's default output" : "Steam Streaming Speakers",
-            m_captureFormat.c_str());
+        Log("audio: capturing game sound from %s (%s, %s)", m_gameRenderId.empty() ? "the PC's default output" : "Steam Streaming Speakers",
+            m_captureFormat.c_str(), evented ? "event-driven" : "polled");
         pending.clear();
         bool reopen = false;
         while (m_running && !reopen) {
-            Sleep(2);
+            // Nothing playing = no events: the timeout keeps the device checks below going.
+            if (evented)
+                WaitForSingleObject(ready, 20);
+            else
+                Sleep(2);
             UINT32 next = 0;
             // A failed call means the stream is gone (Windows audio restarted, the device was turned off or
             // its format changed): open it again, like the mic does. (2026-12-08: after an audio service
@@ -430,6 +447,8 @@ void AudioBridge::CaptureThread()
         }
         client->Stop();
     }
+    if (ready)
+        CloseHandle(ready);
     CoUninitialize();
 }
 // ---- microphone: play the headset mic into Steam's virtual microphone ----

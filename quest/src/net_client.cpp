@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -43,6 +44,7 @@ void NetClient::Start(const proto::Hello& hello, FrameHandler onFrame, HapticHan
     m_hello = hello;
     m_onFrame = std::move(onFrame);
     m_onHaptic = std::move(onHaptic);
+    m_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     m_running = true;
     m_thread = std::thread(&NetClient::ThreadMain, this);
 }
@@ -53,6 +55,7 @@ void NetClient::Stop()
     if (m_thread.joinable())
         m_thread.join();
     CloseSockets();
+    CloseFd(m_wake);
 }
 
 bool NetClient::GetStreamConfig(proto::StreamConfig* out)
@@ -143,18 +146,47 @@ bool NetClient::Discover(uint32_t* pcIp, uint16_t* controlPort, uint16_t* stream
 
 bool NetClient::SendControl(proto::ControlType type, const void* payload, uint32_t size)
 {
-    std::lock_guard l(m_mutex);
-    if (m_tcp < 0)
-        return false;
-    uint8_t buf[sizeof(proto::ControlHeader) + 256];
     if (size > 256)
-        return false;
+        return false; // (queued while no session runs: cleared when the next one starts)
     proto::ControlHeader h{ static_cast<uint16_t>(type), 0, size };
-    std::memcpy(buf, &h, sizeof(h));
-    if (size)
-        std::memcpy(buf + sizeof(h), payload, size);
-    const ssize_t total = static_cast<ssize_t>(sizeof(h) + size);
-    return send(m_tcp, buf, total, MSG_NOSIGNAL) == total;
+    {
+        std::lock_guard l(m_outMutex);
+        if (m_out.size() > 64 * 1024)
+            return false; // the link has been stuck for a while: these would be stale anyway
+        const uint8_t* hb = reinterpret_cast<const uint8_t*>(&h);
+        m_out.insert(m_out.end(), hb, hb + sizeof(h));
+        if (size)
+            m_out.insert(m_out.end(), static_cast<const uint8_t*>(payload), static_cast<const uint8_t*>(payload) + size);
+    }
+    if (m_wake >= 0) {
+        const uint64_t one = 1;
+        (void)!write(m_wake, &one, sizeof(one));
+    }
+    return true;
+}
+
+bool NetClient::SendControlNow(const uint8_t* bytes, size_t size)
+{
+    // Blocks at most SO_SNDTIMEO (3 s) per piece; a partial message would garble the stream, so
+    // anything short of all of it ends the session (it reconnects).
+    while (size > 0) {
+        const ssize_t n = send(m_tcp, bytes, size, MSG_NOSIGNAL);
+        if (n <= 0)
+            return false;
+        bytes += n;
+        size -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool NetClient::FlushControl()
+{
+    std::vector<uint8_t> out;
+    {
+        std::lock_guard l(m_outMutex);
+        out.swap(m_out);
+    }
+    return out.empty() || SendControlNow(out.data(), out.size());
 }
 
 void NetClient::SendTracking(const proto::TrackingPacket& packet)
@@ -166,7 +198,7 @@ void NetClient::SendTracking(const proto::TrackingPacket& packet)
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = m_pcIp;
     to.sin_port = htons(m_pcStreamPort);
-    sendto(m_udp, &packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    sendto(m_udp, &packet, sizeof(packet), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&to), sizeof(to)); // (never wait: render thread)
 }
 
 void NetClient::SendFace(const proto::FacePacket& packet)
@@ -333,16 +365,26 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
     m_framesOk = m_framesLost = 0;
     m_bytes = 0;
 
+    {
+        std::lock_guard l(m_outMutex);
+        m_out.clear(); // anything left from the last session
+    }
     m_hello.pendingUpdateCode = PendingUpdateCode();
-    SendControl(proto::ControlType::Hello, &m_hello, sizeof(m_hello));
+    {
+        uint8_t hello[sizeof(proto::ControlHeader) + sizeof(proto::Hello)];
+        const proto::ControlHeader h{ static_cast<uint16_t>(proto::ControlType::Hello), 0, sizeof(proto::Hello) };
+        std::memcpy(hello, &h, sizeof(h));
+        std::memcpy(hello + sizeof(h), &m_hello, sizeof(m_hello));
+        SendControlNow(hello, sizeof(hello));
+    }
     LOGI("connected to %s, sent hello", IpString(pcIp).c_str());
 
     std::vector<uint8_t> rx;
     std::vector<uint8_t> dgram(2048);
     std::vector<uint8_t> tcpBuf(64 * 1024); // app updates come in 32 KB pieces
     while (m_running) {
-        pollfd fds[2] = { { tcp, POLLIN, 0 }, { udp, POLLIN, 0 } };
-        const int ready = poll(fds, 2, 100);
+        pollfd fds[3] = { { tcp, POLLIN, 0 }, { udp, POLLIN, 0 }, { m_wake, POLLIN, 0 } };
+        const int ready = poll(fds, m_wake >= 0 ? 3 : 2, 100);
         if (ready < 0 && errno != EINTR)
             break;
 
@@ -426,6 +468,15 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
                 else
                     HandleVideoPacket(dgram.data(), static_cast<int>(n));
             }
+        }
+
+        if (m_wake >= 0 && (fds[2].revents & POLLIN)) {
+            uint64_t count;
+            (void)!read(m_wake, &count, sizeof(count));
+        }
+        if (!FlushControl()) {
+            LOGW("control connection stalled or lost");
+            break;
         }
 
         const uint64_t now = NowUs();

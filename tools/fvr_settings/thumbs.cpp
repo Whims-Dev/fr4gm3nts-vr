@@ -27,8 +27,23 @@ struct Entry
 {
     std::shared_ptr<const media::Picture> picture;
     bool asked = false, failed = false;
+    size_t bytes = 0; // the picture's pixels, all frames
     std::chrono::steady_clock::time_point used;
 };
+
+// All pictures together: past this, the ones shown longest ago are forgotten (a few long GIFs, at up to
+// 64 MB each, kept a minute each, could otherwise add up to gigabytes).
+constexpr size_t kCacheBytes = 256u * 1024 * 1024;
+
+size_t PictureBytes(const media::Picture* p)
+{
+    if (!p)
+        return 0;
+    size_t n = p->pixels.size();
+    for (const auto& f : p->frames)
+        n += f.size();
+    return n * sizeof(uint32_t);
+}
 
 std::mutex g_mutex;
 std::condition_variable g_wake;
@@ -123,6 +138,7 @@ void Worker()
             if (it != g_cache.end()) {
                 it->second.picture = pic;
                 it->second.failed = !pic;
+                it->second.bytes = PictureBytes(pic.get());
             }
         }
         ++g_version;
@@ -162,7 +178,20 @@ std::shared_ptr<const media::Picture> Get(const std::string& url)
         const auto keep = big ? std::chrono::seconds(10) : std::chrono::seconds(60);
         it = (big || web) && (it->second.picture || it->second.failed) && now - it->second.used > keep && it->first != url ? g_cache.erase(it) : std::next(it);
     }
-    return e.picture;
+    size_t total = 0;
+    for (const auto& [key, entry] : g_cache)
+        total += entry.bytes;
+    while (total > kCacheBytes) {
+        auto oldest = g_cache.end();
+        for (auto it = g_cache.begin(); it != g_cache.end(); ++it)
+            if (it->second.bytes && it->first != url && (oldest == g_cache.end() || it->second.used < oldest->second.used))
+                oldest = it;
+        if (oldest == g_cache.end())
+            break;
+        total -= oldest->second.bytes;
+        g_cache.erase(oldest); // (one still on screen keeps its copy; it's fetched again if asked for later)
+    }
+    return e.picture; // (never erased above: it is `url`)
 }
 
 bool Failed(const std::string& url)

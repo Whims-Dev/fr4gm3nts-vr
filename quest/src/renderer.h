@@ -33,6 +33,8 @@ public:
     // (then DrawEye reads the decoder's picture directly).
     bool ConvertVideo(int width, int height);
     void SetRgbPass(bool on) { m_useRgbPass = on; if (!on) m_rgbReady = false; }
+    // A new picture that won't be converted: draw it straight from the video (not the old copy).
+    void SkipRgb() { m_rgbReady = false; }
     bool RgbPass() const { return m_useRgbPass; }
 
     // Draws into `target` (a swapchain GL texture). eye 0 samples the left half of

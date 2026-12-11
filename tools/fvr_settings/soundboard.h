@@ -125,7 +125,8 @@ private:
     void ScanWorker();
     void Scan();
     void Load();
-    void Save() const; // caller holds m_mutex
+    void Save() const; // caller holds m_mutex: only puts the text together (the audio thread waits on m_mutex)
+    void WriteIni();   // writes what Save put together, outside m_mutex (scan thread, Stop)
     void LevelLocked(Entry& e) const;
     Voice StartVoice(const std::filesystem::path& p, const std::string& key, double total, bool toMic, bool toMe, float gain, double startSec = 0) const;
     Voice StartSound(const Entry& e, bool toMic, bool toMe) const; // a board sound (trimmed if it is)
@@ -138,6 +139,9 @@ private:
     std::thread m_audioThread, m_scanThread;
     std::atomic<bool> m_running{ false };
     mutable std::mutex m_mutex;
+    mutable std::string m_iniText;   // (m_mutex) soundboard.ini as Save last put it together
+    mutable bool m_iniDirty = false; // (m_mutex) not written yet
+    std::mutex m_iniWriteMutex;      // one write at a time
     std::vector<Entry> m_entries; // sorted by name
     std::vector<Voice> m_voices;
     std::atomic<uint64_t> m_version{ 1 };

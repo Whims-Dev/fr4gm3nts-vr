@@ -1040,7 +1040,12 @@ void App::RenderFrame()
     bool newPicture = false;
     if (gotPicture && m_renderer.SetVideoBuffer(img.buffer)) {
         newPicture = true;
-        m_renderer.ConvertVideo(static_cast<int>(m_decoder.Width()), static_cast<int>(m_decoder.Height()));
+        // The RGB copy only pays off for sharpening (3 reads per eye pixel). Without it the eye shader
+        // reads each pixel once: straight from the video is one full-size pass less.
+        if (!m_noSharpen && m_net.Settings().sharpening > 0.0f)
+            m_renderer.ConvertVideo(static_cast<int>(m_decoder.Width()), static_cast<int>(m_decoder.Height()));
+        else
+            m_renderer.SkipRgb();
         m_haveVideo = true;
         m_lastVideoFrameUs = NowUs();
         m_lastVideoIndex = img.frameIndex;
