@@ -171,16 +171,33 @@ bool NetClient::SendControl(proto::ControlType type, const void* payload, uint32
 
 bool NetClient::SendControlNow(const uint8_t* bytes, size_t size)
 {
-    // Blocks at most SO_SNDTIMEO (3 s) per piece; a partial message would garble the stream, so
-    // anything short of all of it ends the session (it reconnects).
-    while (size > 0) {
-        const ssize_t n = send(m_tcp, bytes, size, MSG_NOSIGNAL);
-        if (n <= 0)
-            return false;
-        bytes += n;
-        size -= static_cast<size_t>(n);
+    // Never waits: a stalled Wi-Fi link must not stop this thread from taking in video and audio.
+    // Whatever the socket can't take now goes out when poll says it can (messages stay whole and in order).
+    if (m_txPending.size() + size > 1024 * 1024)
+        return false; // stuck for a long while: start over
+    m_txPending.insert(m_txPending.end(), bytes, bytes + size);
+    return SendPending();
+}
+
+bool NetClient::SendPending()
+{
+    size_t sent = 0;
+    while (sent < m_txPending.size()) {
+        const ssize_t n = send(m_tcp, m_txPending.data() + sent, m_txPending.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            break;
+        return false; // the connection is gone
     }
-    return true;
+    m_txPending.erase(m_txPending.begin(), m_txPending.begin() + static_cast<ptrdiff_t>(sent));
+    const uint64_t now = NowUs();
+    if (m_txPending.empty() || sent > 0)
+        m_txStuckSinceUs = now;
+    // Nothing taken for 3 s (what the blocking send used to wait at most): the link is gone in all but name.
+    return m_txPending.empty() || now - m_txStuckSinceUs < 3000000;
 }
 
 bool NetClient::FlushControl()
@@ -190,7 +207,9 @@ bool NetClient::FlushControl()
         std::lock_guard l(m_outMutex);
         m_outSending.swap(m_out);
     }
-    return m_outSending.empty() || SendControlNow(m_outSending.data(), m_outSending.size());
+    if (!m_outSending.empty())
+        return SendControlNow(m_outSending.data(), m_outSending.size());
+    return m_txPending.empty() || SendPending();
 }
 
 void NetClient::SendTracking(const proto::TrackingPacket& packet)
@@ -345,6 +364,9 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
     }
     int one = 1;
     setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    fcntl(tcp, F_SETFL, fcntl(tcp, F_GETFL, 0) | O_NONBLOCK); // (sends never wait: SendControlNow)
+    m_txPending.clear();
+    m_txStuckSinceUs = NowUs();
 
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
     int rcvbuf = 8 * 1024 * 1024;
@@ -387,7 +409,8 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
     std::vector<uint8_t> dgram(2048);
     std::vector<uint8_t> tcpBuf(64 * 1024); // app updates come in 32 KB pieces
     while (m_running) {
-        pollfd fds[3] = { { tcp, POLLIN, 0 }, { udp, POLLIN, 0 }, { m_wake, POLLIN, 0 } };
+        const short tcpEvents = static_cast<short>(POLLIN | (m_txPending.empty() ? 0 : POLLOUT)); // (POLLOUT: room to send again)
+        pollfd fds[3] = { { tcp, tcpEvents, 0 }, { udp, POLLIN, 0 }, { m_wake, POLLIN, 0 } };
         const int ready = poll(fds, m_wake >= 0 ? 3 : 2, 100);
         if (ready < 0 && errno != EINTR)
             break;
@@ -399,6 +422,8 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
         if (fds[0].revents & POLLIN) {
             uint8_t* buf = tcpBuf.data();
             const ssize_t n = recv(tcp, buf, tcpBuf.size(), 0);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                continue; // (non-blocking: nothing after all)
             if (n <= 0) {
                 LOGW("PC closed the session");
                 break;

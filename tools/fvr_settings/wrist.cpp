@@ -33,9 +33,11 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "photo_clipboard") w.photoClipboard = v > 0.5f;
         else if (k == "photo_show") w.photoShow = v > 0.5f;
         else if (k == "stats") w.cards[0].open = v > 0.5f; // (before cards had their own keys)
-        else if (k.rfind("card", 0) == 0 && k.size() > 5 && k[4] >= '0' && k[4] - '0' < kCardCount) {
-            WristSettings::Card& c = w.cards[k[4] - '0'];
-            const std::string field = k.substr(6); // "card0_open" -> "open"
+        else if (const size_t us = k.find('_'); k.rfind("card", 0) == 0 && us > 4 && us <= 7 && // (1-3 digits)
+                 k.find_first_not_of("0123456789", 4) == us && std::atoi(k.c_str() + 4) < kCardCount) {
+            // "card12_open": every digit up to the '_' (there are more than 10 cards)
+            WristSettings::Card& c = w.cards[std::atoi(k.c_str() + 4)];
+            const std::string field = k.substr(us + 1); // "card0_open" -> "open"
             if (field == "open") c.open = v > 0.5f;
             else if (field == "floating") c.floating = v > 0.5f;
             else if (field == "width") c.width = std::clamp(v, 0.12f, 2.5f);
