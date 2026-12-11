@@ -184,10 +184,11 @@ std::shared_ptr<const media::Picture> Get(const std::string& url)
     while (total > kCacheBytes) {
         auto oldest = g_cache.end();
         for (auto it = g_cache.begin(); it != g_cache.end(); ++it)
-            if (it->second.bytes && it->first != url && (oldest == g_cache.end() || it->second.used < oldest->second.used))
+            if (it->second.bytes && it->first != url && now - it->second.used > std::chrono::seconds(1) && // (never one on screen)
+                (oldest == g_cache.end() || it->second.used < oldest->second.used))
                 oldest = it;
         if (oldest == g_cache.end())
-            break;
+            break; // all on screen: over the cap for now rather than reloading them in a loop
         total -= oldest->second.bytes;
         g_cache.erase(oldest); // (one still on screen keeps its copy; it's fetched again if asked for later)
     }

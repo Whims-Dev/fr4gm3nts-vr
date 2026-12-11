@@ -383,9 +383,10 @@ void FrameSink::EncodeThreadMain()
             if (m_copyFence) {
                 // Asleep until the GPU gets there (usually it already has).
                 while (m_copyFence->GetCompletedValue() < slot.copyFenceValue && m_running) {
-                    if (FAILED(m_copyFence->SetEventOnCompletion(slot.copyFenceValue, m_copyFenceEvent)))
-                        break;
-                    WaitForSingleObject(m_copyFenceEvent, 100);
+                    if (SUCCEEDED(m_copyFence->SetEventOnCompletion(slot.copyFenceValue, m_copyFenceEvent)))
+                        WaitForSingleObject(m_copyFenceEvent, 100);
+                    else
+                        SwitchToThread(); // (never encode a half-copied frame)
                 }
             } else {
                 while (m_context->GetData(slot.copyDone.Get(), nullptr, 0, 0) == S_FALSE && m_running)

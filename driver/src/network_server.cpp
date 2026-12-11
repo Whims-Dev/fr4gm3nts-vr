@@ -324,6 +324,13 @@ void NetworkServer::DropClient(const char* reason)
         m_clientIp = 0;
         m_haveVideoPeer = false;
     }
+    {
+        std::lock_guard l(m_sendMutex); // (nothing of this session goes to the next headset)
+        for (OutFrame& f : m_sendQueue)
+            m_spare.push_back(std::move(f.data));
+        m_sendQueue.clear();
+        m_awaitKeyframe = false;
+    }
     Log("network: headset %s (%s) disconnected: %s", name.empty() ? "?" : name.c_str(),
         IpToString(ip).c_str(), reason);
     if (m_cb.onDisconnect)
@@ -547,35 +554,46 @@ void NetworkServer::SendFrame(const EncodedFrame& frame)
         if (!m_haveVideoPeer)
             return;
     }
-    bool dropped = false;
+    bool askKeyframe = false;
     {
         std::lock_guard l(m_sendMutex);
         // Three frames waiting: the network can't keep up. Start over from a keyframe rather than
-        // fall further behind (the ones left out would break the picture until then anyway).
+        // fall further behind (the ones left out would break the picture until then anyway). They
+        // already have their numbers, so the headset sees the gap: it waits for the keyframe instead
+        // of decoding a broken picture, and counts them as lost (auto bitrate).
         if (m_sendQueue.size() >= 3) {
             for (OutFrame& f : m_sendQueue)
                 m_spare.push_back(std::move(f.data));
             m_framesDropped += m_sendQueue.size();
             m_sendQueue.clear();
-            dropped = true;
+            m_awaitKeyframe = true;
+            m_awaitSkipped = 0;
+            askKeyframe = !frame.isKeyframe;
         }
-        OutFrame f;
-        if (!m_spare.empty()) {
-            f.data = std::move(m_spare.back());
-            m_spare.pop_back();
-        }
-        f.data.assign(frame.data.begin(), frame.data.end());
-        f.keyframe = frame.isKeyframe;
-        f.trackingTimeUs = frame.trackingTimeUs;
-        std::memcpy(f.foveaCenter, frame.foveaCenter, sizeof(f.foveaCenter));
-        f.queuedAt = VsyncClock::Now();
-        if (!dropped || frame.isKeyframe)
+        if (m_awaitKeyframe && !frame.isKeyframe) {
+            // Until the keyframe comes, the encoder's other frames refer to ones the headset never got.
+            ++m_frameIndex; // (a gap, as above)
+            ++m_framesDropped;
+            if (++m_awaitSkipped % 10 == 0)
+                askKeyframe = true; // (in case that request went nowhere)
+        } else {
+            m_awaitKeyframe = false;
+            OutFrame f;
+            if (!m_spare.empty()) {
+                f.data = std::move(m_spare.back());
+                m_spare.pop_back();
+            }
+            f.data.assign(frame.data.begin(), frame.data.end());
+            f.index = m_frameIndex++; // numbered here, in encode order (the sender may lag behind)
+            f.keyframe = frame.isKeyframe;
+            f.trackingTimeUs = frame.trackingTimeUs;
+            std::memcpy(f.foveaCenter, frame.foveaCenter, sizeof(f.foveaCenter));
+            f.queuedAt = VsyncClock::Now();
             m_sendQueue.push_back(std::move(f));
-        else
-            m_spare.push_back(std::move(f.data));
+        }
     }
     m_sendCv.notify_one();
-    if (dropped && !frame.isKeyframe && m_cb.onKeyframeRequest)
+    if (askKeyframe && m_cb.onKeyframeRequest)
         m_cb.onKeyframeRequest();
 }
 
@@ -610,8 +628,10 @@ void NetworkServer::SendDatagrams(const sockaddr_in& peer, const uint8_t* wire, 
             return;
         }
         const int err = WSAGetLastError();
-        if (m_offloadWorked) {
-            ++m_sendErrors;
+        // Only "not supported" answers turn offload off; anything else (no buffers, the Wi-Fi briefly gone)
+        // is an ordinary send error.
+        if (m_offloadWorked || (err != WSAEINVAL && err != WSAEOPNOTSUPP && err != WSAENOPROTOOPT && err != WSAEMSGSIZE)) {
+            m_sendErrors += count;
             return;
         }
         // Never worked (an older Windows, or a network driver that refuses): one datagram per call from now on.
@@ -670,7 +690,7 @@ void NetworkServer::SendThread()
         h.type = static_cast<uint8_t>(proto::StreamType::Video);
         h.flags = f.keyframe ? proto::VideoFlagKeyframe : 0;
         h.packetCount = static_cast<uint16_t>(count);
-        h.frameIndex = m_frameIndex++;
+        h.frameIndex = f.index;
         h.frameSize = size;
         h.trackingTimeUs = f.trackingTimeUs;
         std::memcpy(h.foveaCenter, f.foveaCenter, sizeof(h.foveaCenter));
@@ -687,7 +707,8 @@ void NetworkServer::SendThread()
         }
 
         // Batches: at least ~0.5 ms apart (what the timer can do), at most kMaxBatch datagrams each.
-        const double window = m_pacingPct / 100.0 * interval;
+        // (an interval past ~14 ms is a stall or a dropped frame, not the frame rate: no longer windows)
+        const double window = m_pacingPct / 100.0 * std::min(interval, 0.014);
         uint32_t batches = std::max<uint32_t>(1, std::min<uint32_t>((count + 15) / 16, static_cast<uint32_t>(window / 0.0005)));
         batches = std::max(batches, (count + kMaxBatch - 1) / kMaxBatch);
         const uint32_t per = (count + batches - 1) / batches;

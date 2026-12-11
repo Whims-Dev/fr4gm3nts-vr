@@ -2899,7 +2899,7 @@ int RunOverlay()
             anyCardShown |= rt.shown;
 
         // (Not while the watch is hidden or faded out: it's drawn once it fades back in, as the versions still differ.)
-        const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid && hudShown && hudAlpha > 0.05f &&
+        const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid && hudShown && hudAlpha != 0.0f && // (-1: not faded yet)
                               (addonHost.HudVersion() != hudShownVersion || ui.wristVersion != hudShownWrist || watchVersion != hudShownWatch);
 
         // (also while the panel is closed: the watch's mic button reads the settings and levels)
@@ -2923,6 +2923,7 @@ int RunOverlay()
         }
         if (hadInput)
             lastInput = now;
+        const bool justOpened = !wasVisible; // (anything that changed while it was closed shows at once)
         wasVisible = visible;
         const bool recentInput = now - lastInput < std::chrono::milliseconds(300);
         // The panel's own texture is drawn and handed to SteamVR (which copies all 1400x900 of it) only
@@ -2930,7 +2931,9 @@ int RunOverlay()
         // just those. Its UI is still built whenever anything draws, so ImGui's state (popups, focus)
         // carries on. At least once a second for anything on it that changes by the clock.
         const bool panelDirty = recentInput || refreshed || soundsRedraw || alertsChanged || ImGui::IsAnyItemActive() || !drawnOnce ||
-                                ui.wristVersion != panelWristSeen || now - panelDrawnAt > std::chrono::seconds(1);
+                                justOpened || g_panelAnimating || ui.wristVersion != panelWristSeen || now - panelDrawnAt > std::chrono::seconds(1);
+        if (panelDirty)
+            g_panelAnimating = false; // (set again while drawing, if it still moves)
         if (panelDirty || hudDirty || anyCardDirty) {
             drawnOnce = true;
             io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());

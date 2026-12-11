@@ -1470,10 +1470,12 @@ void Host::Retain(const StoredEvent& ev)
     while (m_eventBytes > kEventBytes && m_events.size() > 1) {
         StoredEvent& old = m_events.front();
         const auto newest = m_newestSeq.find(old.topic);
-        if (newest != m_newestSeq.end() && newest->second == old.seq && m_pinned.size() < 256)
+        if (newest != m_newestSeq.end() && newest->second == old.seq && m_pinned.size() < 256) {
+            m_pinnedMaxSeq = std::max(m_pinnedMaxSeq, old.seq);
             m_pinned[old.topic] = std::move(old); // (still counted)
-        else
+        } else {
             m_eventBytes -= sizeof(StoredEvent) + old.data.capacity();
+        }
         m_events.pop_front();
     }
 }
@@ -1496,7 +1498,7 @@ void Host::DeliverEvent(Addon& a, const StoredEvent& ev, bool replaying)
 {
     if (!a.L || ev.topic >= m_names.size())
         return;
-    const std::string& topic = m_names[ev.topic];
+    const std::string topic = m_names[ev.topic]; // (a copy: a handler that emits a new name can move m_names)
     const auto it = a.handlers.find(topic);
     if (it == a.handlers.end())
         return;
@@ -1519,9 +1521,10 @@ const StoredEvent* Host::NextEvent(uint64_t afterSeq) const
 {
     // The pinned ones are all older than the window.
     const StoredEvent* best = nullptr;
-    for (const auto& [topic, e] : m_pinned)
-        if (e.seq > afterSeq && (!best || e.seq < best->seq))
-            best = &e;
+    if (afterSeq < m_pinnedMaxSeq) // (past all of them: skip the walk)
+        for (const auto& [topic, e] : m_pinned)
+            if (e.seq > afterSeq && (!best || e.seq < best->seq))
+                best = &e;
     if (best)
         return best;
     const auto it = std::upper_bound(m_events.begin(), m_events.end(), afterSeq, [](uint64_t s, const StoredEvent& e) { return s < e.seq; });
@@ -1542,8 +1545,14 @@ bool Host::CatchUp(Addon& a, double deadline)
         else if (Now() >= deadline)
             return false;
     }
-    while (a.L && a.catchUp == 2) {
-        const StoredEvent* next = NextEvent(a.replaySeq);
+    for (uint32_t n = 0; a.L && a.catchUp == 2; ++n) {
+        // No handlers: nothing to deliver, straight to the end.
+        const StoredEvent* next = a.handlers.empty() ? nullptr : NextEvent(a.replaySeq);
+        if (!next && !ProvidersLive(a)) {
+            // What it builds on is still catching up (its replayed events keep coming): wait for it,
+            // so this one doesn't go live on half the history.
+            return false;
+        }
         if (!next) {
             a.catchUp = 0;
             ++m_hudVersion; // (its wrist lines show again)
@@ -1560,9 +1569,20 @@ bool Host::CatchUp(Addon& a, double deadline)
             DeliverEvent(a, ev, ev.replayed || ev.seq <= a.liveFromSeq);
             if (Now() >= deadline)
                 return a.catchUp == 0;
+        } else if (n % 512 == 511 && Now() >= deadline) {
+            return false;
         }
     }
     return a.catchUp == 0;
+}
+
+bool Host::ProvidersLive(const Addon& a) const
+{
+    for (const std::string& ns : a.needs)
+        for (const auto& p : m_addons)
+            if (p.get() != &a && p->L && p->catchUp != 0 && std::find(p->provides.begin(), p->provides.end(), ns) != p->provides.end())
+                return false;
+    return true;
 }
 
 bool Host::Provided(const std::string& ns, const Addon* except) const
@@ -1674,7 +1694,11 @@ bool Host::ReadSource(Addon& a, size_t index, uint64_t maxBytes)
     const std::string pattern = a.sources[index].pattern;
     fs::path newest;
     fs::file_time_type newestTime{};
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
+    // Catching up: finish the file it started on (no folder listing per piece; a newer file VRChat started
+    // meanwhile is then found live, as new).
+    if (a.catchUp == 1 && !a.sources[index].file.empty())
+        newest = a.sources[index].file;
+    else for (const auto& e : fs::directory_iterator(dir, ec)) {
         if (!Api::WildMatch(pattern, e.path().filename().string()))
             continue;
         const auto t = e.last_write_time(ec);
@@ -1712,8 +1736,10 @@ bool Host::ReadSource(Addon& a, size_t index, uint64_t maxBytes)
         // file found later is new.
         src->replayEnd = first ? size : 0;
     }
-    if (size < src->offset)
+    if (size < src->offset) {
         src->offset = src->replayEnd = 0; // replaced: all of it is new
+        src->partial.clear();
+    }
     if (size == src->offset)
         return false;
     std::string chunk(static_cast<size_t>(std::min(size - src->offset, maxBytes)), '\0');
@@ -1786,10 +1812,25 @@ void Host::Update()
             if (a->enabled && a->L && a->catchUp != 0)
                 catching.push_back(a.get());
         if (!catching.empty()) {
-            const double slice = std::clamp(since * 0.25, 0.002, 0.012) / catching.size();
-            for (Addon* a : catching)
-                if (a->L && a->catchUp != 0)
-                    CatchUp(*a, Now() + slice);
+            // Each gets an even share of what is left, so time one doesn't use (one waiting for the add-on
+            // it builds on returns at once) goes to the others.
+            const double end = Now() + std::clamp(since * 0.25, 0.002, 0.012);
+            for (int pass = 0; pass < 4 && Now() < end; ++pass) { // (more passes while time is left over)
+                bool worked = false;
+                for (size_t i = 0; i < catching.size(); ++i) {
+                    Addon* a = catching[i];
+                    const double left = end - Now();
+                    if (left <= 0)
+                        break;
+                    if (!a->L || a->catchUp == 0)
+                        continue;
+                    const double t0 = Now();
+                    CatchUp(*a, t0 + left / static_cast<double>(catching.size() - i));
+                    worked |= Now() - t0 > 0.0002;
+                }
+                if (!worked)
+                    break;
+            }
         }
     }
     for (auto& [addon, id] : std::exchange(m_evicted, {})) // panels a newer one pushed out
@@ -1859,7 +1900,7 @@ void Host::SaveDisabled()
 bool Host::HasHud() const
 {
     for (const auto& a : m_addons)
-        if (a->enabled && !a->hud.empty())
+        if (a->enabled && a->catchUp == 0 && !a->hud.empty()) // (WristContent leaves out ones catching up)
             return true;
     return false;
 }

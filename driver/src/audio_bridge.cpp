@@ -341,7 +341,7 @@ void AudioBridge::CaptureThread()
         if (dev && SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) && SUCCEEDED(client->GetMixFormat(&mix))) {
             if (ready) {
                 hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    200000 /* 20 ms */, 0, mix, nullptr);
+                    500000 /* 50 ms: room for a late wake-up */, 0, mix, nullptr);
                 evented = SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(ready));
                 if (!evented) { // a fresh client (one Initialize each), polled as before
                     client.Reset();
@@ -349,7 +349,7 @@ void AudioBridge::CaptureThread()
                 }
             }
             if (!evented && client)
-                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000 /* 20 ms */, 0, mix, nullptr);
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 500000 /* 50 ms: room for a late wake-up */, 0, mix, nullptr);
             if (SUCCEEDED(hr))
                 hr = client->GetService(IID_PPV_ARGS(&capture));
             if (SUCCEEDED(hr))

@@ -579,6 +579,7 @@ std::string Board::TakeMessage()
 void Board::RunJobs()
 {
     for (;;) {
+        WriteIni(); // (between jobs: a copy or a measurement can take a while)
         Job job;
         {
             std::lock_guard l(m_mutex);
@@ -654,6 +655,7 @@ void Board::Start()
 
 void Board::Stop()
 {
+    WriteIni(); // first: the threads below can take a while to finish
     m_running = false;
     if (m_scanThread.joinable())
         m_scanThread.join();
@@ -772,40 +774,48 @@ void Board::StopAll()
 
 void Board::SetVolume(float v)
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     m_volume = std::clamp(v, 0.0f, 1.0f);
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 void Board::SetHearToo(bool on)
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     m_hearToo = on;
     for (Voice& v : m_voices)
         if (v.toMic)
             v.toMe = on;
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 void Board::SetAutoLevel(bool on)
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     m_autoLevel = on;
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 void Board::SetGainDb(int index, float db)
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     if (index < 0 || index >= static_cast<int>(m_entries.size()))
         return;
     m_entries[index].info.gainDb = std::clamp(db, kMinDb, kMaxDb);
     m_entries[index].info.level = SoundInfo::ByHand;
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 void Board::LevelLocked(Entry& e) const
@@ -820,26 +830,30 @@ void Board::LevelLocked(Entry& e) const
 
 void Board::Level(int index)
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     if (index < 0 || index >= static_cast<int>(m_entries.size()))
         return;
     LevelLocked(m_entries[index]);
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 void Board::LevelAll()
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     for (Entry& e : m_entries)
         LevelLocked(e);
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 void Board::SetTrimmed(int index, bool on)
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     if (index < 0 || index >= static_cast<int>(m_entries.size()))
         return;
     Entry& e = m_entries[index];
@@ -856,11 +870,13 @@ void Board::SetTrimmed(int index, bool on)
     }
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 void Board::TrimAll()
 {
-    std::lock_guard l(m_mutex);
+    std::unique_lock l(m_mutex);
     for (Entry& e : m_entries) {
         if (e.info.failed)
             continue;
@@ -878,6 +894,8 @@ void Board::TrimAll()
     }
     Save();
     Bump();
+    l.unlock();
+    WriteIni(); // (outside the lock the audio thread waits on)
 }
 
 // soundboard.ini: volume / hearToo / autoLevel, then one line per sound:
@@ -974,7 +992,7 @@ void Board::Save() const
                 f << "sound=" << s.gainDb << "|" << s.level << "|" << (s.trimmed ? 1 : 0) << "|" << s.file << "\n";
         }
     m_iniText = f.str();
-    m_iniDirty = true; // written by the scan thread within ~0.1 s (WriteIni)
+    m_iniDirty = true; // written by WriteIni: right after the setter lets go of the lock, else by the scan thread
 }
 
 void Board::ScanWorker()
@@ -1077,6 +1095,7 @@ void Board::Scan()
         }
     }
     for (const Todo& t : todo) { // outside the lock: a long file takes a while
+        WriteIni(); // (changes made meanwhile don't wait for the whole scan)
         if (!m_running)
             return;
         float loud = -100, peak = -100, secs = 0, head = -1, tail = -1;

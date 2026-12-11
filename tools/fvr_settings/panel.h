@@ -667,6 +667,9 @@ inline bool g_cardAppearing[kCardCount] = {};
 // When a card next needs a redraw by itself (media::SteadyNow(), 0 = no need): an animated GIF's
 // next frame. RunOverlay redraws the card then and clears it; drawing it sets the next one.
 inline double g_cardRedrawAt[kCardCount] = {};
+// Set while drawing the panel by something on it that moves by itself (the Overview's turning body view):
+// the panel is then redrawn every loop instead of once a second.
+inline bool g_panelAnimating = false;
 // Popping a card off the watch (its pop-out button): when (media::SteadyNow(), 0 = never), for the
 // lift-off motion (RunOverlay) and the explosion (its first kLandTime), outline flash, light sweep and sparks (DrawCardWindow).
 inline constexpr double kPopTime = 0.5;

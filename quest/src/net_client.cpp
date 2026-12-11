@@ -44,7 +44,10 @@ void NetClient::Start(const proto::Hello& hello, FrameHandler onFrame, HapticHan
     m_hello = hello;
     m_onFrame = std::move(onFrame);
     m_onHaptic = std::move(onHaptic);
-    m_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    {
+        std::lock_guard l(m_outMutex);
+        m_wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    }
     m_running = true;
     m_thread = std::thread(&NetClient::ThreadMain, this);
 }
@@ -55,6 +58,7 @@ void NetClient::Stop()
     if (m_thread.joinable())
         m_thread.join();
     CloseSockets();
+    std::lock_guard l(m_outMutex); // (the decoder can still be asking for a keyframe: never write to a closed fd)
     CloseFd(m_wake);
 }
 
@@ -157,10 +161,10 @@ bool NetClient::SendControl(proto::ControlType type, const void* payload, uint32
         m_out.insert(m_out.end(), hb, hb + sizeof(h));
         if (size)
             m_out.insert(m_out.end(), static_cast<const uint8_t*>(payload), static_cast<const uint8_t*>(payload) + size);
-    }
-    if (m_wake >= 0) {
-        const uint64_t one = 1;
-        (void)!write(m_wake, &one, sizeof(one));
+        if (m_wake >= 0) {
+            const uint64_t one = 1;
+            (void)!write(m_wake, &one, sizeof(one));
+        }
     }
     return true;
 }
@@ -181,12 +185,12 @@ bool NetClient::SendControlNow(const uint8_t* bytes, size_t size)
 
 bool NetClient::FlushControl()
 {
-    std::vector<uint8_t> out;
+    m_outSending.clear();
     {
         std::lock_guard l(m_outMutex);
-        out.swap(m_out);
+        m_outSending.swap(m_out);
     }
-    return out.empty() || SendControlNow(out.data(), out.size());
+    return m_outSending.empty() || SendControlNow(m_outSending.data(), m_outSending.size());
 }
 
 void NetClient::SendTracking(const proto::TrackingPacket& packet)

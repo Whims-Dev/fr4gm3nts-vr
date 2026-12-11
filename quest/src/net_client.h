@@ -105,9 +105,10 @@ private:
     std::mutex m_settingsMutex;
     proto::HeadsetSettings m_settings{ 0.25f, 1.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0 };
 
-    std::mutex m_outMutex;      // guards m_out
+    std::mutex m_outMutex;      // guards m_out and m_wake
     std::vector<uint8_t> m_out; // control messages waiting for the session thread
-    int m_wake = -1;            // eventfd: wakes the session thread's poll when m_out fills
+    std::vector<uint8_t> m_outSending; // (session thread) swapped with m_out, keeps its capacity
+    int m_wake = -1;            // eventfd: wakes the session thread's poll when m_out fills (closed in Stop)
 
     std::mutex m_mutex; // guards the fields below that other threads read
     int m_tcp = -1;

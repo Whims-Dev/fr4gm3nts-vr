@@ -279,6 +279,7 @@ private:
     void PushFields(lua_State* L, const StoredEvent& ev) const; // the event's fields as a Lua table
     void ResolveDependencies();                          // stop add-ons whose provider isn't running, start them again when it is
     bool Provided(const std::string& ns, const Addon* except) const;
+    bool ProvidersLive(const Addon& a) const; // every add-on providing what `a` needs has caught up
     // Splits log text into lines; `last` carries the timestamp for continuation lines,
     // `partial` (if given) receives an unfinished last line.
     static std::vector<LogLine> ParseLines(const std::string& text, LogLine* last, std::string* partial);
@@ -313,6 +314,7 @@ private:
     static constexpr size_t kEventBytes = 24u << 20;
     std::deque<StoredEvent> m_events;
     std::map<uint32_t, StoredEvent> m_pinned;  // topic -> its newest event, once the window moved past it
+    uint64_t m_pinnedMaxSeq = 0;                // no pinned event is newer (may be stale-high after erasing: only a shortcut)
     std::map<uint32_t, uint64_t> m_newestSeq;  // topic -> its newest event's seq
     size_t m_eventBytes = 0;
     std::vector<std::string> m_names;          // topics, namespaces and field names (NameId)

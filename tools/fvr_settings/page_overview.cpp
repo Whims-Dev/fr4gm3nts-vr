@@ -802,6 +802,7 @@ static void DrawBodyCard(Ui& ui, float width)
         ui.viewAuto = false;
     } else if (ui.viewAuto) {
         ui.viewYaw += ImGui::GetIO().DeltaTime * 22.0f;
+        g_panelAnimating = true;
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->PushClipRect(p0, ImVec2(p0.x + viewW, p0.y + viewH), true);

@@ -105,6 +105,7 @@ private:
     struct OutFrame
     {
         std::vector<uint8_t> data;
+        uint32_t index = 0; // VideoPacketHeader::frameIndex, given in SendFrame
         bool keyframe = false;
         uint64_t trackingTimeUs = 0;
         uint16_t foveaCenter[4] = {};
@@ -120,6 +121,8 @@ private:
     bool m_offloadWorked = false;               // (send thread) once it has, an error is just an error
     std::vector<uint8_t> m_wire;                // (send thread) a frame's datagrams, back to back
     std::atomic<uint64_t> m_framesDropped{ 0 };
+    bool m_awaitKeyframe = false;               // (m_sendMutex) frames were dropped: send nothing until a keyframe
+    uint32_t m_awaitSkipped = 0;                // (m_sendMutex) frames skipped while waiting (asks again every 10)
 
     // Control client (owned by the control thread; sends are serialized).
     SOCKET m_client = INVALID_SOCKET;
