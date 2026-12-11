@@ -4,6 +4,7 @@
 #include "vsync_clock.h"
 
 #include <ws2tcpip.h>
+#include <mswsock.h>
 
 #include <algorithm>
 #include <cstring>
@@ -95,12 +96,12 @@ bool NetworkServer::Start(const proto::StreamConfig& config, Callbacks callbacks
         return false;
     }
 
-    m_packet.resize(sizeof(proto::VideoPacketHeader) + proto::kMaxVideoPayload);
     m_statsStart = VsyncClock::Now();
     m_running = true;
     m_discoveryThread = std::thread(&NetworkServer::DiscoveryThread, this);
     m_controlThread = std::thread(&NetworkServer::ControlThread, this);
     m_streamThread = std::thread(&NetworkServer::StreamThread, this);
+    m_sendThread = std::thread(&NetworkServer::SendThread, this);
 
     Log("network: listening (discovery UDP %u, control TCP %u, stream UDP %u)",
         proto::kDiscoveryPort, proto::kControlPort, proto::kStreamPort);
@@ -110,6 +111,13 @@ bool NetworkServer::Start(const proto::StreamConfig& config, Callbacks callbacks
 void NetworkServer::Stop()
 {
     m_running = false;
+    {
+        std::lock_guard l(m_sendMutex);
+        m_sendQueue.clear();
+    }
+    m_sendCv.notify_all();
+    if (m_sendThread.joinable())
+        m_sendThread.join();
     // Closing sockets unblocks any thread sitting in recv/select.
     CloseSocket(m_discoverySocket);
     CloseSocket(m_listenSocket);
@@ -456,6 +464,9 @@ bool NetworkServer::SendControl(proto::ControlType type, const void* payload, ui
 
 void NetworkServer::StreamThread()
 {
+    // Head and controller poses arrive here: a late wake-up is tracking latency.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetThreadDescription(GetCurrentThread(), L"FragmentsVR tracking receive");
     uint8_t buf[2048];
     while (m_running) {
         sockaddr_in from{};
@@ -529,42 +540,188 @@ void NetworkServer::StreamThread()
 
 void NetworkServer::SendFrame(const EncodedFrame& frame)
 {
-    sockaddr_in peer;
+    if (!m_running || frame.data.empty())
+        return;
     {
         std::lock_guard l(m_peerMutex);
-        if (!m_haveVideoPeer || m_streamSocket == INVALID_SOCKET)
+        if (!m_haveVideoPeer)
             return;
-        peer = m_videoPeer;
     }
+    bool dropped = false;
+    {
+        std::lock_guard l(m_sendMutex);
+        // Three frames waiting: the network can't keep up. Start over from a keyframe rather than
+        // fall further behind (the ones left out would break the picture until then anyway).
+        if (m_sendQueue.size() >= 3) {
+            for (OutFrame& f : m_sendQueue)
+                m_spare.push_back(std::move(f.data));
+            m_framesDropped += m_sendQueue.size();
+            m_sendQueue.clear();
+            dropped = true;
+        }
+        OutFrame f;
+        if (!m_spare.empty()) {
+            f.data = std::move(m_spare.back());
+            m_spare.pop_back();
+        }
+        f.data.assign(frame.data.begin(), frame.data.end());
+        f.keyframe = frame.isKeyframe;
+        f.trackingTimeUs = frame.trackingTimeUs;
+        std::memcpy(f.foveaCenter, frame.foveaCenter, sizeof(f.foveaCenter));
+        f.queuedAt = VsyncClock::Now();
+        if (!dropped || frame.isKeyframe)
+            m_sendQueue.push_back(std::move(f));
+        else
+            m_spare.push_back(std::move(f.data));
+    }
+    m_sendCv.notify_one();
+    if (dropped && !frame.isKeyframe && m_cb.onKeyframeRequest)
+        m_cb.onKeyframeRequest();
+}
 
-    const uint32_t size = static_cast<uint32_t>(frame.data.size());
-    const uint32_t count = (size + proto::kMaxVideoPayload - 1) / proto::kMaxVideoPayload;
-    if (count == 0 || count > 0xFFFF)
-        return;
-
-    proto::VideoPacketHeader h{};
-    h.type = static_cast<uint8_t>(proto::StreamType::Video);
-    h.flags = frame.isKeyframe ? proto::VideoFlagKeyframe : 0;
-    h.packetCount = static_cast<uint16_t>(count);
-    h.frameIndex = m_frameIndex++;
-    h.frameSize = size;
-    h.trackingTimeUs = frame.trackingTimeUs;
-    std::memcpy(h.foveaCenter, frame.foveaCenter, sizeof(h.foveaCenter));
-
+// Sends datagrams [first, first + count) of a frame laid out in `wire` (each sizeof header +
+// kMaxVideoPayload bytes, the frame's last one `lastSize`). With UDP send offload, one call hands
+// Windows up to ~64 KB and it cuts them into datagrams; otherwise one sendto each.
+void NetworkServer::SendDatagrams(const sockaddr_in& peer, const uint8_t* wire, uint32_t first, uint32_t count, uint32_t lastSize)
+{
+    constexpr uint32_t kFull = sizeof(proto::VideoPacketHeader) + proto::kMaxVideoPayload;
+    const SOCKET s = m_streamSocket;
+    const uint8_t* p = wire + static_cast<size_t>(first) * kFull;
+    const size_t bytes = static_cast<size_t>(count - 1) * kFull + lastSize;
+    if (m_offload && count > 1) {
+        WSABUF buf{ static_cast<ULONG>(bytes), reinterpret_cast<CHAR*>(const_cast<uint8_t*>(p)) };
+        char control[WSA_CMSG_SPACE(sizeof(DWORD))] = {};
+        WSAMSG msg{};
+        msg.name = reinterpret_cast<LPSOCKADDR>(const_cast<sockaddr_in*>(&peer));
+        msg.namelen = sizeof(peer);
+        msg.lpBuffers = &buf;
+        msg.dwBufferCount = 1;
+        msg.Control.buf = control;
+        msg.Control.len = sizeof(control);
+        WSACMSGHDR* c = WSA_CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = IPPROTO_UDP;
+        c->cmsg_type = UDP_SEND_MSG_SIZE;
+        c->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+        const DWORD segment = kFull;
+        std::memcpy(WSA_CMSG_DATA(c), &segment, sizeof(segment));
+        DWORD sent = 0;
+        if (WSASendMsg(s, &msg, 0, &sent, nullptr, nullptr) == 0 && sent == bytes) {
+            m_offloadWorked = true;
+            return;
+        }
+        const int err = WSAGetLastError();
+        if (m_offloadWorked) {
+            ++m_sendErrors;
+            return;
+        }
+        // Never worked (an older Windows, or a network driver that refuses): one datagram per call from now on.
+        m_offload = false;
+        Log("network: UDP send offload unavailable (error %d): sending one datagram per call", err);
+    }
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t offset = i * proto::kMaxVideoPayload;
-        const uint32_t chunk = std::min(proto::kMaxVideoPayload, size - offset);
-        h.packetIndex = static_cast<uint16_t>(i);
-        std::memcpy(m_packet.data(), &h, sizeof(h));
-        std::memcpy(m_packet.data() + sizeof(h), frame.data.data() + offset, chunk);
-        const int len = static_cast<int>(sizeof(h) + chunk);
-        if (sendto(m_streamSocket, reinterpret_cast<const char*>(m_packet.data()), len, 0,
-                reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != len)
+        const int len = static_cast<int>(i + 1 == count ? lastSize : kFull);
+        if (sendto(s, reinterpret_cast<const char*>(p + static_cast<size_t>(i) * kFull), len, 0, reinterpret_cast<const sockaddr*>(&peer),
+                sizeof(peer)) != len)
             ++m_sendErrors;
     }
-    ++m_framesSent;
-    m_packetsSent += count;
-    m_bytesSent += size;
+}
+
+// Sends each queued frame: its datagrams in a few batches spread over m_pacingPct of the frame
+// interval, so the Wi-Fi access point gets a steadier stream instead of the whole frame in one burst
+// (a common cause of lost packets). A frame waiting behind it ends the spreading early.
+void NetworkServer::SendThread()
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); // (its waits between batches must end on time)
+    SetThreadDescription(GetCurrentThread(), L"FragmentsVR video send");
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    constexpr uint32_t kFull = sizeof(proto::VideoPacketHeader) + proto::kMaxVideoPayload;
+    constexpr uint32_t kMaxBatch = 63 * 1024 / kFull; // datagrams per offloaded call (under 64 KB)
+    double interval = 1.0 / 90.0, lastQueued = 0;      // between frames, smoothed
+    OutFrame f;
+    while (m_running) {
+        {
+            std::unique_lock l(m_sendMutex);
+            m_sendCv.wait(l, [&] { return !m_running || !m_sendQueue.empty(); });
+            if (!m_running)
+                break;
+            if (!f.data.empty() || f.data.capacity())
+                m_spare.push_back(std::move(f.data));
+            f = std::move(m_sendQueue.front());
+            m_sendQueue.pop_front();
+        }
+        if (lastQueued > 0)
+            interval += (std::clamp(f.queuedAt - lastQueued, 0.004, 0.034) - interval) * 0.1;
+        lastQueued = f.queuedAt;
+
+        sockaddr_in peer;
+        {
+            std::lock_guard l(m_peerMutex);
+            if (!m_haveVideoPeer || m_streamSocket == INVALID_SOCKET)
+                continue;
+            peer = m_videoPeer;
+        }
+        const uint32_t size = static_cast<uint32_t>(f.data.size());
+        const uint32_t count = (size + proto::kMaxVideoPayload - 1) / proto::kMaxVideoPayload;
+        if (count == 0 || count > 0xFFFF)
+            continue;
+
+        // Lay the datagrams out back to back: header + payload each.
+        proto::VideoPacketHeader h{};
+        h.type = static_cast<uint8_t>(proto::StreamType::Video);
+        h.flags = f.keyframe ? proto::VideoFlagKeyframe : 0;
+        h.packetCount = static_cast<uint16_t>(count);
+        h.frameIndex = m_frameIndex++;
+        h.frameSize = size;
+        h.trackingTimeUs = f.trackingTimeUs;
+        std::memcpy(h.foveaCenter, f.foveaCenter, sizeof(h.foveaCenter));
+        m_wire.resize(static_cast<size_t>(count) * kFull);
+        uint32_t lastSize = kFull;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t offset = i * proto::kMaxVideoPayload;
+            const uint32_t chunk = std::min(proto::kMaxVideoPayload, size - offset);
+            h.packetIndex = static_cast<uint16_t>(i);
+            uint8_t* out = m_wire.data() + static_cast<size_t>(i) * kFull;
+            std::memcpy(out, &h, sizeof(h));
+            std::memcpy(out + sizeof(h), f.data.data() + offset, chunk);
+            lastSize = static_cast<uint32_t>(sizeof(h) + chunk);
+        }
+
+        // Batches: at least ~0.5 ms apart (what the timer can do), at most kMaxBatch datagrams each.
+        const double window = m_pacingPct / 100.0 * interval;
+        uint32_t batches = std::max<uint32_t>(1, std::min<uint32_t>((count + 15) / 16, static_cast<uint32_t>(window / 0.0005)));
+        batches = std::max(batches, (count + kMaxBatch - 1) / kMaxBatch);
+        const uint32_t per = (count + batches - 1) / batches;
+        const double start = VsyncClock::Now();
+        for (uint32_t first = 0, b = 0; first < count; first += per, ++b) {
+            if (b > 0 && window > 0 && timer) {
+                bool behind;
+                {
+                    std::lock_guard l(m_sendMutex);
+                    behind = !m_sendQueue.empty();
+                }
+                const double wait = start + window * b / batches - VsyncClock::Now();
+                if (!behind && wait > 0.0002) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -static_cast<LONGLONG>(wait * 1e7);
+                    if (SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0))
+                        WaitForSingleObject(timer, 50);
+                }
+            }
+            const uint32_t n = std::min(per, count - first);
+            SendDatagrams(peer, m_wire.data(), first, n, first + n == count ? lastSize : kFull);
+        }
+        ++m_framesSent;
+        m_packetsSent += count;
+        m_bytesSent += size;
+    }
+    if (timer)
+        CloseHandle(timer);
+}
+
+std::string NetworkServer::SendInfo() const
+{
+    return "pacing " + std::to_string(m_pacingPct.load()) + "%, send offload " + (m_offload ? "on" : "off") +
+           ", frames dropped (network behind) " + std::to_string(m_framesDropped.load());
 }
 
 std::string NetworkServer::StatsLines()
@@ -658,7 +815,7 @@ std::string NetworkServer::StatusLine()
         name.empty() ? "?" : name.c_str(), IpToString(ip).c_str(), streaming ? "streaming" : "waiting for tracking",
         frames / elapsed, bytes * 8.0 / elapsed / 1e6, packets / elapsed, static_cast<unsigned long long>(errors),
         tracking / elapsed);
-    return line;
+    return std::string(line) + "; " + SendInfo();
 }
 
 } // namespace fvr

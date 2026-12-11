@@ -463,6 +463,17 @@ std::string DeviceProvider::HandleCommand(const std::string& cmd)
             m_network->SendHaptic(hand, std::clamp(seconds, 0.0f, 2.0f), std::max(frequency, 0.0f), std::clamp(amplitude, 0.0f, 1.0f));
         return "ok";
     }
+    if (cmd == "pacing" || cmd.rfind("pacing ", 0) == 0) {
+        // "pacing [percent]": how much of the frame interval each frame's video packets are spread
+        // over (0 = all at once, as before 2026-12-10; default 25). For trying it in VR; not saved.
+        if (!m_network)
+            return "error: no network";
+        if (cmd.size() > 7) {
+            m_network->SetPacing(std::atoi(cmd.c_str() + 7));
+            Log("network: pacing set to %d%%", m_network->Pacing());
+        }
+        return m_network->SendInfo();
+    }
     if (cmd == "restart") {
         // SteamVR's own restart flow (it asks the user and restarts cleanly).
         vr::VRServerDriverHost()->RequestRestart("FragmentsVR settings changed: restart SteamVR to apply them.", "", "", "");

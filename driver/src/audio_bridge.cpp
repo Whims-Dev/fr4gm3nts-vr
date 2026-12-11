@@ -308,6 +308,8 @@ void AudioBridge::Stop()
 void AudioBridge::CaptureThread()
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); // (late wake-ups = audio arriving in bursts)
+    SetThreadDescription(GetCurrentThread(), L"FragmentsVR game audio");
     std::vector<int16_t> pending; // interleaved stereo
     std::vector<uint8_t> packet(sizeof(proto::AudioPacketHeader) + kGameFramesPerPacket * 4);
     auto defaultOutput = [] {
@@ -477,6 +479,8 @@ void AudioBridge::OnMicPacket(const proto::AudioPacketHeader& h, const int16_t* 
 void AudioBridge::MicThread()
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetThreadDescription(GetCurrentThread(), L"FragmentsVR mic");
     const std::wstring recording = FindEndpoint(eCapture, L"Steam Streaming Microphone");
     bool firstOpen = true;
     // Reopens whenever the stream dies: changing either side's format in Sound settings (or our

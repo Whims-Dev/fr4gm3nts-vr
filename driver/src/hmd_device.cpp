@@ -599,6 +599,10 @@ bool HmdDevice::ComputeInverseDistortion(vr::HmdVector2_t* result, vr::EVREye, u
 // In direct mode SteamVR paces itself on vsync events from the driver.
 void HmdDevice::VsyncThreadMain()
 {
+    // SteamVR paces games off this: a late wake-up under a CPU-heavy game is a late frame. It sleeps
+    // almost all the time (and spins at most ~0.5 ms per frame), so the top priority costs nothing.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    SetThreadDescription(GetCurrentThread(), L"FragmentsVR vsync");
     while (m_running) {
         m_vsync.WaitForNextVsync();
         if (!m_virtualDisplay) // a virtual display reports timing through GetTimeSinceLastVsync

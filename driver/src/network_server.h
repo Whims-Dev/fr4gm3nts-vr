@@ -6,8 +6,11 @@
 
 #include <winsock2.h>
 
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -36,8 +39,14 @@ public:
     bool Start(const proto::StreamConfig& config, Callbacks callbacks);
     void Stop();
 
-    // Called on the encoder thread for every encoded frame.
+    // Called on the encoder thread for every encoded frame: copied and handed to the sender thread.
     void SendFrame(const EncodedFrame& frame);
+
+    // How much of the frame interval each frame's packets are spread over (percent, 0 = all at
+    // once). Debug request "pacing [N]" (fvrctl); not saved.
+    void SetPacing(int percent) { m_pacingPct = std::clamp(percent, 0, 50); }
+    int Pacing() const { return m_pacingPct; }
+    std::string SendInfo() const; // "pacing 25%, offload on
 
     // Replaces the stream description sent to headsets (safe to call from onHello,
     // which runs just before the reply goes out).
@@ -66,6 +75,9 @@ private:
     void DiscoveryThread();
     void ControlThread();
     void StreamThread();
+    void SendThread();
+    // One frame's datagrams, laid out back to back in `wire` from `first`, `count` of them.
+    void SendDatagrams(const sockaddr_in& peer, const uint8_t* wire, uint32_t first, uint32_t count, uint32_t lastSize);
 
     void AcceptClient();
     void DropClient(const char* reason);
@@ -88,6 +100,26 @@ private:
     std::thread m_discoveryThread;
     std::thread m_controlThread;
     std::thread m_streamThread;
+
+    // Video goes out from its own thread (SendThread): the encoder only copies each frame in.
+    struct OutFrame
+    {
+        std::vector<uint8_t> data;
+        bool keyframe = false;
+        uint64_t trackingTimeUs = 0;
+        uint16_t foveaCenter[4] = {};
+        double queuedAt = 0; // VsyncClock
+    };
+    std::thread m_sendThread;
+    std::mutex m_sendMutex;
+    std::condition_variable m_sendCv;
+    std::deque<OutFrame> m_sendQueue;          // under m_sendMutex
+    std::vector<std::vector<uint8_t>> m_spare;  // under m_sendMutex: buffers to reuse
+    std::atomic<int> m_pacingPct{ 25 };
+    std::atomic<bool> m_offload{ true };       // UDP send offload (one call per ~64 KB of datagrams)
+    bool m_offloadWorked = false;               // (send thread) once it has, an error is just an error
+    std::vector<uint8_t> m_wire;                // (send thread) a frame's datagrams, back to back
+    std::atomic<uint64_t> m_framesDropped{ 0 };
 
     // Control client (owned by the control thread; sends are serialized).
     SOCKET m_client = INVALID_SOCKET;
@@ -114,7 +146,6 @@ private:
     proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f }; // under m_peerMutex
 
     std::atomic<uint32_t> m_frameIndex{ 0 };
-    std::vector<uint8_t> m_packet;
 
     // Stats since the last StatusLine() call.
     std::atomic<uint64_t> m_framesSent{ 0 };

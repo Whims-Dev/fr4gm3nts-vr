@@ -352,6 +352,9 @@ void FrameSink::EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeU
 
 void FrameSink::EncodeThreadMain()
 {
+    // Every frame waits on this thread (encode + hand-off to the sender): ahead of the game's own threads.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetThreadDescription(GetCurrentThread(), L"FragmentsVR encoder");
     EncodedFrame frame;
     while (m_running) {
         int idx = -1;
