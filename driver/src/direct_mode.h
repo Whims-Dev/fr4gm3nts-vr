@@ -123,6 +123,8 @@ private:
     struct HandoffTiming
     {
         double lockWait = 0, acquire = 0, hold = 0, gap = 0; // worst cases, seconds (under m_mutex)
+        double holdSetup = 0, holdDraw = 0, holdEnd = 0;     // the worst hold's parts
+        uint32_t longHolds = 0;                              // frames held over kLongHold
         double lastPresent = 0;
     } m_timing;
     uint64_t m_frameCounter = 0;

@@ -112,7 +112,11 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
     NetworkServer::Callbacks cb;
     HmdDevice* hmd = m_hmd.get();
     FrameSink* sink = m_sink.get();
-    cb.onHello = [this](const proto::Hello& hello) {
+    // Nothing to stream to until a headset says hello: the preview window still shows the
+    // game, but the encoder stays idle (it used to run all night after the headset slept).
+    sink->SetPaused(true);
+    cb.onHello = [this, sink](const proto::Hello& hello) {
+        sink->SetPaused(false); // a new connection starts streaming right away, from a keyframe
         m_hmd->OnHeadsetHello(hello);
         // The headset's exact lens FOV decides where each lens center sits in the image.
         const proto::StreamConfig updated = BuildStreamConfig();
@@ -153,7 +157,7 @@ vr::EVRInitError DeviceProvider::Init(vr::IVRDriverContext* driverContext)
     };
     cb.onFeedback = [this](const proto::StreamFeedback& fb) { OnStreamFeedback(fb); };
     cb.onDisconnect = [hmd, left, right, sink] {
-        sink->SetPaused(false); // a new connection starts streaming right away
+        sink->SetPaused(true); // no one to send video to; onHello starts it again
         hmd->OnHeadsetDisconnected();
         left->MarkDisconnected();
         right->MarkDisconnected();

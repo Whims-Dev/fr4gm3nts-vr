@@ -32,6 +32,8 @@ EXCEPTION_POINTERS* g_info = nullptr;
 DWORD g_thread = 0;
 wchar_t g_dumpPath[MAX_PATH * 2];
 LPTOP_LEVEL_EXCEPTION_FILTER g_previousFilter = nullptr;
+std::atomic<bool> g_clean{ false }; // MarkCleanShutdown ran
+wchar_t g_exitPath[MAX_PATH * 2];   // %LOCALAPPDATA%\FragmentsVR\last_exit.txt
 
 std::wstring KnownFolder(const KNOWNFOLDERID& id)
 {
@@ -186,6 +188,38 @@ LONG WINAPI OnUnhandled(EXCEPTION_POINTERS* info)
     return g_previousFilter ? g_previousFilter(info) : EXCEPTION_CONTINUE_SEARCH;
 }
 
+// vrserver is quitting through Windows' normal exit (it called exit itself) without our Cleanup.
+// A process killed from outside (TerminateProcess: Task Manager, a watchdog, another program) never
+// gets here, so the next start can tell the two apart; the stack says who called the exit.
+// Runs from DllMain under the loader lock, every other thread already gone: kernel32 and snprintf only.
+void WriteExitRecord()
+{
+    if (g_clean.load() || !g_exitPath[0])
+        return;
+    HANDLE f = CreateFileW(g_exitPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char line[400];
+    snprintf(line, sizeof(line), "Exited: %04d-%02d-%02d %02d:%02d:%02d.%03d, thread %lu\r\nWho called the exit (innermost first):\r\n",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentThreadId());
+    WriteAll(f, line);
+    void* frames[48];
+    const USHORT n = CaptureStackBackTrace(0, 48, frames, nullptr);
+    for (USHORT i = 0; i < n; ++i) {
+        HMODULE mod = nullptr;
+        char path[MAX_PATH] = "?";
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(frames[i]), &mod))
+            GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* name = std::strrchr(path, '\\') ? std::strrchr(path, '\\') + 1 : path;
+        const unsigned long long offset = mod ? static_cast<unsigned long long>(static_cast<const char*>(frames[i]) - reinterpret_cast<const char*>(mod)) : 0;
+        snprintf(line, sizeof(line), "  %s+0x%llX\r\n", name, offset);
+        WriteAll(f, line);
+    }
+    CloseHandle(f);
+}
+
 std::string ReadAll(const std::filesystem::path& p)
 {
     std::ifstream in(p, std::ios::binary);
@@ -209,7 +243,8 @@ std::filesystem::path SteamVrLogFolder()
 }
 
 // The last session left its flag: SteamVR ended without our Cleanup and nothing caught a crash.
-void ReportUnexpectedEnd(const std::string& startedAt)
+// exitRecord: what WriteExitRecord left (empty: the process didn't go through Windows' exit).
+void ReportUnexpectedEnd(const std::string& startedAt, const std::string& exitRecord)
 {
     const std::filesystem::path logs = SteamVrLogFolder();
     std::string prev = logs.empty() ? std::string() : ReadAll(logs / L"vrserver.previous.txt");
@@ -233,6 +268,27 @@ void ReportUnexpectedEnd(const std::string& startedAt)
     const size_t first = lines.size() > 80 ? lines.size() - 80 : 0;
     const std::string lastLine = lines.empty() ? std::string() : lines.back();
 
+    // When the PC last started ("YYYY-MM-DD HH:MM:SS" sorts like the time it is).
+    FILETIME nowFt;
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER u{};
+    u.LowPart = nowFt.dwLowDateTime;
+    u.HighPart = nowFt.dwHighDateTime;
+    u.QuadPart -= GetTickCount64() * 10'000ull;
+    FILETIME bootFt{ u.LowPart, u.HighPart }, bootLocal{};
+    SYSTEMTIME boot{};
+    FileTimeToLocalFileTime(&bootFt, &bootLocal);
+    FileTimeToSystemTime(&bootLocal, &boot);
+    char bootText[40];
+    snprintf(bootText, sizeof(bootText), "%04d-%02d-%02d %02d:%02d:%02d", boot.wYear, boot.wMonth, boot.wDay, boot.wHour, boot.wMinute, boot.wSecond);
+    const bool rebooted = std::string(bootText) > startedAt;
+
+    const char* what = !exitRecord.empty()
+        ? "SteamVR (vrserver.exe) quit on its own: it called Windows' exit without shutting the driver down"
+        : rebooted ? "SteamVR (vrserver.exe) ended with the PC: Windows restarted (or lost power) during the session"
+                   : "SteamVR (vrserver.exe) ended without going through Windows' exit: most likely killed from outside "
+                     "(Task Manager, a watchdog, another program)";
+
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t stamp[32];
@@ -240,15 +296,18 @@ void ReportUnexpectedEnd(const std::string& startedAt)
     const std::filesystem::path txt = std::filesystem::path(g_folder) / (std::wstring(stamp) + L" SteamVR closed unexpectedly.txt");
     std::ofstream out(txt, std::ios::binary);
     out << "FragmentsVR crash report\r\n"
-        << "What: SteamVR (vrserver.exe) ended without shutting down, and no crash was caught\r\n"
-        << "Noticed: when SteamVR started again\r\n"
+        << "What: " << what << "\r\n"
+        << "No crash was caught. Noticed: when SteamVR started again\r\n"
         << "That session started: " << startedAt << "\r\n"
         << "Its log ended with: " << lastLine.substr(0, 24) << "\r\n"
-        << "It may have been killed (Task Manager, a force-close) or crashed in a way nothing could catch.\r\n"
-        << "\r\nThe end of SteamVR's log from that session (" << (logs / L"vrserver.previous.txt").string() << "):\r\n";
+        << "The PC started: " << bootText << "\r\n";
+    if (!exitRecord.empty())
+        out << "\r\n" << exitRecord;
+    out << "\r\nThe end of SteamVR's log from that session (" << (logs / L"vrserver.previous.txt").string() << "):\r\n";
     for (size_t i = first; i < lines.size(); ++i)
         out << lines[i] << "\r\n";
-    Log("crash report: the last SteamVR session ended unexpectedly; saved %ls", txt.c_str());
+    Log("crash report: the last SteamVR session ended unexpectedly (%s); saved %ls",
+        !exitRecord.empty() ? "it quit on its own" : rebooted ? "the PC restarted" : "most likely killed from outside", txt.c_str());
 }
 
 } // namespace
@@ -282,9 +341,13 @@ void InstallCrashRecorder()
         const std::filesystem::path dir = std::filesystem::path(local) / L"FragmentsVR";
         std::filesystem::create_directories(dir, ec);
         g_flagPath = (dir / L"driver_running.txt").wstring();
+        const std::wstring exitPath = (dir / L"last_exit.txt").wstring();
         const std::string startedAt = ReadAll(g_flagPath);
+        const std::string exitRecord = ReadAll(exitPath);
+        DeleteFileW(exitPath.c_str());
         if (!startedAt.empty() && !g_folder.empty())
-            ReportUnexpectedEnd(startedAt);
+            ReportUnexpectedEnd(startedAt, exitRecord);
+        wcsncpy_s(g_exitPath, exitPath.c_str(), _TRUNCATE);
         SYSTEMTIME t;
         GetLocalTime(&t);
         char now[40];
@@ -298,8 +361,17 @@ void InstallCrashRecorder()
 
 void MarkCleanShutdown()
 {
+    g_clean = true;
     if (!g_flagPath.empty())
         DeleteFileW(g_flagPath.c_str());
 }
 
 } // namespace fvr
+
+// lpReserved set on DLL_PROCESS_DETACH: the whole process is exiting, not just this DLL unloading.
+extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved)
+{
+    if (reason == DLL_PROCESS_DETACH && reserved)
+        fvr::WriteExitRecord();
+    return TRUE;
+}

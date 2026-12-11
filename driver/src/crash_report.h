@@ -9,6 +9,9 @@
 // - Any other crash that reaches Windows' unhandled-exception filter in vrserver is caught too.
 // - SteamVR ending without our Cleanup (killed, or a crash nothing caught: 2026-12-09 16:04 it
 //   just vanished) is noticed on the next start: a report with the end of SteamVR's previous log.
+//   It says which way it ended: vrserver quitting on its own (Windows' exit runs our DllMain, which
+//   saves the stack of whoever called it to %LOCALAPPDATA%\FragmentsVR\last_exit.txt), the PC
+//   restarting, or neither (killed from outside: nothing in the process runs).
 //
 // The .txt has what happened, where, and our last log lines (kept in memory as they're logged).
 

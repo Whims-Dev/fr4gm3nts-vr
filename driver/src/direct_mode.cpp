@@ -363,6 +363,8 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
     uint16_t centers[4] = {};
     int slot = -1;
     ID3D11Texture2D* target = BeginPacking(&slot, centers);
+    const double setUp = VsyncClock::Now();
+    double drawn = setUp;
     if (target) {
         // First layer is the scene; later ones (dashboard, overlays) blend on top.
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -372,6 +374,7 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
                     DrawLayerEye(tex->second, layers[i].bounds[eye], eye, i > 0);
             }
         }
+        drawn = VsyncClock::Now();
         EndPacking();
     }
     if (sync)
@@ -380,7 +383,18 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
     const double released = VsyncClock::Now();
     m_timing.lockWait = std::max(m_timing.lockWait, acquireStart - entered);
     m_timing.acquire = std::max(m_timing.acquire, acquired - acquireStart);
-    m_timing.hold = std::max(m_timing.hold, released - acquired);
+    // Which part of a long hold was slow (fovea + slot, the draw calls, or letting go), and how
+    // often it happens: the worst case alone can't tell one bad frame in 900 from many.
+    const double hold = released - acquired;
+    if (hold > m_timing.hold) {
+        m_timing.hold = hold;
+        m_timing.holdSetup = setUp - acquired;
+        m_timing.holdDraw = drawn - setUp;
+        m_timing.holdEnd = released - drawn;
+    }
+    constexpr double kLongHold = 0.005;
+    if (hold > kLongHold)
+        ++m_timing.longHolds;
     if (m_timing.lastPresent > 0)
         m_timing.gap = std::max(m_timing.gap, entered - m_timing.lastPresent);
     m_timing.lastPresent = entered;
@@ -394,7 +408,8 @@ void DirectModeCompositor::Present(vr::SharedTextureHandle_t syncTexture)
         uint64_t trackingTime = 0;
         if (!layers.empty() && m_matchPose)
             trackingTime = m_matchPose(layers[0].pose);
-        if (trackingTime == 0 && ++m_unmatchedFrames % 300 == 1)
+        // (Not counted while nothing is encoded: with no headset there are no samples to match.)
+        if (trackingTime == 0 && !m_sink->Paused() && ++m_unmatchedFrames % 300 == 1)
             Log("direct mode: couldn't match a frame's render pose to a headset sample (%llu so far)",
                 static_cast<unsigned long long>(m_unmatchedFrames));
         m_sink->EndFrame(slot, ++m_frameCounter, trackingTime, centers);
@@ -534,9 +549,11 @@ void DirectModeCompositor::PostPresent(const Throttling_t*)
     if (++m_pacedFrames % 900 == 0) { // ~10 s
         std::lock_guard l(m_mutex);
         Log("direct mode, last 900 frames: %llu handed over early in the vsync interval; worst case: "
-            "%.1f ms waiting for our lock, %.1f ms to take the frame, %.1f ms holding it, %.1f ms between frames",
+            "%.1f ms waiting for our lock, %.1f ms to take the frame, %.1f ms holding it (%.1f setting up, %.1f drawing, "
+            "%.1f letting go), %.1f ms between frames; %u frames held over 5 ms",
             static_cast<unsigned long long>(m_lateFrames), m_timing.lockWait * 1e3, m_timing.acquire * 1e3,
-            m_timing.hold * 1e3, m_timing.gap * 1e3);
+            m_timing.hold * 1e3, m_timing.holdSetup * 1e3, m_timing.holdDraw * 1e3, m_timing.holdEnd * 1e3,
+            m_timing.gap * 1e3, m_timing.longHolds);
         m_lateFrames = 0;
         const double last = m_timing.lastPresent;
         m_timing = {};

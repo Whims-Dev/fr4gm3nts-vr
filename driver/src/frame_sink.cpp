@@ -436,6 +436,8 @@ std::string FrameSink::StartRecording(double seconds)
 {
     if (m_encoderFailed) // (m_encoder itself belongs to the present/encoder threads)
         return "error: encoder isn't running (is SteamVR showing anything yet?)";
+    if (m_paused)
+        return "error: nothing is being encoded right now (no headset connected, or it's in its own menu)";
     seconds = std::clamp(seconds, 0.5, 120.0);
 
     std::filesystem::path dir = m_config.recordDir.empty() ? DefaultRecordDir()
