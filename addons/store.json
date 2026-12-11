@@ -31,9 +31,9 @@
                    {
                        "file":  "vrchat_notify.lua",
                        "name":  "VRChat notifications",
-                       "version":  "1.0",
+                       "version":  "1.1",
                        "description":  "Invites, join and friend requests, videos that didn\u0027t play, VRChat closing to update, who came and went each hour and the worlds you visited, in the Notifications list. Invites, failed videos and VRChat closing pop up in front of you (each can be turned off).",
-                       "sha256":  "8f7e2b09a10d0790d396cc080c9a8f05e2a5c96da15b77621e66845f44ae16fb"
+                       "sha256":  "cbf71cd286838a8bb2d1ee0d991913c82bd420e61417be08ce087166f193090f"
                    },
                    {
                        "file":  "vrchat_survive_the_night.lua",

@@ -264,7 +264,7 @@ static HudGroups WristContent(const Ui& ui)
     HudGroups groups;
     if (ui.addons)
         for (const auto& a : ui.addons->List())
-            if (a->enabled && !a->hud.empty())
+            if (a->enabled && !a->hud.empty() && a->catchUp == 0) // (not while it fast-forwards through the log)
                 groups.push_back({ a.get(), &a->hud });
     static const std::vector<addons::HudLine> sample = { { "WRIST DISPLAY", 0.75f, 0, "label" }, { "12:34", 2.6f, 0 },
         { "Adjust it on the Add-ons page", 0.8f, 0x9AA3B5 } };
@@ -2938,8 +2938,17 @@ static void DrawPopupWindow(Ui& ui)
                 const float s = std::min(picW / pp->width, picH / pp->height), w = pp->width * s, h = pp->height * s;
                 const ImVec2 p0(b0.x, b0.y + (picH - h) * 0.5f); // (lined up with the text)
                 dl->AddImageRounded(tex, p0, ImVec2(p0.x + w, p0.y + h), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, static_cast<int>(255 * f)), 14);
-                if (!pp->frames.empty())
-                    g_cardAppearing[kind] = true; // an animated GIF: redrawn every frame while it shows
+                if (!pp->frames.empty() && pp->totalMs > 0) {
+                    // An animated GIF: redrawn when its next frame is due (ThumbTexture picks the frame
+                    // from the same clock), not every loop: most GIFs change 10-25 times a second.
+                    int at = static_cast<int>(std::fmod(media::SteadyNow() * 1000.0, static_cast<double>(pp->totalMs))), fr = 0;
+                    while (fr + 1 < static_cast<int>(pp->delaysMs.size()) && at >= pp->delaysMs[fr])
+                        at -= pp->delaysMs[fr++];
+                    const int left = fr < static_cast<int>(pp->delaysMs.size()) ? pp->delaysMs[fr] - at : 0;
+                    const double due = media::SteadyNow() + std::clamp(left, 10, 200) / 1000.0;
+                    if (g_cardRedrawAt[kind] <= 0 || due < g_cardRedrawAt[kind])
+                        g_cardRedrawAt[kind] = due;
+                }
             } else {
                 dl->AddRectFilled(b0, b1, U32(col::Text, 0.05f * f), 14);
                 const char* note = thumbs::Failed(key) ? "Picture didn't load" : "Loading picture...";

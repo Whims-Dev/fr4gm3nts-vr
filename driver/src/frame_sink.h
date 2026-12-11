@@ -5,7 +5,7 @@
 
 #include <openvr_driver.h>
 
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -91,7 +91,8 @@ private:
     struct Slot
     {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-        Microsoft::WRL::ComPtr<ID3D11Query> copyDone;
+        Microsoft::WRL::ComPtr<ID3D11Query> copyDone; // (used when the GPU fence isn't available)
+        uint64_t copyFenceValue = 0;                    // m_copyFence reaches this when the copy is done
         std::atomic<int> state{ SlotFree };
         uint64_t frameId = 0;
         double presentTime = 0.0;
@@ -110,6 +111,12 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;
+    // The present thread signals this after each frame's copy; the encoder thread sleeps on an
+    // event until it's reached, instead of spinning on a query while the GPU is behind.
+    Microsoft::WRL::ComPtr<ID3D11Fence> m_copyFence;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> m_context4;
+    uint64_t m_copyFenceValue = 0; // (present thread)
+    HANDLE m_copyFenceEvent = nullptr; // (encoder thread)
     uint64_t m_adapterLuid = 0;
 
 

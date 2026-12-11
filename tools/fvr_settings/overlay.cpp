@@ -69,6 +69,22 @@ static void FormatClock(std::string* time, std::string* date)
 
 // How far ahead the frame being made now will be on screen (the usual OpenVR estimate:
 // the rest of this frame plus the display's own delay).
+// The headset's refresh rate and vsync-to-photons delay. They hardly ever change, so they're read
+// from SteamVR at most every 2 s instead of twice per call (each read is a call into vrserver).
+static void DisplayTiming(vr::IVRSystem* sys, float* hz, float* toPhotons)
+{
+    static float cachedHz = 0, cachedToPhotons = 0;
+    static std::chrono::steady_clock::time_point readAt{};
+    const auto now = std::chrono::steady_clock::now();
+    if (readAt == std::chrono::steady_clock::time_point{} || now - readAt > std::chrono::seconds(2)) {
+        readAt = now;
+        cachedHz = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_DisplayFrequency_Float);
+        cachedToPhotons = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_SecondsFromVsyncToPhotons_Float);
+    }
+    *hz = cachedHz;
+    *toPhotons = cachedToPhotons;
+}
+
 static float SecondsToPhotons()
 {
     vr::IVRSystem* sys = vr::VRSystem();
@@ -78,8 +94,8 @@ static float SecondsToPhotons()
     uint64_t frame = 0;
     if (!sys->GetTimeSinceLastVsync(&sinceVsync, &frame))
         return 0.0f;
-    const float hz = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_DisplayFrequency_Float);
-    const float toPhotons = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_SecondsFromVsyncToPhotons_Float);
+    float hz = 0, toPhotons = 0;
+    DisplayTiming(sys, &hz, &toPhotons);
     const float frameTime = hz > 1 ? 1.0f / hz : 1.0f / 90.0f;
     return std::clamp(frameTime - sinceVsync + toPhotons, 0.0f, 0.1f);
 }
@@ -415,6 +431,8 @@ int RunOverlay()
     vr::VROverlayHandle_t hud = vr::k_ulOverlayHandleInvalid;
     vr::VROverlay()->CreateOverlay(kHudKey, "FragmentsVR add-ons", &hud);
     uint64_t hudShownVersion = 0, hudShownWrist = 0, wristPlaced = 0;
+    uint64_t panelWristSeen = 0; // the watch settings the panel's texture was last drawn with
+    auto panelDrawnAt = std::chrono::steady_clock::now();
     bool hudShown = false;
     std::error_code ec;
     auto wristFileTime = std::filesystem::last_write_time(addonHost.Folder() / "wrist.ini", ec);
@@ -456,6 +474,7 @@ int RunOverlay()
     uint64_t lyricsSeen = 0;
     long long mediaTick = -1; // the playing song's second + lyric line last drawn
     uint64_t mediaSeen = 0, watchVersion = 1, hudShownWatch = 0;
+    uint64_t watchOnlyBumps = 0; // the watch's own redraws (mic glow, ink): not the Now playing card's
     const uint64_t sessionStart = SteamVrStartTime(); // the watch's "in VR" timer counts from here
     // The watch's cards (performance, add-on panels, media, soundboard, files, keyboard, photo, pop-up,
     // notifications): each its own overlay and texture, above the
@@ -485,6 +504,11 @@ int RunOverlay()
         vr::HmdMatrix34_t twoHandStart{};
         float twoHandStartWidth = 0;
         vr::HmdMatrix34_t grabOffset{};
+        // What SteamVR was last told (each Set* is a call into vrserver: sent only on a change).
+        float sentAlpha = -1;
+        int headAs = 0;               // riding the headset as: 0 no, 1 voice, 2 talk, 3 pop-up
+        float headWidth = 0;
+        vr::HmdMatrix34_t headRel{};
     } cardRt[kCardCount];
     for (int k = 0; k < kCardCount; ++k) {
         cardRt[k].texture.Create(device.Get(), CardW(k), CardH(k));
@@ -625,6 +649,14 @@ int RunOverlay()
         const bool alertsChanged = alertStore.Update(); // (the tab's list and the bell's dot)
         const bool dashboardOpen = vr::VROverlay()->IsDashboardVisible();
         const bool adjusting = dashboardOpen && visible && ui.page == watchPage;
+        // Our driver's controller input (grips, triggers, buttons, driver-space poses, gaze): asked for
+        // ONCE per loop and read by the play space, the watch grab and the pointers below (each ask is
+        // a blocking round trip through vrserver).
+        char gripsReply[512] = {}; // (the gaze comes last: the whole reply is ~280 characters)
+        if (vr::IVRDebug* debug = vr::VRDebug())
+            debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", gripsReply, sizeof(gripsReply));
+        vr::HmdMatrix34_t headNow{}; // the head (standing), for "is this card in view" below
+        bool headNowValid = false;
         {
             // ---- Play space: hands and head in the raw tracking universe + the buttons from our driver.
             playspace::Frame f;
@@ -636,10 +668,8 @@ int RunOverlay()
             // Predicted to when this frame reaches your eyes, so the room turns in step with what you see.
             float ahead = 0;
             {
-                float sinceVsync = 0;
-                vr::ETrackedPropertyError pe = vr::TrackedProp_Success;
-                const float hz = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_DisplayFrequency_Float, &pe);
-                const float toPhotons = sys->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_SecondsFromVsyncToPhotons_Float, &pe);
+                float sinceVsync = 0, hz = 0, toPhotons = 0;
+                DisplayTiming(sys, &hz, &toPhotons);
                 if (hz > 1 && sys->GetTimeSinceLastVsync(&sinceVsync, nullptr))
                     ahead = std::clamp(1.0f / hz - sinceVsync + toPhotons, 0.0f, 0.1f);
             }
@@ -656,9 +686,7 @@ int RunOverlay()
                     std::memcpy(f.hand[h].m, raw[d].mDeviceToAbsoluteTracking.m, sizeof(f.hand[h].m));
                 }
             }
-            char reply[512] = {};
-            if (vr::IVRDebug* debug = vr::VRDebug())
-                debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
+            const char* reply = gripsReply;
             float in[8] = {};
             unsigned buttons[2] = {};
             int used = 0;
@@ -862,6 +890,7 @@ int RunOverlay()
                 if (step != micGlowStep) {
                     micGlowStep = step;
                     ++watchVersion;
+                    ++watchOnlyBumps;
                 }
             }
             if (now - lastBatteryPoll > std::chrono::seconds(2)) {
@@ -920,11 +949,8 @@ int RunOverlay()
                 right ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
             const vr::TrackedDeviceIndex_t other = vr::VRSystem()->GetTrackedDeviceIndexForControllerRole(
                 right ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
-            char reply[256] = {};
-            if (vr::IVRDebug* debug = vr::VRDebug())
-                debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
             float grips[2] = {};
-            std::sscanf(reply, "%f %f", &grips[0], &grips[1]);
+            std::sscanf(gripsReply, "%f %f", &grips[0], &grips[1]);
             const float grip = grips[right ? 0 : 1]; // the other hand's
             vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
             vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, poses, vr::k_unMaxTrackedDeviceCount);
@@ -1336,6 +1362,10 @@ int RunOverlay()
             vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
             vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, SecondsToPhotons(), poses, vr::k_unMaxTrackedDeviceCount);
             auto valid = [&](vr::TrackedDeviceIndex_t d) { return d < vr::k_unMaxTrackedDeviceCount && poses[d].bPoseIsValid; };
+            if (valid(vr::k_unTrackedDeviceIndex_Hmd)) {
+                headNow = poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
+                headNowValid = true;
+            }
             const vr::TrackedDeviceIndex_t wearer = handDev[wearHand];
             const vr::HmdMatrix34_t H = valid(wearer) ? poses[wearer].mDeviceToAbsoluteTracking : vr::HmdMatrix34_t{};
             bool anyFloating = false;
@@ -1346,9 +1376,7 @@ int RunOverlay()
             float in[8] = {};
             unsigned buttons[2] = {};
             {
-                char reply[512] = {}; // (the gaze comes last: the whole reply is ~280 characters)
-                if (vr::IVRDebug* debug = vr::VRDebug())
-                    debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", reply, sizeof(reply));
+                const char* reply = gripsReply;
                 std::sscanf(reply, "%f %f %f %f %f %f %f %f %u %u", &in[0], &in[1], &in[2], &in[3], &in[4], &in[5], &in[6], &in[7], &buttons[0],
                     &buttons[1]);
                 // Newer drivers end with the gaze: after 10 numbers and 3 poses of 8, "valid x y z".
@@ -2651,16 +2679,54 @@ int RunOverlay()
         vr::HmdMatrix34_t H{};
         // The inked outlines boil: a new drawing ~8 times a second while the watch is in view.
         const int inkFrame = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() / 125 % kInkFrames);
+        auto cardAlpha = [](CardRuntime& rt, float a) {
+            if (a != rt.sentAlpha) {
+                rt.sentAlpha = a;
+                vr::VROverlay()->SetOverlayAlpha(rt.overlay, a);
+            }
+        };
+        // A card riding the headset at a fixed spot: placed once, not every loop.
+        auto placeOnHead = [&](CardRuntime& rt, int as, float width, const vr::HmdMatrix34_t& rel) {
+            if (rt.headAs != as || rt.headWidth != width || std::memcmp(&rt.headRel, &rel, sizeof(rel)) != 0) {
+                rt.headAs = as;
+                rt.headWidth = width;
+                rt.headRel = rel;
+                vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, width);
+                vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, vr::k_unTrackedDeviceIndex_Hmd, &rel);
+            }
+            cardAlpha(rt, 1.0f);
+        };
+        bool inkTick = false;
         if (inkFrame != g_inkFrame) {
             g_inkFrame = inkFrame;
-            if (hudShown && hudAlpha > 0.05f)
+            inkTick = true;
+            if (hudShown && hudAlpha > 0.05f) {
                 ++watchVersion;
-            for (CardRuntime& rt : cardRt) // (only cards in view redraw)
-                ++rt.version;
+                ++watchOnlyBumps;
+            }
         }
-        for (int k = 0; k < kCardCount; ++k)
+        const double steadyNow = media::SteadyNow();
+        for (int k = 0; k < kCardCount; ++k) {
             if (g_cardAppearing[k] || CardPopping(k) || CardReturning(k) || CardLanding(k) || CardClosing(k)) // effects play at full frame rate
                 ++cardRt[k].version;
+            if (g_cardRedrawAt[k] > 0 && steadyNow >= g_cardRedrawAt[k]) { // (a GIF's next frame)
+                g_cardRedrawAt[k] = 0;
+                ++cardRt[k].version;
+            }
+        }
+        // Whether a floating card placed in the room is in front of you (within ~70 degrees of where
+        // the head points): the ink boil redraws only those, not every open card in the room.
+        auto inFront = [&](const float (*pose)[4]) {
+            if (!headNowValid)
+                return true;
+            const float v[3] = { pose[0][3] - headNow.m[0][3], pose[1][3] - headNow.m[1][3], pose[2][3] - headNow.m[2][3] };
+            const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (len < 0.05f)
+                return true;
+            // (the head looks down its -Z)
+            const float ahead = -(headNow.m[0][2] * v[0] + headNow.m[1][2] * v[1] + headNow.m[2][2] * v[2]) / len;
+            return ahead > 0.34f;
+        };
         const bool panelsChanged = addonHost.HudVersion() != addonPanelSeen;
         addonPanelSeen = addonHost.HudVersion();
         for (int k = 0; k < kCardCount; ++k) {
@@ -2689,9 +2755,18 @@ int RunOverlay()
             }
             if (IsAddonCard(k) && panelsChanged) // an add-on changed a panel
                 ++rt.version;
-            if (k == kCardMedia && rt.watchSeen != watchVersion) { // Now playing shows what the watch does
-                rt.watchSeen = watchVersion;
+            if (k == kCardMedia && rt.watchSeen != watchVersion - watchOnlyBumps) { // Now playing shows what the watch does
+                rt.watchSeen = watchVersion - watchOnlyBumps; // (but not the mic glow or the watch's ink)
                 ++rt.version;
+            }
+            if (inkTick && wanted) {
+                // The ink boil: only cards you can see. Held, riding the headset or flying back: in view.
+                // Floating in the room: if in front of you. On the wrist: while the watch is shown.
+                const bool headRiding = (k == kCardVoice && voiceHeadLocked) || k == kCardTalk || (k == kCardPopup && popHead && c.floating);
+                const bool held = c.floating && rt.holder >= 0;
+                const bool inView = !c.floating ? hudShown && hudAlpha > 0.05f : held || headRiding || inFront(c.pose);
+                if (inView || CardReturning(k))
+                    ++rt.version;
             }
             if (wanted) {
                 if (c.floating && rt.holder >= 0 && rt.scaler < 0) {
@@ -2700,30 +2775,25 @@ int RunOverlay()
                     // two, it's placed in the room each frame from both hands, below.)
                     vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width);
                     vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, rt.holderDevice, &rt.grabOffset);
-                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    cardAlpha(rt, 1.0f);
+                    rt.headAs = 0;
                     rt.onHand = true;
                     rt.placedFloating = false;
                 } else if (k == kCardVoice && voiceHeadLocked) { // opened by a look at the talking list: in its spot (and while it switches off)
                     static const vr::HmdMatrix34_t rel = HeadOffset(kVoiceLookSide, kVoiceLookUp, kTalkAhead);
-                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, kVoiceLookWidth);
-                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, vr::k_unTrackedDeviceIndex_Hmd, &rel);
-                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    placeOnHead(rt, 1, kVoiceLookWidth, rel);
                     rt.onHand = false;
                     rt.placedFloating = false;
                 } else if (k == kCardTalk) { // who's talking: always riding the headset
                     static const vr::HmdMatrix34_t rel = HeadOffset(kTalkSide, kTalkUp, kTalkAhead);
-                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, kTalkWidth);
-                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, vr::k_unTrackedDeviceIndex_Hmd, &rel);
-                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    placeOnHead(rt, 2, kTalkWidth, rel);
                     rt.onHand = false;
                     rt.placedFloating = false;
                 } else if (k == kCardPopup && popHead && c.floating) {
                     // Eye mode, following the head: SteamVR keeps it on the headset, so it moves with you
                     // with no lag. (Placed in the room again if it stops following.)
                     const vr::HmdMatrix34_t rel = EyePopupOffset();
-                    vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width);
-                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, vr::k_unTrackedDeviceIndex_Hmd, &rel);
-                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                    placeOnHead(rt, 3, c.width, rel);
                     rt.onHand = false;
                     rt.placedFloating = false;
                 } else if (c.floating) {
@@ -2742,7 +2812,8 @@ int RunOverlay()
                         }
                         vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, width);
                         vr::VROverlay()->SetOverlayTransformAbsolute(rt.overlay, vr::TrackingUniverseStanding, &pose);
-                        vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f);
+                        cardAlpha(rt, 1.0f);
+                        rt.headAs = 0;
                         rt.placedFloating = true;
                         rt.moved = popping; // (popping: placed once more, exactly, when it ends)
                     }
@@ -2762,7 +2833,8 @@ int RunOverlay()
                     const vr::HmdMatrix34_t pose = Blend(rt.returnFrom, to, turn, move);
                     vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, rt.returnWidth + (widthTo - rt.returnWidth) * turn);
                     vr::VROverlay()->SetOverlayTransformAbsolute(rt.overlay, vr::TrackingUniverseStanding, &pose);
-                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, 1.0f + (hudAlpha - 1.0f) * turn);
+                    cardAlpha(rt, 1.0f + (hudAlpha - 1.0f) * turn);
+                    rt.headAs = 0;
                     rt.onHand = false;
                     rt.placedFloating = true; // (so it's placed on the wrist when it lands)
                 } else {
@@ -2783,13 +2855,15 @@ int RunOverlay()
                         const vr::HmdMatrix34_t pose = StatsOverlayTransform(ui.wrist, rt.placedTop);
                         vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, ui.wrist.size / 100.0f * kStatsWidth / kHudWidth);
                         vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, hand, &pose);
+                        rt.headAs = 0;
                     }
-                    vr::VROverlay()->SetOverlayAlpha(rt.overlay, hudAlpha);
+                    cardAlpha(rt, hudAlpha);
                 }
             } else if (rt.shown) {
                 rt.shown = false;
                 vr::VROverlay()->HideOverlay(rt.overlay);
                 rt.shownVersion = 0;
+                rt.headAs = 0;
                 rt.placedTop = -1;
                 rt.placedHand = vr::k_unTrackedDeviceIndexInvalid;
                 rt.holder = rt.scaler = -1;
@@ -2824,7 +2898,8 @@ int RunOverlay()
         for (const CardRuntime& rt : cardRt)
             anyCardShown |= rt.shown;
 
-        const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid &&
+        // (Not while the watch is hidden or faded out: it's drawn once it fades back in, as the versions still differ.)
+        const bool hudDirty = hud != vr::k_ulOverlayHandleInvalid && hudShown && hudAlpha > 0.05f &&
                               (addonHost.HudVersion() != hudShownVersion || ui.wristVersion != hudShownWrist || watchVersion != hudShownWatch);
 
         // (also while the panel is closed: the watch's mic button reads the settings and levels)
@@ -2850,14 +2925,24 @@ int RunOverlay()
             lastInput = now;
         wasVisible = visible;
         const bool recentInput = now - lastInput < std::chrono::milliseconds(300);
-        if (recentInput || refreshed || soundsRedraw || alertsChanged || ImGui::IsAnyItemActive() || !drawnOnce || hudDirty || anyCardDirty) {
+        // The panel's own texture is drawn and handed to SteamVR (which copies all 1400x900 of it) only
+        // when the panel changed; the watch's and cards' changes (the ink boil alone is 8 a second) draw
+        // just those. Its UI is still built whenever anything draws, so ImGui's state (popups, focus)
+        // carries on. At least once a second for anything on it that changes by the clock.
+        const bool panelDirty = recentInput || refreshed || soundsRedraw || alertsChanged || ImGui::IsAnyItemActive() || !drawnOnce ||
+                                ui.wristVersion != panelWristSeen || now - panelDrawnAt > std::chrono::seconds(1);
+        if (panelDirty || hudDirty || anyCardDirty) {
             drawnOnce = true;
             io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
             last = now;
-            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, true, cardRtvs);
+            RenderTo(context.Get(), panelDirty ? panel.rtv.Get() : nullptr, link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, true, cardRtvs);
             if (hudDirty)
                 submitHud();
             submitCards();
+        }
+        if (panelDirty) {
+            panelDrawnAt = now;
+            panelWristSeen = ui.wristVersion;
             vr::Texture_t tex{ panel.texture.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
             const vr::EVROverlayError texErr = vr::VROverlay()->SetOverlayTexture(overlay, &tex);
             static vr::EVROverlayError lastTexErr = vr::VROverlayError_None; // (logged when it changes, not every frame)

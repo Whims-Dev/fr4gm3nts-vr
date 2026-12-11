@@ -664,6 +664,9 @@ inline bool g_cardFx = false;
 // RunOverlay redraws those every frame, since a card otherwise only redraws when it changes).
 inline constexpr float kSpark = 0.03f, kSquash = 0.08f, kAppearTime = 0.2f;
 inline bool g_cardAppearing[kCardCount] = {};
+// When a card next needs a redraw by itself (media::SteadyNow(), 0 = no need): an animated GIF's
+// next frame. RunOverlay redraws the card then and clears it; drawing it sets the next one.
+inline double g_cardRedrawAt[kCardCount] = {};
 // Popping a card off the watch (its pop-out button): when (media::SteadyNow(), 0 = never), for the
 // lift-off motion (RunOverlay) and the explosion (its first kLandTime), outline flash, light sweep and sparks (DrawCardWindow).
 inline constexpr double kPopTime = 0.5;

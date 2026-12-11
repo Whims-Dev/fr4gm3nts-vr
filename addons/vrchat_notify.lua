@@ -24,7 +24,7 @@ addon = {
     description = "Invites, join and friend requests, videos that didn't play, VRChat closing to update, "
         .. "who came and went each hour and the worlds you visited, in the Notifications list. "
         .. "Invites, failed videos and VRChat closing pop up in front of you (each can be turned off).",
-    version = "1.0",
+    version = "1.1",
     requires = "vrchat",
 }
 
@@ -194,10 +194,16 @@ local function video_line(message, time)
 end
 
 -- ---- people, by the hour
+local hour_from, hour_to -- the hour last worked out (os.date/os.time on every line was most of this add-on's cost)
 local function hour_of(time)
+    if hour_from and time >= hour_from and time < hour_to then
+        return hour_from
+    end
     local t = os.date("*t", math.floor(time))
     t.min, t.sec = 0, 0
-    return os.time(t)
+    hour_from = os.time(t)
+    hour_to = hour_from + 3600
+    return hour_from
 end
 
 local function close_hour()

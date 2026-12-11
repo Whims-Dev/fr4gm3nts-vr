@@ -1225,16 +1225,15 @@ void Host::Load(Addon& a)
     for (const auto& h : a.handlers)
         a.needs.insert(h.first.substr(0, h.first.find('.')));
     // Followed logs: what's in the current file is replayed first (so an add-on loaded mid-session
-    // knows what happened before), then new lines as they come. Then the events already published.
-    if (!m_demo) {
-        SetReplaying(a, true);
-        for (size_t i = 0; i < a.sources.size() && a.L; ++i)
-            ReadSource(a, i);
-        if (a.L)
-            SetReplaying(a, false);
-    }
-    ReplayEvents(a);
+    // knows what happened before), then the events already published, then it's live. A long VRChat
+    // log takes seconds to go through, so it's done a slice per Update (CatchUp), not all now.
+    a.catchUp = m_demo ? 2 : 1;
+    a.replaySeq = 0;
+    a.liveFromSeq = m_eventSeq;
+    a.catchUpStart = Now();
     Log("add-ons: loaded " + a.fileName + (a.error.empty() ? "" : " (" + a.error + ")"));
+    if (a.L)
+        CatchUp(a, m_demo ? 1e300 : Now() + 0.002);
     ResolveDependencies();
 }
 
@@ -1245,10 +1244,24 @@ void Host::Unload(Addon& a)
         a.L = nullptr;
         a.handlers.clear();
         a.sources.clear();
+        a.catchUp = 0;
         // Whatever this add-on published goes with it, and add-ons built on it stop until it's back
         // (they'd keep stale state otherwise): they replay everything when it loads again.
         for (const std::string& ns : a.provides) {
-            m_events.erase(std::remove_if(m_events.begin(), m_events.end(), [&](const Event& e) { return e.ns == ns; }), m_events.end());
+            const auto id = m_nameIds.find(ns);
+            if (id != m_nameIds.end()) {
+                const uint32_t n = id->second;
+                m_events.erase(std::remove_if(m_events.begin(), m_events.end(), [&](const StoredEvent& e) { return e.ns == n; }), m_events.end());
+                for (auto it = m_pinned.begin(); it != m_pinned.end();)
+                    it = it->second.ns == n ? m_pinned.erase(it) : std::next(it);
+                for (auto it = m_newestSeq.begin(); it != m_newestSeq.end();) // (its topics: "ns.")
+                    it = m_names[it->first].compare(0, ns.size() + 1, ns + ".") == 0 ? m_newestSeq.erase(it) : std::next(it);
+                m_eventBytes = 0;
+                for (const StoredEvent& e : m_events)
+                    m_eventBytes += sizeof(StoredEvent) + e.data.capacity();
+                for (const auto& [t, e] : m_pinned)
+                    m_eventBytes += sizeof(StoredEvent) + e.data.capacity();
+            }
             for (auto& other : m_addons)
                 if (other.get() != &a && other->L && other->needs.count(ns)) {
                     Unload(*other);
@@ -1347,62 +1360,209 @@ void Host::DeliverLine(Addon& a, const std::string& id, const std::string& line)
     Call(a, "on_log_line", 2);
 }
 
-void Host::Emit(Addon& from, Event ev)
+uint32_t Host::NameId(const std::string& name, bool field)
 {
-    constexpr size_t kMaxEvents = 200000; // kept so add-ons loaded later catch up (the oldest go first)
-    ev.seq = ++m_eventSeq;
-    const bool replayed = ev.replayed;
-    m_events.push_back(ev);
-    if (m_events.size() > kMaxEvents)
-        m_events.erase(m_events.begin(), m_events.begin() + kMaxEvents / 10);
-    for (auto& a : m_addons) {
-        if (a.get() == &from || !a->enabled || !a->L)
-            continue;
-        if (a->handlers.count(ev.topic))
-            DeliverEvent(*a, ev, replayed);
+    const auto it = m_nameIds.find(name);
+    if (it != m_nameIds.end())
+        return it->second;
+    if (field && m_names.size() >= 4096) // (an add-on making up field names as it goes: those are stored as text)
+        return UINT32_MAX;
+    m_names.push_back(name);
+    m_nameIds.emplace(name, static_cast<uint32_t>(m_names.size() - 1));
+    return static_cast<uint32_t>(m_names.size() - 1);
+}
+
+// Packed fields: per field a u32 name id (UINT32_MAX: a u8 length and the name follow), a kind byte
+// (s, n, b) and the value (u32 length + bytes, a double, or one byte).
+StoredEvent Host::Pack(const Event& ev)
+{
+    StoredEvent st;
+    st.seq = ev.seq;
+    st.topic = NameId(ev.topic, false);
+    st.ns = NameId(ev.ns, false);
+    st.replayed = ev.replayed;
+    auto put = [&](const void* p, size_t n) { st.data.append(static_cast<const char*>(p), n); };
+    size_t size = 0;
+    for (const auto& f : ev.fields)
+        size += 4 + 1 + 1 + f.first.size() + 4 + f.second.s.size() + 8;
+    st.data.reserve(size);
+    for (const auto& f : ev.fields) {
+        const uint32_t id = NameId(f.first, true);
+        put(&id, 4);
+        if (id == UINT32_MAX) {
+            const uint8_t n = static_cast<uint8_t>(std::min<size_t>(f.first.size(), 255));
+            put(&n, 1);
+            put(f.first.data(), n);
+        }
+        switch (f.second.kind) {
+        case Value::Kind::String: {
+            st.data += 's';
+            const uint32_t n = static_cast<uint32_t>(f.second.s.size());
+            put(&n, 4);
+            put(f.second.s.data(), n);
+            break;
+        }
+        case Value::Kind::Number:
+            st.data += 'n';
+            put(&f.second.n, 8);
+            break;
+        case Value::Kind::Bool:
+            st.data += f.second.b ? 'T' : 'F';
+            break;
+        }
+    }
+    st.data.shrink_to_fit();
+    return st;
+}
+
+void Host::PushFields(lua_State* L, const StoredEvent& ev) const
+{
+    lua_createtable(L, 0, 4);
+    const char* p = ev.data.data();
+    const char* end = p + ev.data.size();
+    std::string inlineName;
+    while (p + 5 <= end) {
+        uint32_t id = 0;
+        std::memcpy(&id, p, 4);
+        p += 4;
+        const char* name = nullptr;
+        if (id == UINT32_MAX) {
+            const uint8_t n = static_cast<uint8_t>(*p++);
+            inlineName.assign(p, std::min<size_t>(n, end - p));
+            p += n;
+            name = inlineName.c_str();
+        } else {
+            name = id < m_names.size() ? m_names[id].c_str() : "?";
+        }
+        if (p >= end)
+            break;
+        const char kind = *p++;
+        if (kind == 's' && p + 4 <= end) {
+            uint32_t n = 0;
+            std::memcpy(&n, p, 4);
+            p += 4;
+            n = static_cast<uint32_t>(std::min<size_t>(n, end - p));
+            lua_pushlstring(L, p, n);
+            p += n;
+        } else if (kind == 'n' && p + 8 <= end) {
+            double d = 0;
+            std::memcpy(&d, p, 8);
+            p += 8;
+            lua_pushnumber(L, d);
+        } else if (kind == 'T' || kind == 'F') {
+            lua_pushboolean(L, kind == 'T');
+        } else {
+            break;
+        }
+        lua_setfield(L, -2, name);
     }
 }
 
-void Host::DeliverEvent(Addon& a, const Event& ev, bool replaying)
+void Host::Retain(const StoredEvent& ev)
 {
-    const auto it = a.handlers.find(ev.topic);
-    if (!a.L || it == a.handlers.end())
+    m_newestSeq[ev.topic] = ev.seq;
+    if (const auto it = m_pinned.find(ev.topic); it != m_pinned.end()) { // a newer one of its topic is here now
+        m_eventBytes -= sizeof(StoredEvent) + it->second.data.capacity();
+        m_pinned.erase(it);
+    }
+    m_events.push_back(ev);
+    m_eventBytes += sizeof(StoredEvent) + ev.data.capacity();
+    while (m_eventBytes > kEventBytes && m_events.size() > 1) {
+        StoredEvent& old = m_events.front();
+        const auto newest = m_newestSeq.find(old.topic);
+        if (newest != m_newestSeq.end() && newest->second == old.seq && m_pinned.size() < 256)
+            m_pinned[old.topic] = std::move(old); // (still counted)
+        else
+            m_eventBytes -= sizeof(StoredEvent) + old.data.capacity();
+        m_events.pop_front();
+    }
+}
+
+void Host::Emit(Addon& from, Event ev)
+{
+    ev.seq = ++m_eventSeq;
+    const StoredEvent st = Pack(ev);
+    Retain(st);
+    for (auto& a : m_addons) {
+        // (one still catching up gets it in turn, from the retained events: see CatchUp)
+        if (a.get() == &from || !a->enabled || !a->L || a->catchUp != 0)
+            continue;
+        if (a->handlers.count(ev.topic))
+            DeliverEvent(*a, st, st.replayed);
+    }
+}
+
+void Host::DeliverEvent(Addon& a, const StoredEvent& ev, bool replaying)
+{
+    if (!a.L || ev.topic >= m_names.size())
+        return;
+    const std::string& topic = m_names[ev.topic];
+    const auto it = a.handlers.find(topic);
+    if (it == a.handlers.end())
         return;
     const std::vector<int> refs = it->second; // (a handler could change the list)
     for (int ref : refs) {
         if (!a.L)
             return; // an error stopped it
         lua_rawgeti(a.L, LUA_REGISTRYINDEX, ref);
-        lua_createtable(a.L, 0, static_cast<int>(ev.fields.size()) + 1);
-        for (const auto& f : ev.fields) {
-            switch (f.second.kind) {
-            case Value::Kind::String: lua_pushlstring(a.L, f.second.s.data(), f.second.s.size()); break;
-            case Value::Kind::Number: lua_pushnumber(a.L, f.second.n); break;
-            case Value::Kind::Bool: lua_pushboolean(a.L, f.second.b ? 1 : 0); break;
-            }
-            lua_setfield(a.L, -2, f.first.c_str());
-        }
+        PushFields(a.L, ev);
         if (replaying)
             SetReplaying(a, true);
-        const std::string what = "event " + ev.topic;
+        const std::string what = "event " + topic;
         Call(a, what.c_str(), 1);
         if (replaying)
             SetReplaying(a, false);
     }
 }
 
-// Every event published so far, in order, to an add-on that just loaded.
-void Host::ReplayEvents(Addon& a)
+const StoredEvent* Host::NextEvent(uint64_t afterSeq) const
 {
-    if (!a.L || a.handlers.empty())
-        return;
-    const size_t n = m_events.size();
-    for (size_t i = 0; i < n && i < m_events.size() && a.L; ++i) {
-        if (!a.handlers.count(m_events[i].topic))
-            continue;
-        const Event ev = m_events[i];
-        DeliverEvent(a, ev, true);
+    // The pinned ones are all older than the window.
+    const StoredEvent* best = nullptr;
+    for (const auto& [topic, e] : m_pinned)
+        if (e.seq > afterSeq && (!best || e.seq < best->seq))
+            best = &e;
+    if (best)
+        return best;
+    const auto it = std::upper_bound(m_events.begin(), m_events.end(), afterSeq, [](uint64_t s, const StoredEvent& e) { return s < e.seq; });
+    return it == m_events.end() ? nullptr : &*it;
+}
+
+// A slice of an add-on's catching up (until `deadline`): first its followed logs' contents (in 8 KB
+// pieces), then every event retained so far, in order; then it's live. Returns true once it is.
+bool Host::CatchUp(Addon& a, double deadline)
+{
+    constexpr uint64_t kPiece = 8 * 1024;
+    while (a.L && a.catchUp == 1) {
+        bool more = false;
+        for (size_t i = 0; i < a.sources.size() && a.L; ++i)
+            more |= ReadSource(a, i, kPiece);
+        if (!more)
+            a.catchUp = 2;
+        else if (Now() >= deadline)
+            return false;
     }
+    while (a.L && a.catchUp == 2) {
+        const StoredEvent* next = NextEvent(a.replaySeq);
+        if (!next) {
+            a.catchUp = 0;
+            ++m_hudVersion; // (its wrist lines show again)
+            if (!m_demo) {
+                char s[160];
+                std::snprintf(s, sizeof(s), "add-ons: %s caught up (%.1f s)", a.fileName.c_str(), Now() - a.catchUpStart);
+                Log(s);
+            }
+            break;
+        }
+        a.replaySeq = next->seq;
+        if (next->topic < m_names.size() && a.handlers.count(m_names[next->topic])) {
+            const StoredEvent ev = *next; // (a handler can publish, which can move the retained ones)
+            DeliverEvent(a, ev, ev.replayed || ev.seq <= a.liveFromSeq);
+            if (Now() >= deadline)
+                return a.catchUp == 0;
+        }
+    }
+    return a.catchUp == 0;
 }
 
 bool Host::Provided(const std::string& ns, const Addon* except) const
@@ -1505,8 +1665,9 @@ static fs::path SourceFolder(const LogSource& s)
 }
 
 // Follows one log: the newest file matching its pattern. The first time, what's in the file is delivered
-// (the caller has fvr.replaying on); after that, what's new, and a newer file is read from its start.
-void Host::ReadSource(Addon& a, size_t index)
+// (with fvr.replaying on); after that, what's new, and a newer file is read from its start. At most
+// `maxBytes` at a time: returns true if more is waiting.
+bool Host::ReadSource(Addon& a, size_t index, uint64_t maxBytes)
 {
     std::error_code ec;
     const fs::path dir = SourceFolder(a.sources[index]);
@@ -1523,13 +1684,12 @@ void Host::ReadSource(Addon& a, size_t index)
         }
     }
     if (newest.empty())
-        return;
+        return false;
     const uint64_t size = fs::file_size(newest, ec);
     if (ec)
-        return;
+        return false;
     LogSource* src = &a.sources[index];
     const std::string id = src->id;
-    std::string text;
     if (newest != src->file) {
         const bool first = src->file.empty();
         src->file = newest;
@@ -1541,36 +1701,38 @@ void Host::ReadSource(Addon& a, size_t index)
             lua_pushlstring(a.L, id.data(), id.size());
             lua_pushlstring(a.L, src->fileName.data(), src->fileName.size());
             if (!Call(a, "on_log_file", 2))
-                return;
+                return false;
         } else if (a.L) {
             lua_pop(a.L, 1);
         }
         if (index >= a.sources.size())
-            return;
+            return false;
         src = &a.sources[index];
-        if (first) {
-            // What's already in it, up to its current end.
-            text = ReadFile(newest);
-            text.resize(std::min<size_t>(text.size(), size));
-            src->offset = text.size();
-        }
+        // The first file's contents up to its current end are what happened before (replayed); a newer
+        // file found later is new.
+        src->replayEnd = first ? size : 0;
     }
-    if (text.empty()) {
-        if (size < src->offset)
-            src->offset = 0; // replaced
-        if (size == src->offset)
-            return;
+    if (size < src->offset)
+        src->offset = src->replayEnd = 0; // replaced: all of it is new
+    if (size == src->offset)
+        return false;
+    std::string chunk(static_cast<size_t>(std::min(size - src->offset, maxBytes)), '\0');
+    {
         std::ifstream f(src->file, std::ios::binary);
         f.seekg(static_cast<std::streamoff>(src->offset));
-        std::string chunk(static_cast<size_t>(size - src->offset), '\0');
         f.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
         chunk.resize(static_cast<size_t>(f.gcount()));
-        src->offset += chunk.size();
-        text = std::move(chunk);
     }
-    text = src->partial + text;
+    if (chunk.empty())
+        return false;
+    const uint64_t textStart = src->offset - src->partial.size(); // (where `text` starts in the file)
+    src->offset += chunk.size();
+    const bool more = src->offset < size;
+    const uint64_t replayEnd = src->replayEnd;
+    std::string text = src->partial + chunk;
     src->partial.clear();
     size_t start = 0;
+    bool replaying = false;
     while (start < text.size() && a.L) {
         const size_t nl = text.find('\n', start);
         if (nl == std::string::npos) {
@@ -1582,16 +1744,25 @@ void Host::ReadSource(Addon& a, size_t index)
         start = nl + 1;
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
-        if (!line.empty())
-            DeliverLine(a, id, line);
+        if (line.empty())
+            continue;
+        const bool old = textStart + start <= replayEnd;
+        if (old != replaying) {
+            replaying = old;
+            SetReplaying(a, old);
+        }
+        DeliverLine(a, id, line);
     }
+    if (replaying)
+        SetReplaying(a, false);
+    return more && a.L && index < a.sources.size();
 }
 
 void Host::ReadSources()
 {
     m_lastLogPoll = Now();
     for (auto& a : m_addons)
-        if (a->enabled && a->L)
+        if (a->enabled && a->L && a->catchUp == 0) // (one catching up reads its logs in CatchUp)
             for (size_t i = 0; i < a->sources.size() && a->L; ++i)
                 ReadSource(*a, i);
 }
@@ -1605,6 +1776,22 @@ void Host::Update()
         Scan(); // new, changed or removed files
     if (now - m_lastLogPoll > 0.25)
         ReadSources();
+    // Add-ons that just loaded catch up a slice at a time: about a quarter of the time since the last
+    // Update (2-12 ms), shared between them, so the panel and the wrist keep moving meanwhile.
+    {
+        const double since = m_lastUpdate > 0 ? now - m_lastUpdate : 0.016;
+        m_lastUpdate = now;
+        std::vector<Addon*> catching;
+        for (auto& a : m_addons)
+            if (a->enabled && a->L && a->catchUp != 0)
+                catching.push_back(a.get());
+        if (!catching.empty()) {
+            const double slice = std::clamp(since * 0.25, 0.002, 0.012) / catching.size();
+            for (Addon* a : catching)
+                if (a->L && a->catchUp != 0)
+                    CatchUp(*a, Now() + slice);
+        }
+    }
     for (auto& [addon, id] : std::exchange(m_evicted, {})) // panels a newer one pushed out
         for (auto& a : m_addons) {
             if (a.get() != addon || !a->L || !a->enabled)
@@ -1620,7 +1807,7 @@ void Host::Update()
         const double dt = m_lastTick > 0 ? std::min(now - m_lastTick, 1.0) : 0.1;
         m_lastTick = now;
         for (auto& a : m_addons) {
-            if (!a->enabled || !a->L)
+            if (!a->enabled || !a->L || a->catchUp != 0) // (not before it has caught up)
                 continue;
             if (lua_getglobal(a->L, "on_update") == LUA_TFUNCTION) {
                 lua_pushnumber(a->L, dt);
@@ -1681,6 +1868,7 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double unt
 {
     m_folder = folder;
     m_demo = true; // no live log reading
+    const double started = Now();
     LogLine last;
     const auto lines = ParseLines(ReadFile(vrchatLog), &last, nullptr);
     if (lines.empty()) {
@@ -1746,6 +1934,27 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double unt
     for (const auto& a : m_addons)
         if (!a->error.empty())
             Log(a->fileName + " stopped: " + a->error);
+    // FVR_TEST_TIMING=1: what the run cost, how much the event log holds, and what catching one
+    // add-on up on it would cost (as when it loads mid-session). Not in the usual output: the
+    // numbers change from run to run.
+    if (std::getenv("FVR_TEST_TIMING")) {
+        const double ranMs = (Now() - started) * 1000.0;
+        char s[200];
+        std::snprintf(s, sizeof(s), "timing: %zu lines in %.0f ms; event log %zu events + %zu pinned, ~%.1f MB", lines.size(), ranMs,
+            m_events.size(), m_pinned.size(), m_eventBytes / 1048576.0);
+        Log(s);
+        for (auto& a : m_addons) {
+            if (!a->L || a->handlers.empty())
+                continue;
+            const double t0 = Now();
+            a->catchUp = 2;
+            a->replaySeq = 0;
+            CatchUp(*a, 1e300);
+            std::snprintf(s, sizeof(s), "timing: replaying the event log to %s: %.0f ms", a->fileName.c_str(), (Now() - t0) * 1000.0);
+            Log(s);
+        }
+        m_posts.clear();
+    }
 }
 
 void Host::FillDemo()

@@ -77,7 +77,9 @@ end
   matches `pattern` (`*` is a wildcard; it must end in `.txt` or `.log`). `root` is one of
   `locallow`, `localappdata`, `appdata` or `documents`; `dir` is a folder below it
   (`/` separators, no `..`). Read-only, up to 4 logs per add-on. The file's current contents
-  arrive first (with `fvr.replaying` set), then new lines as they're written.
+  arrive first (with `fvr.replaying` set), then new lines as they're written. A long log takes
+  a few seconds to catch up on: it's fed a little each frame so the panel never freezes, your
+  `on_update` isn't called and your wrist lines aren't shown until it has caught up.
 - `events.emit(topic, fields)` publishes an event. `topic` looks like `vrchat.world`: the part
   before the first dot is a **namespace**, which your add-on must list in `provides` (a
   string or a list). `fields` is a flat table of strings, numbers and booleans.
@@ -95,9 +97,11 @@ end)
 - `events.on(topic, fn)` calls `fn(event)` with the event's fields in a table. Call it while the
   add-on loads (at the top of the file or in `on_load`).
 - An add-on that loads later (you turn it on, save the file, or start FragmentsVR in the
-  middle of a game) first gets every event published so far, in order, with `fvr.replaying`
+  middle of a game) first gets the events published so far, in order, with `fvr.replaying`
   set to `true`. So it knows what happened before, exactly like a log replay. Use the `time`
-  in the event rather than `fvr.time()` when reacting to it.
+  in the event rather than `fvr.time()` when reacting to it. In a very long session only the
+  newest ones are kept (about 24 MB, roughly the last couple of hours of a busy VRChat log),
+  plus the newest event of each topic however old (so the world you're in is never lost).
 - `requires = "vrchat"` says which providers it needs. If nothing provides a namespace you
   use (the provider is turned off or missing), your add-on stops and its card says it is
   waiting; it starts again, with everything replayed, when the provider is back. If the

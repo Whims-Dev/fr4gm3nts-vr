@@ -87,6 +87,16 @@ struct Event
     bool replayed = false;                       // published while the publisher was catching up on old log lines
 };
 
+// An event as the host keeps it (Host::m_events): names interned and the fields packed into one string,
+// so a long VRChat session's hundreds of thousands of log events take a fraction of the memory.
+struct StoredEvent
+{
+    uint64_t seq = 0;
+    uint32_t topic = 0, ns = 0; // Host::m_names
+    bool replayed = false;
+    std::string data;           // per field: name, kind, value (Host::Pack)
+};
+
 // A log file an add-on follows (logs.follow): the newest file in a folder matching a pattern, read as it grows.
 struct LogSource
 {
@@ -96,6 +106,7 @@ struct LogSource
     std::string fileName;
     uint64_t offset = 0;
     std::string partial;                         // an unfinished last line
+    uint64_t replayEnd = 0;                      // lines ending at or before this were in the file when it loaded (fvr.replaying)
 };
 
 // Notifications from add-ons (notify.*, see addons/README.md): the kinds an add-on posts (each gets a
@@ -159,6 +170,12 @@ struct Addon
     std::set<std::string> needs;     // namespaces it uses: what it requires plus every topic it listens to
     std::map<std::string, std::vector<int>> handlers; // events.on: topic -> Lua registry refs
     std::vector<LogSource> sources;
+    // Just loaded, it catches up a slice per Update (Host::CatchUp): 1 = its logs' current contents,
+    // 2 = the events published so far (up to replaySeq given), 0 = live. Events published after
+    // liveFromSeq happened after it loaded: not replays.
+    int catchUp = 0;
+    uint64_t replaySeq = 0, liveFromSeq = 0;
+    double catchUpStart = 0;
     std::string waiting;
     std::string note;                       // shown on its card while it runs (e.g. written for an older FragmentsVR)
     // Notifications (notify.*): its kinds, its summary (the right column of its tab on the
@@ -249,12 +266,17 @@ private:
     bool Call(Addon& a, const char* what, int args); // runs the function + args on top of the stack
     // Log sources and events (the plugin setup).
     void ReadSources();                                  // polls every add-on's followed logs
-    void ReadSource(Addon& a, size_t index);
+    bool ReadSource(Addon& a, size_t index, uint64_t maxBytes = UINT64_MAX); // true: more is waiting
     void DeliverLine(Addon& a, const std::string& id, const std::string& line);
     void SetReplaying(Addon& a, bool on);
     void Emit(Addon& from, Event ev);                    // events.emit
-    void DeliverEvent(Addon& a, const Event& ev, bool replaying);
-    void ReplayEvents(Addon& a);                         // everything retained, in order, to a newly loaded add-on
+    void DeliverEvent(Addon& a, const StoredEvent& ev, bool replaying);
+    bool CatchUp(Addon& a, double deadline);             // a slice of a new add-on's catching up; true once it's live
+    const StoredEvent* NextEvent(uint64_t afterSeq) const; // the oldest retained event after that one
+    void Retain(const StoredEvent& ev);                  // keeps it (within kEventBytes), for add-ons loaded later
+    uint32_t NameId(const std::string& name, bool field); // (field names stop being interned past 4096 names)
+    StoredEvent Pack(const Event& ev);
+    void PushFields(lua_State* L, const StoredEvent& ev) const; // the event's fields as a Lua table
     void ResolveDependencies();                          // stop add-ons whose provider isn't running, start them again when it is
     bool Provided(const std::string& ns, const Addon* except) const;
     // Splits log text into lines; `last` carries the timestamp for continuation lines,
@@ -286,7 +308,16 @@ private:
     double m_testClock = 0; // TestRun: fvr.time() returns this
 
     bool m_resolving = false;
-    std::deque<Event> m_events;      // retained so an add-on loaded later catches up
+    // Events retained so an add-on loaded later catches up: the newest kEventBytes of them, plus the
+    // newest of each topic that's older than that (so e.g. the world you're in is never forgotten).
+    static constexpr size_t kEventBytes = 24u << 20;
+    std::deque<StoredEvent> m_events;
+    std::map<uint32_t, StoredEvent> m_pinned;  // topic -> its newest event, once the window moved past it
+    std::map<uint32_t, uint64_t> m_newestSeq;  // topic -> its newest event's seq
+    size_t m_eventBytes = 0;
+    std::vector<std::string> m_names;          // topics, namespaces and field names (NameId)
+    std::map<std::string, uint32_t> m_nameIds;
+    double m_lastUpdate = 0;
     std::vector<NotifyPost> m_posts; // notify.post, until TakePosts
     uint64_t m_eventSeq = 0;
 };

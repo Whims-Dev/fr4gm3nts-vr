@@ -126,12 +126,36 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         host.Start(dir);
         Log("started");
         // The plugin setup, live: the VRChat add-on follows the real log and the others get its events.
+        // Updates as the panel's loop makes them (~64 a second), for at least 0.9 s and until every add-on
+        // has caught up on its log and events (at most a minute); the slowest Update is the panel's worst hitch.
         auto show = [&](const char* label) {
-            for (int i = 0; i < 6; ++i) {
+            LARGE_INTEGER freq{}, start{}, t0{}, t1{};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&start);
+            double slowest = 0, elapsed = 0;
+            int updates = 0;
+            auto catching = [&] {
+                for (const auto& addon : host.List())
+                    if (addon->L && addon->catchUp != 0)
+                        return true;
+                return false;
+            };
+            double caughtUpAt = -1; // (then 0.3 s more, so on_update has run since)
+            while (elapsed < 60 && (elapsed < 0.9 || caughtUpAt < 0 || elapsed < caughtUpAt + 0.3)) {
+                if (caughtUpAt < 0 && !catching())
+                    caughtUpAt = elapsed;
+                QueryPerformanceCounter(&t0);
                 host.Update();
-                Sleep(150);
+                QueryPerformanceCounter(&t1);
+                const double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart;
+                slowest = std::max(slowest, ms);
+                if (ms > 15)
+                    Log("slow update: %.1f ms (update %d)", ms, updates);
+                ++updates;
+                Sleep(15);
+                elapsed = (t1.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart);
             }
-            Log("--- %s", label);
+            Log("--- %s (%d updates in %.1f s, the slowest %.1f ms)", label, updates, elapsed, slowest);
             for (const auto& addon : host.List()) {
                 std::string hud;
                 for (const auto& l : addon->hud)

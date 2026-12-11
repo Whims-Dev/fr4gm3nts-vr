@@ -129,6 +129,20 @@ bool FrameSink::Init(const Config& config)
 
     m_gpuPriority = RaiseGpuPriority(m_device.Get());
 
+    // A GPU fence for "the copy into a slot is done" (Windows 10 1703+; else the encoder thread
+    // polls an event query as before).
+    {
+        ComPtr<ID3D11Device5> device5;
+        if (SUCCEEDED(m_device.As(&device5)) && SUCCEEDED(m_context.As(&m_context4)) &&
+            SUCCEEDED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_copyFence))))
+            m_copyFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!m_copyFenceEvent) {
+            m_copyFence.Reset();
+            m_context4.Reset();
+        }
+        Log("frame copy wait: %s", m_copyFence ? "GPU fence" : "event query");
+    }
+
     m_adapterLuid = (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
                     desc.AdapterLuid.LowPart;
     m_gpuVendor = desc.VendorId;
@@ -164,6 +178,12 @@ void FrameSink::Shutdown()
     for (Slot& s : m_slots) {
         s.texture.Reset();
         s.copyDone.Reset();
+    }
+    m_copyFence.Reset();
+    m_context4.Reset();
+    if (m_copyFenceEvent) {
+        CloseHandle(m_copyFenceEvent);
+        m_copyFenceEvent = nullptr;
     }
     m_context.Reset();
     m_device.Reset();
@@ -304,7 +324,12 @@ void FrameSink::EndFrame(int slotIndex, uint64_t frameId, uint64_t trackingTimeU
     if (slotIndex < 0 || slotIndex >= kSlotCount)
         return;
     Slot& slot = m_slots[slotIndex];
-    m_context->End(slot.copyDone.Get());
+    if (m_copyFence) {
+        slot.copyFenceValue = ++m_copyFenceValue;
+        m_context4->Signal(m_copyFence.Get(), slot.copyFenceValue);
+    } else {
+        m_context->End(slot.copyDone.Get());
+    }
     m_context->Flush();
 
     if (m_preview)
@@ -352,8 +377,17 @@ void FrameSink::EncodeThreadMain()
             slot.state = SlotEncoding;
 
             // Wait for the GPU to finish copying SteamVR's frame into the slot.
-            while (m_context->GetData(slot.copyDone.Get(), nullptr, 0, 0) == S_FALSE && m_running)
-                SwitchToThread(); // usually done already; don't burn a core if not
+            if (m_copyFence) {
+                // Asleep until the GPU gets there (usually it already has).
+                while (m_copyFence->GetCompletedValue() < slot.copyFenceValue && m_running) {
+                    if (FAILED(m_copyFence->SetEventOnCompletion(slot.copyFenceValue, m_copyFenceEvent)))
+                        break;
+                    WaitForSingleObject(m_copyFenceEvent, 100);
+                }
+            } else {
+                while (m_context->GetData(slot.copyDone.Get(), nullptr, 0, 0) == S_FALSE && m_running)
+                    SwitchToThread();
+            }
 
             if (const uint32_t bitrate = m_pendingBitrate.exchange(0)) {
                 m_targetBitrate = bitrate;
