@@ -215,6 +215,7 @@ private:
     std::array<XrFovf, 2> m_helloFov{};
     float m_viewSig[6] = {};      // eye x positions + left FOV last frame (see RenderFrame)
     bool m_viewSigValid = false;
+    std::string m_lastViewsLine; // the last "views:" line logged (only changes are logged)
     int m_viewStableFrames = 0;   // frames in a row they held still
     // Eye position/orientation relative to the head (constant while IPD doesn't change).
     std::array<XrPosef, 2> m_eyeFromHead{ kIdentity, kIdentity };
@@ -882,11 +883,17 @@ void App::RenderFrame()
     xrLocateViews(m_session, &li, &vs, 2, &viewCount, views.data());
     for (int i = 0; i < 2; ++i)
         m_eyeFromHead[i] = views[i].pose;
-    if (m_frameCount % 270 == 0) { // every ~3 s: what the headset says its IPD is right now
+    if (m_frameCount % 270 == 0) { // every ~3 s: what the headset says its IPD is right now (logged when it changes)
         const XrVector3f& l = views[0].pose.position;
         const XrVector3f& r = views[1].pose.position;
-        LOGI("views: IPD %.1f mm, left fov %.1f..%.1f deg, state flags 0x%x", 1000.0f * std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z)),
+        char line[128];
+        snprintf(line, sizeof(line), "views: IPD %.1f mm, left fov %.1f..%.1f deg, state flags 0x%x",
+            1000.0f * std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z)),
             views[0].fov.angleLeft * 57.29578f, views[0].fov.angleRight * 57.29578f, static_cast<unsigned>(vs.viewStateFlags));
+        if (m_lastViewsLine != line) {
+            m_lastViewsLine = line;
+            LOGI("%s", line);
+        }
     }
 
     XrSpaceVelocity vel{ XR_TYPE_SPACE_VELOCITY };
