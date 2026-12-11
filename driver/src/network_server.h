@@ -146,6 +146,11 @@ private:
     proto::HeadsetPerf m_perf{};   // under m_peerMutex
     uint64_t m_hsDroppedTotal = 0; // under m_peerMutex: headset compositor repeats since the driver started
     double m_perfTime = -1;          // when m_perf arrived (VsyncClock), -1 = never
+    // Headset log lines (network thread): a budget so a chatty headset can't flood vrserver.txt.
+    double m_logBudget = 0;
+    double m_logBudgetAt = 0;
+    std::atomic<uint32_t> m_logSkipped{ 0 }; // (also reported by DropClient, which other threads call)
+    void LogHeadsetLine(const uint8_t* payload, uint32_t size);
     proto::HeadsetStatus m_status{ -1.0f, 0, {}, { -1.0f, -1.0f }, 0.0f, 0.0f, 0.0f }; // under m_peerMutex
 
     std::atomic<uint32_t> m_frameIndex{ 0 };

@@ -15,6 +15,9 @@ namespace fvr {
 
 namespace {
 
+constexpr double kHeadsetLogBurst = 150;   // headset log lines at once (startup, a crashed run's tail)
+constexpr double kHeadsetLogPerSecond = 2; // and on average after that
+
 SOCKET MakeUdpSocket(uint16_t port, int recvTimeoutMs)
 {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -331,6 +334,8 @@ void NetworkServer::DropClient(const char* reason)
         m_sendQueue.clear();
         m_awaitKeyframe = false;
     }
+    if (const uint32_t skipped = m_logSkipped.exchange(0))
+        Log("headset: (%u lines skipped: it logged too fast)", skipped);
     Log("network: headset %s (%s) disconnected: %s", name.empty() ? "?" : name.c_str(),
         IpToString(ip).c_str(), reason);
     if (m_cb.onDisconnect)
@@ -385,8 +390,11 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
             std::lock_guard l(m_peerMutex);
             m_clientName = hello.deviceName;
         }
-        Log("network: hello from '%s': %ux%u per eye @ %.0f Hz, IPD %.1f mm", hello.deviceName,
-            hello.eyeWidth, hello.eyeHeight, hello.refreshRate, hello.ipdMeters * 1000.0f);
+        Log("network: hello from '%s': %ux%u per eye @ %.0f Hz, IPD %.1f mm, app %u", hello.deviceName,
+            hello.eyeWidth, hello.eyeHeight, hello.refreshRate, hello.ipdMeters * 1000.0f, hello.appVersionCode);
+        m_logBudget = kHeadsetLogBurst; // room for its startup lines (and a crashed run's last lines)
+        m_logBudgetAt = VsyncClock::Now();
+        m_logSkipped = 0;
         if (m_cb.onHello)
             m_cb.onHello(hello);
         proto::StreamConfig config;
@@ -448,9 +456,47 @@ void NetworkServer::HandleControlMessage(proto::ControlType type, const uint8_t*
         SendControl(proto::ControlType::Pong, &pong, sizeof(pong));
         break;
     }
+    case proto::ControlType::HeadsetLog:
+        LogHeadsetLine(payload, size);
+        break;
     default:
         break; // unknown messages are ignored so newer headsets can add some
     }
+}
+
+// One line of the headset app's own log into vrserver.txt, as "headset: ...". Budget: a burst at
+// connect, then 2 lines a second on average; lines over it are counted and reported.
+void NetworkServer::LogHeadsetLine(const uint8_t* payload, uint32_t size)
+{
+    if (size < sizeof(proto::HeadsetLogLine))
+        return;
+    proto::HeadsetLogLine line;
+    std::memcpy(&line, payload, sizeof(line));
+    const double now = VsyncClock::Now();
+    m_logBudget = std::min(kHeadsetLogBurst, m_logBudget + (now - m_logBudgetAt) * kHeadsetLogPerSecond);
+    m_logBudgetAt = now;
+    if (m_logBudget < 1.0) {
+        ++m_logSkipped;
+        return;
+    }
+    m_logBudget -= 1.0;
+    if (const uint32_t skipped = m_logSkipped.exchange(0))
+        Log("headset: (%u lines skipped: it logged too fast)", skipped);
+
+    char text[proto::kHeadsetLogMaxText + 1];
+    const uint32_t n = std::min<uint32_t>(size - sizeof(line), proto::kHeadsetLogMaxText);
+    for (uint32_t i = 0; i < n; ++i) {
+        const char c = static_cast<char>(payload[sizeof(line) + i]);
+        text[i] = (c >= 0 && c < 32) ? ' ' : c; // (no line breaks or control characters in the log)
+    }
+    text[n] = '\0';
+    const char* level = line.level >= 3 ? "ERROR: " : line.level == 2 ? "warning: " : "";
+    if (line.flags & proto::HeadsetLogPreviousRun)
+        Log("headset (previous run): %s%s", level, text);
+    else if (line.ageMs >= 2000)
+        Log("headset: %s%s (%.0f s ago)", level, text, line.ageMs / 1000.0);
+    else
+        Log("headset: %s%s", level, text);
 }
 
 bool NetworkServer::SendControl(proto::ControlType type, const void* payload, uint32_t size)

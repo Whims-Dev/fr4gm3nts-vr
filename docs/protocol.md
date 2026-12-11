@@ -55,6 +55,8 @@ are ignored, so either side can add messages.
 | `HeadsetStatus` | headset to PC | battery level and charging, Wi-Fi link speed / band / signal |
 | `StreamFeedback` | headset to PC | frames received / lost every ~0.5 s, for auto bitrate |
 | `AppUpdate` | PC to headset | a newer Quest app, in 32 KB pieces (version 11) |
+| `HeadsetPerf` | headset to PC | GPU / CPU load, decode time, pose age, repeated frames, ~1/s |
+| `HeadsetLog` | headset to PC | one line of the app's log (`HeadsetLogLine` + text): lines logged while disconnected follow on connect, and a crashed run's last lines (flag `PreviousRun`); the PC writes them to vrserver.txt as `headset: ...` |
 
 ## App updates (version 11)
 

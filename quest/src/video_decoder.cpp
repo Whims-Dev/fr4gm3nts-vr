@@ -246,7 +246,7 @@ void VideoDecoder::ThreadMain()
         const uint64_t now = NowUs();
         if (now - m_statsStartUs > 5000000) {
             const double s = (now - m_statsStartUs) / 1e6;
-            LOGI("decode: %.1f fps, %.2f ms submit->decoded", m_decoded / s,
+            LOGV("decode: %.1f fps, %.2f ms submit->decoded", m_decoded / s,
                 m_decoded ? m_decodeLatencyUsTotal / 1000.0 / m_decoded : 0.0);
             m_statsStartUs = now;
             m_decoded = 0;

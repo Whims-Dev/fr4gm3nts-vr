@@ -1,5 +1,7 @@
 #include "net_client.h"
 
+#include "app_log.h"
+
 #include <algorithm>
 
 #include "common.h"
@@ -274,6 +276,31 @@ void NetClient::SendPerf(const proto::HeadsetPerf& perf)
         SendControl(proto::ControlType::HeadsetPerf, &perf, sizeof(perf));
 }
 
+void NetClient::ForwardLog()
+{
+    if (LogLastSeq() <= m_logSent)
+        return;
+    std::vector<LogEntry> lines;
+    LogTake(m_logSent, 50, &lines); // (more next time round: the loop runs at least every 100 ms)
+    const uint64_t now = NowUs();
+    std::vector<uint8_t> bytes;
+    for (const LogEntry& e : lines) {
+        m_logSent = e.seq;
+        const uint32_t textSize = static_cast<uint32_t>(std::min<size_t>(e.text.size(), proto::kHeadsetLogMaxText));
+        const proto::ControlHeader h{ static_cast<uint16_t>(proto::ControlType::HeadsetLog), 0,
+            static_cast<uint32_t>(sizeof(proto::HeadsetLogLine) + textSize) };
+        const uint64_t ageMs = e.timeUs && now > e.timeUs ? (now - e.timeUs) / 1000 : 0;
+        const proto::HeadsetLogLine line{ e.level, e.flags, 0, static_cast<uint32_t>(std::min<uint64_t>(ageMs, 0xFFFFFFFFu)) };
+        const uint8_t* hb = reinterpret_cast<const uint8_t*>(&h);
+        const uint8_t* lb = reinterpret_cast<const uint8_t*>(&line);
+        bytes.insert(bytes.end(), hb, hb + sizeof(h));
+        bytes.insert(bytes.end(), lb, lb + sizeof(line));
+        bytes.insert(bytes.end(), e.text.begin(), e.text.begin() + textSize);
+    }
+    if (!bytes.empty())
+        SendControlNow(bytes.data(), bytes.size()); // (a stuck link is noticed by FlushControl)
+}
+
 void NetClient::RequestKeyframe()
 {
     const uint64_t now = NowUs();
@@ -469,7 +496,7 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
                         std::lock_guard l(m_settingsMutex);
                         m_settings = hs;
                     }
-                    LOGI("settings: sharpening %.2f, gamma %.2f, brightness %.2f, contrast %.2f, saturation %.2f, local dimming %u",
+                    LOGV("settings: sharpening %.2f, gamma %.2f, brightness %.2f, contrast %.2f, saturation %.2f, local dimming %u",
                         hs.sharpening, hs.gamma, hs.brightness, hs.contrast, hs.saturation, hs.localDimming);
                 } else if (type == proto::ControlType::Haptic && h.size >= sizeof(proto::HapticPayload)) {
                     proto::HapticPayload hp;
@@ -503,6 +530,8 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
             uint64_t count;
             (void)!read(m_wake, &count, sizeof(count));
         }
+        if (!updateOnly)
+            ForwardLog();
         if (!FlushControl()) {
             LOGW("control connection stalled or lost");
             break;
@@ -523,7 +552,7 @@ void NetClient::RunSession(uint32_t pcIp, uint16_t controlPort, uint16_t streamP
         }
         if (now - m_statsStartUs > 5000000) {
             const double s = (now - m_statsStartUs) / 1e6;
-            LOGI("net: %.1f fps ok, %u lost, %.1f Mbps, rtt %.1f ms", m_framesOk / s, m_framesLost,
+            LOGV("net: %.1f fps ok, %u lost, %.1f Mbps, rtt %.1f ms", m_framesOk / s, m_framesLost,
                 m_bytes * 8.0 / s / 1e6, m_lastRttMs);
             m_statsStartUs = now;
             m_framesOk = m_framesLost = 0;

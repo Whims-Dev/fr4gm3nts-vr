@@ -65,6 +65,25 @@ enum class ControlType : uint16_t
     StreamFeedback = 9,  // headset -> PC, StreamFeedback: every ~0.5 s while streaming
     AppUpdate = 10,      // PC -> headset, AppUpdateChunk + bytes: a newer Quest app, in order
     HeadsetPerf = 11,    // headset -> PC, HeadsetPerf: about once a second while connected (older PCs ignore it)
+    HeadsetLog = 12,     // headset -> PC, HeadsetLogLine + text: the app's own log lines, for the PC's log (older PCs ignore it)
+};
+
+// One line of the headset app's log (what it writes to logcat), followed by the text: UTF-8, no
+// terminator, at most kHeadsetLogMaxText bytes. Lines logged while no PC was connected are sent on the
+// next connect; after a crash, the last lines before it (flag HeadsetLogPreviousRun).
+inline constexpr uint32_t kHeadsetLogMaxText = 480;
+
+enum HeadsetLogFlags : uint8_t
+{
+    HeadsetLogPreviousRun = 1 << 0, // from the app's last run, which ended in a crash
+};
+
+struct HeadsetLogLine
+{
+    uint8_t level;   // 1 info, 2 warning, 3 error
+    uint8_t flags;   // HeadsetLogFlags
+    uint16_t reserved;
+    uint32_t ageMs;  // how long before sending it was logged (0 = just now; capped)
 };
 
 // How hard the headset itself is working (XR_META_performance_metrics + the app's own counters),
@@ -468,6 +487,7 @@ static_assert(sizeof(ControlHeader) == 8);
 static_assert(sizeof(Hello) == 124);
 static_assert(sizeof(AppUpdateChunk) == 16);
 static_assert(sizeof(HeadsetPerf) == 48);
+static_assert(sizeof(HeadsetLogLine) == 8);
 static_assert(sizeof(EyeFoveation) == 32);
 static_assert(sizeof(StreamConfig) == 132);
 static_assert(sizeof(VideoPacketHeader) == 32);

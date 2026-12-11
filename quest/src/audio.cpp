@@ -145,8 +145,13 @@ void AudioPlayer::LogStats()
     std::lock_guard l(m_mutex);
     if (m_packets == 0)
         return;
-    LOGI("audio: %u packets, %u lost, %u underruns, buffered %.0f ms", m_packets, m_lost, m_underruns,
-        m_rate ? m_fill * 1000.0 / m_rate : 0.0);
+    // To the PC's log only when sound broke up (lost packets / underruns = crackle); else logcat only.
+    if (m_lost || m_underruns)
+        LOGW("audio: %u packets, %u lost, %u underruns, buffered %.0f ms", m_packets, m_lost, m_underruns,
+            m_rate ? m_fill * 1000.0 / m_rate : 0.0);
+    else
+        LOGV("audio: %u packets, %u lost, %u underruns, buffered %.0f ms", m_packets, m_lost, m_underruns,
+            m_rate ? m_fill * 1000.0 / m_rate : 0.0);
     m_packets = m_lost = m_underruns = 0;
 }
 
@@ -258,7 +263,7 @@ void MicRecorder::LogLevels()
     if (n == 0)
         return;
     auto dbfs = [](double v) { return v > 0.0 ? 20.0 * std::log10(v / 32768.0) : -120.0; };
-    LOGI("mic level: average %.1f dBFS, peak %.1f dBFS, clipped %u samples, speech-level %.0f%% of the time",
+    LOGV("mic level: average %.1f dBFS, peak %.1f dBFS, clipped %u samples, speech-level %.0f%% of the time",
         dbfs(std::sqrt(static_cast<double>(sum) / n)), dbfs(peak), clipped, 100.0 * loud / n);
 }
 

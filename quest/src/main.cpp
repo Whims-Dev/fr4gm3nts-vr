@@ -7,6 +7,7 @@
 //   3. submit it at the head pose the PC rendered it with, so the Quest compositor
 //      re-projects it to where the head actually is now (hides network latency)
 
+#include "app_log.h"
 #include "audio.h"
 #include "common.h"
 #include "controllers.h"
@@ -398,7 +399,7 @@ void App::SendPerfIfDue(bool newPicture)
         m_lastDropped = total;
     }
     if (m_frameCount % 900 < 90) // about every 10 s: the raw numbers, to check the units
-        LOGI("perf: %.0f Hz, app %.1f fps, video %.1f fps, app GPU %.2f ms CPU %.2f ms, compositor GPU %.2f ms, GPU %.1f%%, CPU %.1f%%, decode %.1f ms, pose age %.1f ms, dropped %u",
+        LOGV("perf: %.0f Hz, app %.1f fps, video %.1f fps, app GPU %.2f ms CPU %.2f ms, compositor GPU %.2f ms, GPU %.1f%%, CPU %.1f%%, decode %.1f ms, pose age %.1f ms, dropped %u",
             p.displayHz, p.appFps, p.videoFps, p.appGpuMs, p.appCpuMs, p.compositorGpuMs, p.gpuPercent, p.cpuPercent, p.decodeMs,
             p.poseAgeMs, p.droppedFrames);
     m_net.SendPerf(p);
@@ -1098,10 +1099,10 @@ void App::RenderFrame()
         m_audioOut.LogStats();
         m_mic.LogLevels();
         if (m_ageCount > 0)
-            LOGI("latency: pose age at display %.1f ms avg / %.1f ms max, predicting +%.1f ms", m_ageSumUs / m_ageCount / 1000.0,
+            LOGV("latency: pose age at display %.1f ms avg / %.1f ms max, predicting +%.1f ms", m_ageSumUs / m_ageCount / 1000.0,
                 m_ageMaxUs / 1000.0, std::clamp(m_frameAgeEmaUs, 0.0, kMaxExtraPredictionUs) / 1000.0);
         if (m_redrawsDone + m_redrawsSkipped > 0 && !m_redrawAlways)
-            LOGI("drawing: %llu frames drawn, %llu reused the last picture (%.0f%%)", static_cast<unsigned long long>(m_redrawsDone),
+            LOGV("drawing: %llu frames drawn, %llu reused the last picture (%.0f%%)", static_cast<unsigned long long>(m_redrawsDone),
                 static_cast<unsigned long long>(m_redrawsSkipped), 100.0 * m_redrawsSkipped / (m_redrawsDone + m_redrawsSkipped));
         m_redrawsDone = m_redrawsSkipped = 0;
         m_latencyLogUs = NowUs();
@@ -1492,14 +1493,17 @@ void TrySelfUpdate(android_app* app, UpdateWhen when)
     }
     LOGI("self-update: %u -> %u (%lld bytes, %s) -> %d (0 handed to Android, 2 failed)", own, code,
         static_cast<long long>(st.st_size), silent ? "silent" : "with Android's prompts", r);
-    if (r == 0)
+    if (r == 0) {
         rename(apk.c_str(), sent.c_str());
+        LogCleanExit("installing an update"); // (Android stops the app to install it: not a crash)
+    }
 }
 } // namespace
 } // namespace fvr
 
 void android_main(android_app* app)
 {
+    fvr::LogInit(app->activity->internalDataPath);
     LOGI("FragmentsVR starting");
     fvr::TrySelfUpdate(app, fvr::UpdateWhen::Start);
     fvr::App fvrApp(app);
@@ -1512,4 +1516,5 @@ void android_main(android_app* app)
     fvr::TrySelfUpdate(app, fvr::UpdateWhen::Leaving);
     ANativeActivity_finish(app->activity);
     LOGI("FragmentsVR exited");
+    fvr::LogCleanExit("normal exit");
 }

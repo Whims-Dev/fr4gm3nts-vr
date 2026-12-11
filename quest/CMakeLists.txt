@@ -17,6 +17,7 @@ set_target_properties(openxr_loader PROPERTIES
 
 add_library(fragments SHARED
     src/main.cpp
+    src/app_log.cpp
     src/audio.cpp
     src/controllers.cpp
     src/face_tracking.cpp

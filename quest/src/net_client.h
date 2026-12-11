@@ -86,6 +86,7 @@ private:
     bool SendControlNow(const uint8_t* bytes, size_t size);
     bool FlushControl(); // session thread: send what SendControl queued, and what the socket couldn't take yet
     bool SendPending();  // session thread: as much of m_txPending as the socket takes now
+    void ForwardLog();   // session thread: the app's log lines the PC hasn't had yet (app_log.h)
     void HandleVideoPacket(const uint8_t* data, int size);
     void HandleAudioPacket(const uint8_t* data, int size);
     void CloseSockets();
@@ -112,6 +113,7 @@ private:
     std::vector<uint8_t> m_outSending; // (session thread) swapped with m_out, keeps its capacity
     std::vector<uint8_t> m_txPending;  // (session thread) control bytes the TCP socket hasn't taken yet
     uint64_t m_txStuckSinceUs = 0;     // (session thread) when it last took nothing while some waited
+    uint64_t m_logSent = 0;            // (session thread) seq of the last log line handed to a PC
     int m_wake = -1;            // eventfd: wakes the session thread's poll when m_out fills (closed in Stop)
 
     std::mutex m_mutex; // guards the fields below that other threads read

@@ -47,6 +47,8 @@ TRACKING = struct.Struct("<B3xIQQ13f152x")  # head + two zeroed (inactive) contr
 
 CT_HELLO, CT_STREAM_CONFIG, CT_REQUEST_KEYFRAME, CT_PING, CT_PONG = 1, 2, 3, 4, 5
 CT_STREAM_FEEDBACK, CT_APP_UPDATE = 9, 10
+CT_HEADSET_LOG = 12
+HEADSET_LOG_LINE = struct.Struct("<BBHI")  # level (1 info, 2 warning, 3 error), flags (1 = previous run), -, ageMs
 ST_VIDEO, ST_TRACKING = 1, 2
 VIDEO_FLAG_KEYFRAME = 1
 TRACKING_HEAD_VALID = 1
@@ -115,6 +117,8 @@ def main():
     ap.add_argument("--record", help="write the received HEVC stream here")
     ap.add_argument("--pc", help="skip broadcast and probe this address directly")
     ap.add_argument("--fps", type=float, default=90)
+    ap.add_argument("--log-test", type=int, default=0, metavar="N",
+                    help="also send N log lines like the app (a crashed run's tail, an old warning, then a burst)")
     args = ap.parse_args()
 
     found = discover(target=args.pc)
@@ -138,6 +142,16 @@ def main():
     assert t == CT_STREAM_CONFIG, f"expected StreamConfig, got {t}"
     width, height, codec, fps, bitrate, eye_w, eye_h, *_fov = STREAM_CONFIG.unpack_from(payload)
     print(f"stream config: {width}x{height} codec {codec} @ {fps:.0f} fps, {bitrate/1e6:.0f} Mbps")
+
+    if args.log_test:
+        def log_line(level, flags, age_ms, text):
+            ctl.send(CT_HEADSET_LOG, HEADSET_LOG_LINE.pack(level, flags, 0, age_ms) + text.encode())
+        log_line(2, 1, 0, "(the app's previous run stopped without a normal exit: a crash, or the headset closed it; its last lines follow)")
+        log_line(3, 1, 0, "crash: signal 11")
+        log_line(2, 0, 30000, "control connection stalled or lost")
+        log_line(1, 0, 0, "line\nwith a break\tand tab")
+        for i in range(args.log_test):
+            log_line(1, 0, 0, f"burst line {i}")
 
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
