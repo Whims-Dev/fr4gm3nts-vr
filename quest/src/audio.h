@@ -1,5 +1,7 @@
 #pragma once
 
+#include "jitter_buffer.h"
+
 #include <fvr_protocol.h>
 
 #include <aaudio/AAudio.h>
@@ -14,8 +16,8 @@ struct android_app;
 
 namespace fvr {
 
-// Game sound from the PC, played through the headset's speakers. A small jitter
-// buffer absorbs Wi-Fi timing wobble; if it grows (clock drift), it's trimmed back.
+// Game sound from the PC, played through the headset's speakers. A small jitter buffer
+// (jitter_buffer.h) absorbs Wi-Fi timing wobble and clock drift without cutting sound out.
 class AudioPlayer
 {
 public:
@@ -32,11 +34,7 @@ private:
     AAudioStream* m_stream = nullptr;
     uint32_t m_rate = 0;
     std::atomic<bool> m_needsReopen{ false };
-    std::vector<int16_t> m_ring; // interleaved stereo
-    size_t m_read = 0;           // in frames
-    size_t m_fill = 0;           // in frames
-    bool m_primed = false;
-    uint32_t m_underruns = 0;
+    JitterBuffer m_buffer; // written under m_mutex (Push), read lock-free by the device callback
     uint32_t m_packets = 0;
     uint32_t m_lost = 0;
     uint32_t m_nextSequence = 0;

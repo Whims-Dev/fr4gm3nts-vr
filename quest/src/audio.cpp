@@ -13,8 +13,6 @@
 namespace fvr {
 
 namespace {
-constexpr double kTargetSeconds = 0.04; // buffered before (re)starting playback
-constexpr double kMaxSeconds = 0.07;    // above this, drop back to the target (keeps sound in sync with video)
 constexpr uint32_t kMicFramesPerPacket = 480; // 10 ms mono at 48 kHz = 960 bytes
 }
 
@@ -42,9 +40,7 @@ bool AudioPlayer::Open(uint32_t rate)
     }
     m_stream = s;
     m_rate = rate;
-    m_ring.assign(static_cast<size_t>(rate) / 2 * 2, 0); // 0.5 s stereo
-    m_read = m_fill = 0;
-    m_primed = false;
+    m_buffer.Reset(rate); // (no callback runs yet)
     AAudioStream_requestStart(s);
     LOGI("audio output: %u Hz stereo, %d frames per burst", rate, AAudioStream_getFramesPerBurst(s));
     return true;
@@ -84,53 +80,13 @@ void AudioPlayer::Push(const proto::AudioPacketHeader& h, const int16_t* samples
     m_nextSequence = h.sequence + 1;
     ++m_packets;
 
-    const size_t capFrames = m_ring.size() / 2;
-    for (uint32_t i = 0; i < h.frames; ++i) {
-        if (m_fill == capFrames) {
-            m_read = (m_read + 1) % capFrames;
-            --m_fill;
-        }
-        const size_t w = (m_read + m_fill) % capFrames;
-        m_ring[w * 2] = samples[i * 2];
-        m_ring[w * 2 + 1] = samples[i * 2 + 1];
-        ++m_fill;
-    }
-    const size_t maxFrames = static_cast<size_t>(kMaxSeconds * m_rate);
-    if (m_fill > maxFrames) {
-        const size_t target = static_cast<size_t>(kTargetSeconds * m_rate);
-        m_read = (m_read + (m_fill - target)) % capFrames;
-        m_fill = target;
-    }
+    m_buffer.Write(samples, h.frames);
 }
 
 aaudio_data_callback_result_t AudioPlayer::OnData(AAudioStream*, void* selfPtr, void* data, int32_t frames)
 {
-    auto* self = static_cast<AudioPlayer*>(selfPtr);
-    auto* out = static_cast<int16_t*>(data);
-    std::memset(out, 0, static_cast<size_t>(frames) * 4);
-
-    // Never block the audio thread: if the network thread holds the lock, play silence.
-    std::unique_lock l(self->m_mutex, std::try_to_lock);
-    if (!l.owns_lock() || self->m_ring.empty())
-        return AAUDIO_CALLBACK_RESULT_CONTINUE;
-
-    const size_t capFrames = self->m_ring.size() / 2;
-    if (!self->m_primed && self->m_fill >= static_cast<size_t>(kTargetSeconds * self->m_rate))
-        self->m_primed = true;
-    if (!self->m_primed)
-        return AAUDIO_CALLBACK_RESULT_CONTINUE;
-
-    for (int32_t i = 0; i < frames; ++i) {
-        if (self->m_fill == 0) {
-            self->m_primed = false; // ran dry: rebuffer before continuing
-            ++self->m_underruns;
-            break;
-        }
-        out[i * 2] = self->m_ring[self->m_read * 2];
-        out[i * 2 + 1] = self->m_ring[self->m_read * 2 + 1];
-        self->m_read = (self->m_read + 1) % capFrames;
-        --self->m_fill;
-    }
+    // No lock here: the buffer is lock-free, so this never waits for the network thread.
+    static_cast<AudioPlayer*>(selfPtr)->m_buffer.Read(static_cast<int16_t*>(data), static_cast<uint32_t>(frames));
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -145,14 +101,17 @@ void AudioPlayer::LogStats()
     std::lock_guard l(m_mutex);
     if (m_packets == 0)
         return;
-    // To the PC's log only when sound broke up (lost packets / underruns = crackle); else logcat only.
-    if (m_lost || m_underruns)
-        LOGW("audio: %u packets, %u lost, %u underruns, buffered %.0f ms", m_packets, m_lost, m_underruns,
-            m_rate ? m_fill * 1000.0 / m_rate : 0.0);
+    const uint32_t underruns = m_buffer.TakeUnderruns();
+    const uint32_t skips = m_buffer.TakeSkips();
+    const uint32_t overflow = m_buffer.TakeOverflowFrames();
+    // To the PC's log only when sound broke up (lost packets, ran dry, jumped, overflowed); else logcat only.
+    if (m_lost || underruns || skips || overflow)
+        LOGW("audio: %u packets, %u lost, %u underruns, %u skips, %u frames overflowed, buffered %.0f ms, speed %+.2f%%",
+            m_packets, m_lost, underruns, skips, overflow, m_buffer.BufferedSeconds() * 1000.0, (m_buffer.LastSpeed() - 1.0) * 100.0);
     else
-        LOGV("audio: %u packets, %u lost, %u underruns, buffered %.0f ms", m_packets, m_lost, m_underruns,
-            m_rate ? m_fill * 1000.0 / m_rate : 0.0);
-    m_packets = m_lost = m_underruns = 0;
+        LOGV("audio: %u packets, buffered %.0f ms, speed %+.2f%%", m_packets, m_buffer.BufferedSeconds() * 1000.0,
+            (m_buffer.LastSpeed() - 1.0) * 100.0);
+    m_packets = m_lost = 0;
 }
 
 // ---------------------------------------------------------------- microphone
