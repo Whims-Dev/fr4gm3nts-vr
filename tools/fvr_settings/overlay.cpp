@@ -401,6 +401,7 @@ int RunOverlay()
     ui.wrist = LoadWrist(addonHost.Folder());
     // Notifications: Windows and apps, collected on their own threads (alerts.h).
     alerts::Store alertStore;
+    std::string questUpdateSeen; // the driver's questAppUpdate last looked at (pop-up once per update)
     alertStore.Start(addonHost.Folder());
     ui.alerts = &alertStore;
     discord::Client discordVoice; // (idle until a Discord app is set up: see discord_voice.h)
@@ -646,6 +647,24 @@ int RunOverlay()
 
         addonHost.Update();
         TakeAddonNotifications(addonHost, alertStore);
+        {
+            // A newer Quest app just reached the headset: it installs only when FragmentsVR is closed
+            // there, and nothing in the headset says so.
+            const std::string update = link.QuestAppUpdate();
+            if (update != questUpdateSeen) {
+                if (update.rfind("sent ", 0) == 0) {
+                    alerts::Alert a;
+                    a.source = alerts::Source::Apps;
+                    a.app = "FragmentsVR";
+                    a.title = "Quest app update ready";
+                    a.body = "It installs the next time you close FragmentsVR on your Quest. Open it again after that.";
+                    a.key = "fvr\x1fquest-update\x1f" + update;
+                    alertStore.Post(std::move(a));
+                    Log("Quest app update %s: pop-up shown", update.c_str() + 5);
+                }
+                questUpdateSeen = update;
+            }
+        }
         const bool alertsChanged = alertStore.Update(); // (the tab's list and the bell's dot)
         const bool dashboardOpen = vr::VROverlay()->IsDashboardVisible();
         const bool adjusting = dashboardOpen && visible && ui.page == watchPage;

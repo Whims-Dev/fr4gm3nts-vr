@@ -98,6 +98,14 @@ public:
     }
     bool StatB(const char* key) const { return Stat(key) == "1"; }
 
+    // The driver's Quest app update state ("", "sending", "sent <code>", "failed"): any thread,
+    // kept fresh every few seconds even while the panel is hidden (for the "update ready" pop-up).
+    std::string QuestAppUpdate()
+    {
+        std::lock_guard l(m_mutex);
+        return m_appUpdate;
+    }
+
     // UI-side copies (UI thread only).
     std::vector<SettingRow> settings;
     std::map<std::string, std::string> stats;
@@ -119,6 +127,12 @@ private:
         debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, request.c_str(), buf.data(), static_cast<uint32_t>(buf.size()));
         *reply = buf.data();
         return true;
+    }
+
+    static std::string StatOf(const std::map<std::string, std::string>& m, const char* key)
+    {
+        auto it = m.find(key);
+        return it == m.end() ? std::string() : it->second;
     }
 
     static std::vector<SettingRow> ParseSettings(const std::string& text)
@@ -207,10 +221,19 @@ private:
                 if (ok)
                     m_settings = std::move(rows);
                 m_stats = ParseStats(statsText);
+                m_appUpdate = StatOf(m_stats, "questAppUpdate");
                 ++m_statsVersion;
                 if (!error.empty())
                     m_lastError = error;
                 ++m_version;
+            } else if (now - lastRefresh > std::chrono::seconds(5)) {
+                // Hidden: only the app update state, and no UI refresh (m_version stays).
+                lastRefresh = now;
+                std::string statsText;
+                Request("stats", &statsText);
+                const std::string update = StatOf(ParseStats(statsText), "questAppUpdate");
+                std::lock_guard l(m_mutex);
+                m_appUpdate = update;
             }
             if (m_wanted && now - lastSystem > std::chrono::seconds(2)) {
                 lastSystem = now;
@@ -243,6 +266,7 @@ private:
     SystemSnapshot m_system;
     std::vector<std::string> m_commands;
     uint64_t m_statsVersion = 0;
+    std::string m_appUpdate; // questAppUpdate from the last stats request
     std::string m_lastError;
     bool m_connected = false;
     uint64_t m_version = 0;

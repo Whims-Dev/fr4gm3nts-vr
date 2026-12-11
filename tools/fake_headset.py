@@ -117,6 +117,8 @@ def main():
     ap.add_argument("--record", help="write the received HEVC stream here")
     ap.add_argument("--pc", help="skip broadcast and probe this address directly")
     ap.add_argument("--fps", type=float, default=90)
+    ap.add_argument("--app", type=int, default=0, metavar="N",
+                    help="claim to be Quest app N (an older one gets sent the PC's app update; 0 = never)")
     ap.add_argument("--log-test", type=int, default=0, metavar="N",
                     help="also send N log lines like the app (a crashed run's tail, an old warning, then a burst)")
     args = ap.parse_args()
@@ -132,7 +134,7 @@ def main():
     # Quest Pro-ish display: ~1800x1920 per eye, asymmetric FOV, 64 mm IPD
     fov = [-math.radians(54), math.radians(43), math.radians(44), -math.radians(53),   # left eye
            -math.radians(43), math.radians(54), math.radians(44), -math.radians(53)]   # right eye
-    hello = HELLO.pack(VERSION, 0, 1800, 1920, args.fps, *fov, 0.064, b"FakeHeadset (PC test)", 0, 0)
+    hello = HELLO.pack(VERSION, 0, 1800, 1920, args.fps, *fov, 0.064, b"FakeHeadset (PC test)", args.app, 0)
     ctl.send(CT_HELLO, hello)
     try:
         t, payload = ctl.recv(timeout=3)

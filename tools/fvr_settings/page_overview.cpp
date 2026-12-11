@@ -204,7 +204,7 @@ static void HeroCard(DriverLink& link, float width)
     const bool updSending = appUpdate == "sending", updSent = appUpdate.rfind("sent", 0) == 0;
     const std::string sub = connected
         ? link.Stat("headsetIp") + "   \xc2\xb7   HEVC over Wi-Fi   \xc2\xb7   " +
-              (updSending ? "sending an app update" : updSent ? "app update ready" : streaming ? "streaming" : "starting the stream")
+              (updSending ? "sending an app update" : updSent ? "close the Quest app to update it" : streaming ? "streaming" : "starting the stream")
         : updSending ? "Sending the Quest a newer FragmentsVR app."
         : updSent    ? "The Quest is updating FragmentsVR. Open it again in a moment."
         : link.StatB("questAppNeedsUsb") ? "Your Quest's FragmentsVR app needs a one-time update: see below."
