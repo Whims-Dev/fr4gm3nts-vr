@@ -383,6 +383,100 @@ static caption::Part DragCrop(caption::Part p, int grab, float dx, float dy)
     return p;
 }
 
+// Our drawing is small, but with a game filling the PC it was last in line: the driver starts us below
+// normal (and a panel started by hand gets its starter's priority, once Idle), and at normal GPU priority
+// our pictures wait behind the game's. Cards then move smoothly (SteamVR does that) but redraw late.
+static void RaisePriority(ID3D11Device* device)
+{
+    const bool cpu = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) != 0;
+    PROCESS_POWER_THROTTLING_STATE full{ PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0 };
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &full, sizeof(full)); // (no efficiency mode)
+    // D3DKMTSetProcessSchedulingPriorityClass (gdi32): 5 = REALTIME, 4 = HIGH. Realtime, like the driver: measured
+    // next to a full GPU (RTX 2060 SUPER, VRChat), high did no better than normal and both had pictures held up for
+    // 0.1 to 6 s at times, while the driver's kept coming.
+    using SetGpuClassFn = LONG(APIENTRY*)(HANDLE, int);
+    const char* gpu = "unchanged";
+    if (HMODULE gdi = LoadLibraryW(L"gdi32.dll"))
+        if (auto set = reinterpret_cast<SetGpuClassFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
+            gpu = set(GetCurrentProcess(), 5) == 0 ? "realtime" : set(GetCurrentProcess(), 4) == 0 ? "high" : gpu;
+    ComPtr<IDXGIDevice> dxgi;
+    const bool thread = SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->SetGPUThreadPriority(7));
+    Log("priority: CPU %s, GPU %s, GPU thread %s", cpu ? "normal" : "unchanged", gpu, thread ? "raised" : "unchanged");
+}
+
+// Where the loop's time goes. Says so in the log (at most twice a minute) when the cards redraw late.
+class SlowLog
+{
+public:
+    enum Part { Events, Addons, Driver, Cards, Draw, HandOver, Waking, kParts };
+
+    void Init(ID3D11Device* device)
+    {
+        const D3D11_QUERY_DESC qd{ D3D11_QUERY_EVENT, 0 };
+        device->CreateQuery(&qd, m_query.ReleaseAndGetAddressOf());
+    }
+    void Start() // a new turn of the loop
+    {
+        const Clock::time_point now = Clock::now();
+        if (m_turns++ && Ms(now - m_start) > kSlowTurnMs)
+            ++m_slow;
+        if (now - m_since > std::chrono::seconds(30)) {
+            if (m_slow >= 10 || m_gpuLate >= 10)
+                Log("slow: %d of %d turns over %.0f ms, %d of %d pictures over %.0f ms on the GPU (worst %.0f); worst ms: events %.0f, "
+                    "add-ons %.0f, driver %.0f, cards %.0f, draw %.0f, hand over %.0f, waking late %.0f",
+                    m_slow, m_turns, kSlowTurnMs, m_gpuLate, m_pictures, kSlowGpuMs, m_gpuWorst, m_worst[Events], m_worst[Addons],
+                    m_worst[Driver], m_worst[Cards], m_worst[Draw], m_worst[HandOver], m_worst[Waking]);
+            m_since = now;
+            m_turns = 1, m_slow = m_gpuLate = m_pictures = 0;
+            m_gpuWorst = 0;
+            std::fill(std::begin(m_worst), std::end(m_worst), 0.0);
+        }
+        m_start = m_mark = now;
+    }
+    void Done(Part part) // everything since the last mark was this
+    {
+        const Clock::time_point now = Clock::now();
+        m_worst[part] = std::max(m_worst[part], Ms(now - m_mark));
+        m_mark = now;
+    }
+    void Slept(int askedMs) // since the last mark we slept, asking for this long
+    {
+        const Clock::time_point now = Clock::now();
+        m_worst[Waking] = std::max(m_worst[Waking], Ms(now - m_mark) - askedMs);
+        m_mark = now;
+    }
+    void Drawn(ID3D11DeviceContext* context) // a picture was handed over: when does the GPU finish it?
+    {
+        if (!m_query || m_waiting)
+            return;
+        context->End(m_query.Get());
+        context->Flush();
+        m_drawnAt = Clock::now();
+        m_waiting = true;
+    }
+    void CheckGpu(ID3D11DeviceContext* context) // once a turn (so a time is right to one turn); never waits
+    {
+        if (!m_waiting || context->GetData(m_query.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE)
+            return;
+        m_waiting = false;
+        const double ms = Ms(Clock::now() - m_drawnAt);
+        ++m_pictures;
+        m_gpuLate += ms > kSlowGpuMs;
+        m_gpuWorst = std::max(m_gpuWorst, ms);
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    static double Ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+    static constexpr double kSlowTurnMs = 80, kSlowGpuMs = 50; // (a turn asks to sleep up to 50 ms when nothing shows)
+
+    ComPtr<ID3D11Query> m_query;
+    bool m_waiting = false;
+    Clock::time_point m_start = Clock::now(), m_mark = m_start, m_since = m_start, m_drawnAt;
+    int m_turns = 0, m_slow = 0, m_gpuLate = 0, m_pictures = 0;
+    double m_gpuWorst = 0, m_worst[kParts] = {};
+};
+
 int RunOverlay()
 {
     g_cardFx = true;
@@ -396,6 +490,9 @@ int RunOverlay()
     ComPtr<ID3D11DeviceContext> context;
     if (!CreateDevice(&device, &context))
         return 1;
+    RaisePriority(device.Get());
+    SlowLog slow;
+    slow.Init(device.Get());
 
     vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid, thumbnail = vr::k_ulOverlayHandleInvalid;
     const vr::EVROverlayError created = vr::VROverlay()->CreateDashboardOverlay(kOverlayKey, "FragmentsVR", &overlay, &thumbnail);
@@ -632,6 +729,8 @@ int RunOverlay()
     auto lastInput = last - std::chrono::seconds(10);
     bool running = true, wasVisible = false, drawnOnce = false;
     while (running) {
+        slow.Start();
+        slow.CheckGpu(context.Get());
         vr::VREvent_t ev;
         while (vr::VRSystem()->PollNextEvent(&ev, sizeof(ev))) {
             if (ev.eventType == vr::VREvent_Quit) {
@@ -684,7 +783,9 @@ int RunOverlay()
         link.SetWanted(visible);
         link.SetLevelsWanted((visible && ui.page == audioPage) || ui.levelsForWatch);
 
+        slow.Done(SlowLog::Events);
         addonHost.Update();
+        slow.Done(SlowLog::Addons);
         TakeAddonNotifications(addonHost, alertStore);
         {
             // A newer Quest app just reached the headset: it installs only when FragmentsVR is closed
@@ -713,6 +814,7 @@ int RunOverlay()
         char gripsReply[512] = {}; // (the gaze comes last: the whole reply is ~280 characters)
         if (vr::IVRDebug* debug = vr::VRDebug())
             debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, "grips", gripsReply, sizeof(gripsReply));
+        slow.Done(SlowLog::Driver);
         vr::HmdMatrix34_t headNow{}; // the head (standing), for "is this card in view" below
         bool headNowValid = false;
         {
@@ -3130,21 +3232,28 @@ int RunOverlay()
 
         // (also while the panel is closed: the watch's mic button reads the settings and levels)
         const bool refreshed = link.Sync();
+        slow.Done(SlowLog::Cards);
         if (!visible && drawnOnce) {
             wasVisible = false;
             if (hudDirty || anyCardDirty) { // only the wrist display / cards changed: draw just those
                 io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
                 last = now;
                 RenderTo(context.Get(), nullptr, link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, false, cardRtvs);
+                slow.Done(SlowLog::Draw);
                 if (hudDirty)
                     submitHud();
                 submitCards();
+                slow.Drawn(context.Get());
+                slow.Done(SlowLog::HandOver);
             }
             // Smooth while something can be grabbed, fades, can be pressed or dragged.
-            if (PlayMoving() || camera.Busy()) // (the viewfinder follows the hands: faster than the display)
-                PanelSleep(4);
+            const bool fast = PlayMoving() || camera.Busy(); // (the viewfinder follows the hands: faster than the display)
+            const int ms = fast ? 4 : (hudShown && (dashboardOpen || ui.wrist.watch)) || anyCardShown || cameraBusy ? 11 : 50;
+            if (fast)
+                PanelSleep(ms);
             else
-                Sleep((hudShown && (dashboardOpen || ui.wrist.watch)) || anyCardShown || cameraBusy ? 11 : 50);
+                Sleep(ms);
+            slow.Slept(ms);
             continue;
         }
         if (hadInput)
@@ -3165,9 +3274,11 @@ int RunOverlay()
             io.DeltaTime = std::max(0.001f, std::chrono::duration<float>(now - last).count());
             last = now;
             RenderTo(context.Get(), panelDirty ? panel.rtv.Get() : nullptr, link, ui, hudDirty ? hudTexture.rtv.Get() : nullptr, true, cardRtvs);
+            slow.Done(SlowLog::Draw);
             if (hudDirty)
                 submitHud();
             submitCards();
+            slow.Drawn(context.Get());
         }
         if (panelDirty) {
             panelDrawnAt = now;
@@ -3180,10 +3291,13 @@ int RunOverlay()
                 Log("SetOverlayTexture: %s", vr::VROverlay()->GetOverlayErrorNameFromEnum(texErr));
             }
         }
-        if (PlayMoving() || camera.Busy())
+        slow.Done(SlowLog::HandOver);
+        const bool fast = PlayMoving() || camera.Busy();
+        if (fast)
             PanelSleep(4);
         else
             Sleep(11);
+        slow.Slept(fast ? 4 : 11);
     }
 
     camera.Shutdown();
