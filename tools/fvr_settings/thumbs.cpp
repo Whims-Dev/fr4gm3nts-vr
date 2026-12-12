@@ -116,7 +116,8 @@ void Worker()
             std::ifstream in(std::filesystem::path(net::Widen(url.substr(big ? 4 : 5))), std::ios::binary);
             body.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             if (!body.empty() && body.size() < 64u * 1024 * 1024)
-                pic = big ? media::DecodePicture(body, kBigWidth, kBigHeight, true)
+                pic = big && body.compare(0, 4, "GIF8") == 0 ? media::DecodeAnimation(body, kAnimWidth, kAnimHeight, 176u * 1024 * 1024) // (ours: 10 s, every frame)
+                    : big ? media::DecodePicture(body, kBigWidth, kBigHeight, true)
                     : icon ? media::DecodePicture(body, kIconSize, kIconSize) : media::DecodePicture(body, kFileWidth, kFileHeight);
         } else {
             const bool web = url.rfind("web:", 0) == 0;

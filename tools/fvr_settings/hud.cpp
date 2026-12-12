@@ -2593,6 +2593,21 @@ static float DrawKeysBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float h
     return height;
 }
 
+// A card showing an animated GIF: redrawn when its next frame is due (ThumbTexture picks the frame
+// from the same clock), not every loop: most GIFs change 10-25 times a second.
+static void RedrawForGif(int kind, const media::Picture* pp)
+{
+    if (!pp || pp->frames.empty() || pp->totalMs <= 0)
+        return;
+    int at = static_cast<int>(std::fmod(media::SteadyNow() * 1000.0, static_cast<double>(pp->totalMs))), fr = 0;
+    while (fr + 1 < static_cast<int>(pp->delaysMs.size()) && at >= pp->delaysMs[fr])
+        at -= pp->delaysMs[fr++];
+    const int left = fr < static_cast<int>(pp->delaysMs.size()) ? pp->delaysMs[fr] - at : 0;
+    const double due = media::SteadyNow() + std::clamp(left, 10, 200) / 1000.0;
+    if (g_cardRedrawAt[kind] <= 0 || due < g_cardRedrawAt[kind])
+        g_cardRedrawAt[kind] = due;
+}
+
 // The photo card: one picture from the Files card's grid, as big as fits, with previous / next
 // at its sides and, under it, when it was taken, its size, Delete (to the Recycle Bin, after a
 // second press) and Copy to clipboard. Records its targets in view.media (kPhoto*, card pixels).
@@ -2624,16 +2639,89 @@ static float DrawPhotoBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
         if (big) {
             srcW = big->sourceWidth;
             srcH = big->sourceHeight;
+            RedrawForGif(kCardPhoto, big);
         } else {
             tex = ThumbTexture("file:" + utf8);
         }
         const float rw = room1.x - room0.x, rh = room1.y - room0.y;
-        const float w = std::min(rw, rh * aspect), h = w / aspect;
-        const ImVec2 a(room0.x + (rw - w) * 0.5f, room0.y + (rh - h) * 0.5f), b(a.x + w, a.y + h);
+        // While its caption is typed: the white bar on top, as it'll be (caption.cpp draws the same layout).
+        caption::Layout bar;
+        auto impactW = [](const std::string& s, float size) { return g_fonts.impact->CalcTextSizeA(size, FLT_MAX, 0, s.c_str()).x; };
+        const std::string& words = pv.words.Text();
+        float unit = 0; // the bar's height, in picture widths
+        if (pv.captioning) {
+            bar = caption::LayOut(words, 1000, impactW);
+            unit = bar.barH / 1000;
+        }
+        const float w = std::min(rw, rh / (1 / aspect + unit)), h = w / aspect, barH = w * unit;
+        const ImVec2 a(room0.x + (rw - w) * 0.5f, room0.y + (rh - h - barH) * 0.5f + barH), b(a.x + w, a.y + h);
+        if (pv.captioning) {
+            dl->AddRectFilled(ImVec2(a.x, a.y - barH), ImVec2(b.x, a.y), IM_COL32_WHITE, 10, ImDrawFlags_RoundCornersTop);
+            const float k = w / 1000, size = bar.px * k;
+            if (words.empty()) {
+                const char* hint = "Type your caption";
+                dl->AddText(g_fonts.impact, size, ImVec2(a.x + (w - impactW(hint, size)) * 0.5f, a.y - barH + bar.Top(0) * k + size * 0.09f), IM_COL32(26, 26, 26, 90), hint);
+            }
+            int caretLine = 0;
+            for (int i = 0; i < static_cast<int>(bar.lines.size()); ++i)
+                if (bar.lines[i].from <= pv.words.Caret())
+                    caretLine = i;
+            for (int i = 0; i < static_cast<int>(bar.lines.size()); ++i) {
+                const caption::Layout::Line& l = bar.lines[i];
+                const std::string line = words.substr(l.from, l.to - l.from);
+                const float lx = a.x + (w - impactW(line, size)) * 0.5f, ly = a.y - barH + bar.Top(i) * k;
+                auto xAt = [&](int at) { return lx + impactW(words.substr(l.from, std::clamp(at, l.from, l.to) - l.from), size); };
+                if (pv.words.HasSelection() && pv.words.SelStart() < l.to && pv.words.SelEnd() > l.from)
+                    dl->AddRectFilled(ImVec2(xAt(pv.words.SelStart()), ly), ImVec2(xAt(pv.words.SelEnd()), ly + bar.lineH * k), IM_COL32(150, 160, 255, 150), 4);
+                dl->AddText(g_fonts.impact, size, ImVec2(lx, ly + size * 0.09f), IM_COL32(26, 26, 26, 255), line.c_str());
+                if (i == caretLine && pv.caretOn && !words.empty())
+                    dl->AddRectFilled(ImVec2(xAt(pv.words.Caret()) + 1, ly + 2), ImVec2(xAt(pv.words.Caret()) + 4, ly + bar.lineH * k - 2), U32(col::Accent));
+            }
+        }
         if (tex)
-            dl->AddImageRounded(tex, a, b, ImVec2(0, 0), ImVec2(1, 1), big ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 150), 10);
+            dl->AddImageRounded(tex, a, b, ImVec2(0, 0), ImVec2(1, 1), big ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 150), pv.cropping ? 0.0f : 10.0f, pv.captioning ? ImDrawFlags_RoundCornersBottom : 0);
         else
             DrawFileIcon(dl, files::Icon::Image, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), 60, U32(col::Dim));
+        ui.photoView.picture = ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y);
+        if (pv.cropping) { // what goes is dimmed; the frame's edges and corners are dragged (overlay.cpp, CropGrab)
+            const caption::Part& c = pv.part;
+            const ImVec2 k0(a.x + c.x0 * w, a.y + c.y0 * h), k1(a.x + c.x1 * w, a.y + c.y1 * h);
+            const ImU32 dim = IM_COL32(8, 6, 16, 175);
+            dl->AddRectFilled(a, ImVec2(b.x, k0.y), dim);
+            dl->AddRectFilled(ImVec2(a.x, k1.y), b, dim);
+            dl->AddRectFilled(ImVec2(a.x, k0.y), ImVec2(k0.x, k1.y), dim);
+            dl->AddRectFilled(ImVec2(k1.x, k0.y), ImVec2(b.x, k1.y), dim);
+            const int grab = pv.cropGrab[0] | pv.cropGrab[1];
+            for (int i = 1; i < 3; ++i) { // thirds
+                const ImU32 thin = IM_COL32(255, 255, 255, grab ? 110 : 60);
+                dl->AddLine(ImVec2(k0.x + (k1.x - k0.x) * i / 3, k0.y), ImVec2(k0.x + (k1.x - k0.x) * i / 3, k1.y), thin, 1.5f);
+                dl->AddLine(ImVec2(k0.x, k0.y + (k1.y - k0.y) * i / 3), ImVec2(k1.x, k0.y + (k1.y - k0.y) * i / 3), thin, 1.5f);
+            }
+            const ImU32 plain = IM_COL32_WHITE, lit = U32(col::Good);
+            dl->AddRect(k0, k1, grab & 16 ? lit : plain, 0, 0, 3.0f);
+            const float mx = (k0.x + k1.x) * 0.5f, my = (k0.y + k1.y) * 0.5f;
+            const float len = std::min({ 34.0f, (k1.x - k0.x) * 0.3f, (k1.y - k0.y) * 0.3f }), t = 5;
+            auto grip = [&](float x0b, float y0b, float x1b, float y1b, bool on) { dl->AddRectFilled(ImVec2(x0b - t, y0b - t), ImVec2(x1b + t, y1b + t), on ? lit : plain, 4); };
+            for (int hand = 0; hand < 2; ++hand) // (the edge a laser is on, all along)
+                for (int e = 1; e <= 8; e <<= 1)
+                    if (pv.cropGrab[hand] & e)
+                        dl->AddLine(ImVec2(e == 2 ? k1.x : k0.x, e == 8 ? k1.y : k0.y), ImVec2(e == 1 ? k0.x : k1.x, e == 4 ? k0.y : k1.y), lit, 5.0f);
+            for (int i = 0; i < 4; ++i) { // corners
+                const int want = (i & 1 ? 2 : 1) | (i & 2 ? 8 : 4);
+                const bool on = pv.cropGrab[0] == want || pv.cropGrab[1] == want;
+                const float cx = i & 1 ? k1.x : k0.x, cyy = i & 2 ? k1.y : k0.y, sx = i & 1 ? -len : len, sy = i & 2 ? -len : len;
+                grip(std::min(cx, cx + sx), cyy, std::max(cx, cx + sx), cyy, on);
+                grip(cx, std::min(cyy, cyy + sy), cx, std::max(cyy, cyy + sy), on);
+            }
+            const float half = len * 0.5f; // the edges' middles
+            grip(mx - half, k0.y, mx + half, k0.y, grab & 4);
+            grip(mx - half, k1.y, mx + half, k1.y, grab & 8);
+            grip(k0.x, my - half, k0.x, my + half, grab & 1);
+            grip(k1.x, my - half, k1.x, my + half, grab & 2);
+            add(kPhotoCropArea, ImVec2(a.x - 34, a.y - 34), ImVec2(b.x + 34, b.y + 34));
+            srcW = static_cast<int>(std::lround(c.x1 * srcW)) - static_cast<int>(std::lround(c.x0 * srcW)); // (its size as it'll be)
+            srcH = static_cast<int>(std::lround(c.y1 * srcH)) - static_cast<int>(std::lround(c.y0 * srcH));
+        }
     } else {
         const char* gone = path ? "This picture isn't there any more." : "No picture open.";
         const ImVec2 ts = g_fonts.regular->CalcTextSizeA(22, FLT_MAX, 0, gone);
@@ -2641,9 +2729,10 @@ static float DrawPhotoBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
     }
 
     // previous / next: round buttons at the sides
+    const bool editing = pv.captioning || pv.cropping;
     for (int i = 0; i < 2; ++i) {
         const int t = i == 0 ? kPhotoPrev : kPhotoNext;
-        const bool can = i == 0 ? pv.index > 0 : pv.index + 1 < count;
+        const bool can = !editing && (i == 0 ? pv.index > 0 : pv.index + 1 < count);
         const ImVec2 c(i == 0 ? x0 + 10 + r : x1 - 10 - r, (p.y + picBottom) * 0.5f);
         if (can)
             add(t, ImVec2(c.x - r - 8, c.y - r - 8), ImVec2(c.x + r + 8, c.y + r + 8));
@@ -2658,19 +2747,40 @@ static float DrawPhotoBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
     const float fy = picBottom + 12, cy = fy + footH * 0.5f, bh = 54, px = 23;
     float right = x1 - 6;
     if (exists) {
-        const ImVec2 cs = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, "Copy to clipboard");
+        const char* main = pv.captioning ? "Add caption" : pv.cropping ? "Crop it" : "Copy to clipboard"; // (editing: that, and Cancel)
+        const int mainT = pv.captioning ? kPhotoCaption : pv.cropping ? kPhotoCrop : kPhotoCopy;
+        const ImVec2 cs = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, main);
         const ImVec2 a(right - cs.x - 52, cy - bh * 0.5f), b(right, cy + bh * 0.5f);
-        add(kPhotoCopy, a, b);
-        const bool h = hot(kPhotoCopy), pr = pressed(kPhotoCopy);
+        add(mainT, a, b);
+        const bool h = hot(mainT), pr = pressed(mainT);
         const ImVec2 off = pr ? ImVec2(2, 2) : ImVec2(0, 0);
         if (!pr)
             dl->AddRectFilled(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x + 4, b.y + 4), U32(col::Accent2), bh * 0.5f);
         dl->AddRectFilled(ImVec2(a.x + off.x, a.y + off.y), ImVec2(b.x + off.x, b.y + off.y), U32(col::Accent), bh * 0.5f);
         if (h)
             dl->AddRect(ImVec2(a.x - 3, a.y - 3), ImVec2(b.x + 3, b.y + 3), U32(col::Good), bh * 0.5f + 3, 0, 3.0f);
-        dl->AddText(g_fonts.bold, px, ImVec2(a.x + 26 + off.x, cy - px * 0.63f + off.y), U32(col::Ink), "Copy to clipboard");
+        dl->AddText(g_fonts.bold, px, ImVec2(a.x + 26 + off.x, cy - px * 0.63f + off.y), U32(col::Ink), main);
         right = a.x - 18;
 
+        // an outlined button, left of the last one
+        auto quiet = [&](int t, const char* label) {
+            const ImVec2 ls = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, label);
+            const ImVec2 qa(right - ls.x - 52, cy - bh * 0.5f), qb(right, cy + bh * 0.5f);
+            add(t, qa, qb);
+            const float o = pressed(t) ? 2.0f : 0.0f;
+            const ImU32 c = U32(hot(t) ? col::Good : col::Text);
+            dl->AddRect(ImVec2(qa.x + o, qa.y + o), ImVec2(qb.x + o, qb.y + o), c, bh * 0.5f, 0, hot(t) ? 3.5f : 2.5f);
+            dl->AddText(g_fonts.bold, px, ImVec2(qa.x + 26 + o, cy - px * 0.63f + o), c, label);
+            right = qa.x - 18;
+        };
+        if (editing) {
+            quiet(kPhotoCancel, "Cancel");
+        } else {
+            quiet(kPhotoCaption, "Caption");
+            quiet(kPhotoCrop, "Crop");
+        }
+    }
+    if (exists && !editing) {
         const bool armed = pv.deleteArmedUntil > media::SteadyNow();
         const char* del = armed ? "Press again to delete" : "Delete";
         const ImVec2 ds = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0, del);
@@ -2947,17 +3057,7 @@ static void DrawPopupWindow(Ui& ui)
                 const float s = std::min(picW / pp->width, picH / pp->height), w = pp->width * s, h = pp->height * s;
                 const ImVec2 p0(b0.x, b0.y + (picH - h) * 0.5f); // (lined up with the text)
                 dl->AddImageRounded(tex, p0, ImVec2(p0.x + w, p0.y + h), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, static_cast<int>(255 * f)), 14);
-                if (!pp->frames.empty() && pp->totalMs > 0) {
-                    // An animated GIF: redrawn when its next frame is due (ThumbTexture picks the frame
-                    // from the same clock), not every loop: most GIFs change 10-25 times a second.
-                    int at = static_cast<int>(std::fmod(media::SteadyNow() * 1000.0, static_cast<double>(pp->totalMs))), fr = 0;
-                    while (fr + 1 < static_cast<int>(pp->delaysMs.size()) && at >= pp->delaysMs[fr])
-                        at -= pp->delaysMs[fr++];
-                    const int left = fr < static_cast<int>(pp->delaysMs.size()) ? pp->delaysMs[fr] - at : 0;
-                    const double due = media::SteadyNow() + std::clamp(left, 10, 200) / 1000.0;
-                    if (g_cardRedrawAt[kind] <= 0 || due < g_cardRedrawAt[kind])
-                        g_cardRedrawAt[kind] = due;
-                }
+                RedrawForGif(kind, pp);
             } else {
                 dl->AddRectFilled(b0, b1, U32(col::Text, 0.05f * f), 14);
                 const char* note = thumbs::Failed(key) ? "Picture didn't load" : "Loading picture...";

@@ -56,7 +56,9 @@ fvr_settings/discord_voice.cpp
     fvr_settings/store.cpp
     fvr_settings/playspace.cpp
     fvr_settings/soundboard.cpp
-    fvr_settings/photo.cpp)
+    fvr_settings/photo.cpp
+    fvr_settings/gifrec.cpp
+    fvr_settings/caption.cpp)
 add_executable(fvr_settings WIN32
     ${FVR_SETTINGS_SOURCES}
     ${IMGUI_DIR}/imgui.cpp

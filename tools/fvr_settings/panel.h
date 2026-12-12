@@ -28,6 +28,8 @@
 #include "store.h"
 #include "files.h"
 #include "youtube.h"
+#include "caption.h"
+#include "keys.h"
 #include "soundboard.h"
 
 #include <openvr.h>
@@ -130,7 +132,7 @@ enum { kVoiceMute = 0, kVoiceDeaf = 1, kVoiceConnect = 2, kVoiceTargets = 3, kVo
 enum { kSoundPads = 8, kSoundStop = 8, kSoundVolume = 9, kSoundHear = 10, kSoundEdit = 11, kSoundSeek = 12, kSoundPause = 13, kSoundPageBack = 14,
     kCardTargets = 15 };
 // The photo card's (CardView::media): previous, next, delete, copy.
-enum { kPhotoPrev = 0, kPhotoNext = 1, kPhotoDelete = 2, kPhotoCopy = 3, kPhotoTargets = 4 };
+enum { kPhotoPrev = 0, kPhotoNext = 1, kPhotoDelete = 2, kPhotoCopy = 3, kPhotoCaption = 4, kPhotoCancel = 5, kPhotoCrop = 6, kPhotoCropArea = 7, kPhotoTargets = 8 }; // (Caption, Crop: start one, then make it; CropArea: the frame is dragged there)
 // The pop-up's (CardView::media): close, mute the app for an hour, open the list.
 enum { kPopupClose = 0, kPopupMute = 1, kPopupList = 2, kPopupTargets = 3 };
 // The notification list card's: the All / Windows / Apps tabs, Clear all, Unmute (the first muted
@@ -181,6 +183,7 @@ struct Fonts
     ImFont* regular = nullptr;
     ImFont* semibold = nullptr;
     ImFont* bold = nullptr; // the wrist display's big numbers
+    ImFont* impact = nullptr; // a photo's caption, as it's typed
     float base = 18.0f; // regular text size; everything else scales from it
 };
 extern Fonts g_fonts; // common.cpp
@@ -375,6 +378,15 @@ struct Ui
         double deleteArmedUntil = 0; // Delete was pressed once: a second press before this removes it
         std::string message;         // "Copied", for a moment
         double messageAt = -100;
+        // A caption being typed for the picture shown (caption.h), then being made.
+        bool captioning = false, caretOn = false;
+        bool cropping = false;       // ... or the part to keep being dragged out
+        caption::Part part;
+        int cropGrab[2] = {};        // what each hand's laser is on (CropGrab's bits; lit)
+        ImVec4 picture{};            // where the picture is on the card (its pixels)
+        const char* made = "";       // what `job` does, done ("Captioned")
+        keys::Field words;
+        std::shared_ptr<caption::Job> job;
         const std::filesystem::path* Current() const { return index >= 0 && index < static_cast<int>(list.size()) ? &list[index] : nullptr; }
     } photoView;
     bool photoViewWanted = false;

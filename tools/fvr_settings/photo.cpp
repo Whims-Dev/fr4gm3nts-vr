@@ -16,6 +16,7 @@
 #include <iterator>
 #include <thread>
 
+#include "gifrec.h"
 #include "panel.h" // Log, Mul, Inverse
 
 using Microsoft::WRL::ComPtr;
@@ -34,6 +35,11 @@ constexpr float kCountAfter = 1.0f;   // held still this long before the countdo
 constexpr float kMoveReset = 0.1f;    // moving for this long = adjusting the frame: countdown gone, the wait starts over
 constexpr float kStillSpeed = 0.12f;  // m/s: slower than this counts as still
 constexpr float kPhotoTime = 4.2f;    // the photo card's time in front of you (developed for the last ~1.5 s of it)
+constexpr float kRecordMax = 10.0f;   // seconds: a GIF stops by itself here (they get big)
+constexpr double kRecordStep = 0.06;  // seconds between a GIF's pictures (~17 a second: GIF times are hundredths)
+constexpr double kMirrorLag = 0.04;   // SteamVR's mirror image shows our outline where it was about this long ago
+constexpr float kMostRoom = 0.12f;    // the furthest the outline moves out when the frame moves fast (tangents); past it, it fades
+constexpr int kRecordSize = 720;      // a GIF's longer side, pixels
 constexpr float kDevelopTime = 2.4f;  // the picture coming up out of the dark, after the flash
 constexpr float kThrowSpeed = 1.4f;   // m/s: let go faster than this = thrown
 constexpr float kFlyTime = 3.0f;      // longest it flies before bursting in the air (it bursts where it lands)
@@ -100,6 +106,22 @@ const std::vector<uint8_t>& ShutterSound()
         if (t > 0.045f)
             env += 0.6f * std::exp(-(t - 0.045f) / 0.008f);
         s[i] = static_cast<int16_t>(std::clamp(noise * env * 0.55f, -1.0f, 1.0f) * 32767.0f);
+    }
+    return wav = MakeWav(s);
+}
+
+// Recording starts: two quick rising notes.
+const std::vector<uint8_t>& RecordSound()
+{
+    static std::vector<uint8_t> wav;
+    if (!wav.empty())
+        return wav;
+    const int rate = 48000, n = rate * 160 / 1000;
+    std::vector<int16_t> s(n);
+    for (int i = 0; i < n; ++i) {
+        const float t = static_cast<float>(i) / rate, u = t < 0.07f ? t : t - 0.07f;
+        const float env = std::min(1.0f, u / 0.004f) * std::exp(-u / 0.03f);
+        s[i] = static_cast<int16_t>(std::sin(6.2831853f * (t < 0.07f ? 880.0f : 1318.5f) * u) * env * 0.25f * 32767.0f);
     }
     return wav = MakeWav(s);
 }
@@ -369,7 +391,53 @@ bool CopyToClipboard(const std::vector<uint32_t>& rgba, int w, int h, const std:
     return ok;
 }
 
+// On the clipboard as a file, like copying it in Explorer (a GIF pasted as a picture would stand still).
+bool CopyAsFile(const fs::path& file)
+{
+    const std::wstring name = file.wstring();
+    const size_t bytes = sizeof(DROPFILES) + (name.size() + 2) * sizeof(wchar_t); // (the list ends with an extra 0)
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+    if (!mem)
+        return false;
+    auto* d = static_cast<DROPFILES*>(GlobalLock(mem));
+    d->pFiles = sizeof(DROPFILES);
+    d->fWide = TRUE;
+    memcpy(d + 1, name.data(), name.size() * sizeof(wchar_t));
+    GlobalUnlock(mem);
+    bool open = false;
+    for (int i = 0; i < 10 && !(open = OpenClipboard(nullptr)); ++i)
+        Sleep(20);
+    bool ok = false;
+    if (open) {
+        EmptyClipboard();
+        ok = SetClipboardData(CF_HDROP, mem) != nullptr;
+        CloseClipboard();
+    }
+    if (!ok)
+        GlobalFree(mem);
+    return ok;
+}
+
+// A name for a new picture: "FragmentsVR <date> <time>.png" (a number after it if that's taken).
+fs::path NewFile(const fs::path& folder, const wchar_t* ext)
+{
+    std::error_code ec;
+    fs::create_directories(folder, ec);
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_s(&tm, &now);
+    wchar_t stamp[64];
+    wcsftime(stamp, 64, L"FragmentsVR %Y-%m-%d %H-%M-%S", &tm);
+    fs::path file = folder / (std::wstring(stamp) + ext);
+    for (int k = 2; fs::exists(file, ec); ++k)
+        file = folder / (std::wstring(stamp) + L" (" + std::to_wstring(k) + L")" + ext);
+    return file;
+}
+
 } // namespace
+
+std::string Png(const std::vector<uint32_t>& rgba, int w, int h) { return EncodePng(rgba, w, h); }
+fs::path NewFile(const wchar_t* ext) { return NewFile(Folder(), ext); }
 
 fs::path Folder()
 {
@@ -394,6 +462,8 @@ bool RecycleFile(const fs::path& file)
 
 bool CopyFileToClipboard(const fs::path& file)
 {
+    if (_wcsicmp(file.extension().c_str(), L".gif") == 0)
+        return CopyAsFile(file);
     ComPtr<IWICImagingFactory> wic;
     ComPtr<IWICBitmapDecoder> dec;
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -424,6 +494,8 @@ bool Camera::Init(ID3D11Device* device, ID3D11DeviceContext* context)
     m_context = context;
     if (!BuildCompose())
         Log("photo: couldn't build the card shader (the photo shows without developing)");
+    if (!m_grabber.Init(device))
+        Log("photo: couldn't set up recording (photos only)");
     D3D11_TEXTURE2D_DESC td{};
     td.Width = td.Height = kFinderSize;
     td.MipLevels = td.ArraySize = 1;
@@ -486,6 +558,10 @@ void Camera::HoldMirror(bool on, double now)
 
 void Camera::Shutdown()
 {
+    if (m_clip)
+        m_clip->Cancel();
+    m_clip.reset();
+    m_grabber.Stop();
     HoldMirror(false, 0);
     if (m_finder != vr::k_ulOverlayHandleInvalid)
         vr::VROverlay()->DestroyOverlay(m_finder);
@@ -508,6 +584,24 @@ std::string Camera::TakeMessage()
     std::string m;
     m.swap(m_message);
     return m;
+}
+
+bool Camera::TakeEdit(fs::path* file)
+{
+    if (!m_toEdit)
+        return false;
+    fs::path f;
+    {
+        std::lock_guard<std::mutex> g(m_toEdit->lock);
+        if (!m_toEdit->done)
+            return false;
+        f = m_toEdit->file;
+    }
+    m_toEdit.reset();
+    if (f.empty())
+        return false;
+    *file = f;
+    return true;
 }
 
 // The frame between two hands as seen from `view` (room -> eye or head): tangents of the
@@ -576,7 +670,7 @@ void Camera::PlaceOnHead(vr::VROverlayHandle_t overlay, const Rect& r, float tow
 
 // The outline (corner brackets thicker) and the flash, at the frame's own size in square pixels
 // (only the edges are worked out; the inside is clear).
-void Camera::DrawViewfinder(const Rect& r, float progress, float flash)
+void Camera::DrawViewfinder(const Rect& r, float progress, float flash, bool recording)
 {
     const float W = (r.x1 - r.x0) * r.depth, H = (r.y1 - r.y0) * r.depth;
     const float ppm = std::min({ kFinderSize / W, kFinderSize / H, 5000.0f }); // pixels per metre
@@ -584,7 +678,7 @@ void Camera::DrawViewfinder(const Rect& r, float progress, float flash)
     const float p = 1.0f / ppm;
     const float t = std::max(0.0045f * r.depth, 1.5f * p), tb = 2.4f * t, L = std::min(W, H) * 0.2f;
     const float k = progress > 0.02f ? progress : 0.0f; // white -> acid green as the ring fills
-    const float lr = 246 + (166 - 246) * k, lg = 243 + (230 - 243) * k, lb = 255 + (0 - 255) * k;
+    const float lr = recording ? 255 : 246 + (166 - 246) * k, lg = recording ? 106 : 243 + (230 - 243) * k, lb = recording ? 77 : 255 + (0 - 255) * k;
     const int band = std::min({ static_cast<int>(std::ceil((tb + 2 * p) * ppm)), w / 2, h / 2 });
     const uint32_t fill = flash > 0 ? Pack(255, 255, 255, flash * 0.75f) : 0;
     auto cover = [p](float d, float th) { return Clamp01((th - d) / p + 0.5f); };
@@ -670,6 +764,33 @@ void Camera::DrawRing(float progress)
             const float a = ra + disc * (1 - ra);
             const float k = a > 0 ? ra / a : 0; // the ring over the disc (the disc is black)
             m_ringPixels[static_cast<size_t>(j) * n + i] = Pack(tr * k, tg * k, tbl * k, a);
+        }
+    m_context->UpdateSubresource(m_ringTex.Get(), 0, nullptr, m_ringPixels.data(), n * 4, 0);
+    vr::Texture_t tex{ m_ringTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
+    vr::VROverlay()->SetOverlayTexture(m_ring, &tex);
+}
+
+// The record light: a coral dot (blinking) in a ring that fills toward the longest a GIF can be.
+void Camera::DrawRecord(float progress, bool lit)
+{
+    const int look = static_cast<int>(progress * 100) * 2 + (lit ? 1 : 0);
+    if (look == m_recordLook)
+        return;
+    m_recordLook = look;
+    const int n = kRingSize;
+    const float c = n * 0.5f, R = n * 0.40f, T = n * 0.07f, dot = n * 0.22f, end = progress * 6.2831853f;
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+            const float x = i + 0.5f - c, y = j + 0.5f - c, d = std::sqrt(x * x + y * y);
+            float ang = std::atan2(x, -y);
+            if (ang < 0)
+                ang += 6.2831853f;
+            const float arc = Clamp01((end - ang) * R + 0.5f);
+            const float ring = Clamp01(T * 0.5f - std::fabs(d - R) + 0.5f) * (0.25f + 0.75f * arc);
+            const float mid = Clamp01(dot - d + 0.5f) * (lit ? 1.0f : 0.3f);
+            const float disc = Clamp01(R + T * 0.5f + 4 - d) * 0.6f; // dark behind, for bright scenes
+            const float on = std::max(ring, mid), a = on + disc * (1 - on), k = a > 0 ? on / a : 0;
+            m_ringPixels[static_cast<size_t>(j) * n + i] = Pack(18 + (255 - 18) * k, 6 + (106 - 6) * k, 11 + (77 - 11) * k, a);
         }
     m_context->UpdateSubresource(m_ringTex.Get(), 0, nullptr, m_ringPixels.data(), n * 4, 0);
     vr::Texture_t tex{ m_ringTex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto };
@@ -923,8 +1044,11 @@ bool Camera::Capture(const Input& in)
     }
     if (fromRight)
         Log("photo: %d%% filled in from the right eye", static_cast<int>(100.0 * fromRight / (static_cast<double>(w) * h) + 0.5));
-    if (m_set.show)
+    if (m_set.show) {
+        m_anim.reset(); // (a still one)
+        m_animFrame.reset();
         ShowPhoto(pixels, w, h);
+    }
     // Saving and the clipboard on a thread of their own (encoding takes a moment).
     const fs::path folder = Folder();
     const bool clip = m_set.clipboard;
@@ -932,16 +1056,7 @@ bool Camera::Capture(const Input& in)
     std::thread([pixels = std::move(pixels), w, h, folder, clip, saved = m_saved] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const std::string png = EncodePng(pixels, w, h);
-        std::error_code ec;
-        fs::create_directories(folder, ec);
-        const std::time_t now = std::time(nullptr);
-        std::tm tm{};
-        localtime_s(&tm, &now);
-        wchar_t stamp[64];
-        wcsftime(stamp, 64, L"FragmentsVR %Y-%m-%d %H-%M-%S", &tm);
-        fs::path file = folder / (std::wstring(stamp) + L".png");
-        for (int k = 2; fs::exists(file, ec); ++k)
-            file = folder / (std::wstring(stamp) + L" (" + std::to_wstring(k) + L").png");
+        const fs::path file = NewFile(folder, L".png");
         bool ok = false;
         if (!png.empty() && !folder.empty()) {
             std::ofstream f(file, std::ios::binary);
@@ -962,6 +1077,237 @@ bool Camera::Capture(const Input& in)
     return true;
 }
 
+// ---------------------------------------------------------------- recording a GIF
+
+// The frame as it is now, fixed to the head (the outline rides on the headset the same way, so the
+// GIF shows exactly what's inside it).
+gifrec::View Camera::RecordView(const Rect& r) const
+{
+    gifrec::View v;
+    v.x0 = r.x0, v.x1 = r.x1, v.y0 = r.y0, v.y1 = r.y1;
+    v.depth = r.depth;
+    for (int e = 0; e < 2; ++e) {
+        const vr::EVREye which = e ? vr::Eye_Right : vr::Eye_Left;
+        v.eye[e] = m_mirror[e];
+        const vr::HmdMatrix34_t toEye = Inverse(vr::VRSystem()->GetEyeToHeadTransform(which));
+        memcpy(v.toEye[e], toEye.m, sizeof(v.toEye[e]));
+        vr::VRSystem()->GetProjectionRaw(which, &v.proj[e][0], &v.proj[e][1], &v.proj[e][2], &v.proj[e][3]);
+    }
+    return v;
+}
+
+bool Camera::StartRecording(double now)
+{
+    const gifrec::View v = RecordView(m_rect);
+    const int e = v.eye[0] ? 0 : 1;
+    if (!v.eye[e])
+        return false;
+    // Its size: the eye image's own detail across the frame, at most kRecordSize on the longer side.
+    ComPtr<ID3D11Resource> res;
+    ComPtr<ID3D11Texture2D> src;
+    D3D11_TEXTURE2D_DESC d{};
+    v.eye[e]->GetResource(&res);
+    if (!res || FAILED(res.As(&src)))
+        return false;
+    src->GetDesc(&d);
+    const float nw = (v.x1 - v.x0) * d.Width / (v.proj[e][1] - v.proj[e][0]), nh = (v.y1 - v.y0) * d.Height / (v.proj[e][3] - v.proj[e][2]);
+    const float s = std::min(1.0f, kRecordSize / std::max(nw, nh));
+    const int w = static_cast<int>(nw * s) & ~1, h = static_cast<int>(nh * s) & ~1;
+    if (w < 32 || h < 32 || !m_grabber.Start(m_device, v, w, h))
+        return false;
+    m_clipSaved = std::make_shared<Saved>();
+    m_clip = gifrec::Clip::Start(w, h, [folder = Folder(), clip = m_set.clipboard, saved = m_clipSaved, w, h](const std::string& gif) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        fs::path file;
+        bool ok = false;
+        if (!gif.empty() && !folder.empty()) {
+            file = NewFile(folder, L".gif");
+            std::ofstream f(file, std::ios::binary);
+            f.write(gif.data(), static_cast<std::streamsize>(gif.size()));
+            f.close();
+            ok = f.good();
+        }
+        bool gone = false;
+        {
+            std::lock_guard<std::mutex> g(saved->lock);
+            saved->file = ok ? file : fs::path();
+            saved->done = true;
+            gone = saved->discard && ok; // (deleted while it was being saved)
+            if (gone)
+                Log("photo: deleted, %s", RecycleFile(file) ? "in the Recycle Bin" : "couldn't move it to the Recycle Bin");
+        }
+        if (!gone) {
+            const bool copied = clip && ok && CopyAsFile(file);
+            Log("photo: GIF (recorded %dx%d), %.1f MB, %s, %s", w, h, gif.size() / 1048576.0, ok ? Utf8String(file.c_str()).c_str() : "NOT saved",
+                !clip ? "not copied (off)" : copied ? "copied" : "NOT copied");
+        }
+        CoUninitialize();
+    });
+    m_poster.clear();
+    m_recordAt = now;
+    m_nextGrab = now + 0.12; // (the countdown's outline, inside the frame, is still in the mirror image for a moment)
+    for (Spot& spot : m_path)
+        spot = { now, (m_rect.x0 + m_rect.x1) * 0.5f, (m_rect.y0 + m_rect.y1) * 0.5f };
+    m_outlineRoom = 0;
+    m_recorded = 0;
+    m_stopAsked = m_recordOutline = false;
+    m_recordLook = -1;
+    m_triggerHoldAt = 0;
+    m_triggerHeld[0] = m_triggerHeld[1] = true;
+    m_triggerReady[0] = m_triggerReady[1] = true; // (the pose needs both let go)
+    if (m_set.sound) {
+        const std::vector<uint8_t>& wav = RecordSound();
+        PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
+    Buzz(0);
+    Buzz(1);
+    Log("photo: recording %dx%d", w, h);
+    return true;
+}
+
+void Camera::DropRecording(const char* why)
+{
+    if (!m_clip)
+        return;
+    Log("photo: recording dropped after %.1f s (%s)", m_last - m_recordAt, why);
+    m_clip->Cancel();
+    m_clip.reset();
+    m_grabber.Stop();
+    m_poster.clear();
+}
+
+void Camera::UpdateRecording(const Input& in, double now, const Rect& hands)
+{
+    const double t = now - m_recordAt;
+    if (in.grip[0] < 0.35f || in.grip[1] < 0.35f || in.blocked) { // let go: never mind
+        DropRecording(in.blocked ? "something else opened" : "let go");
+        m_phase = Phase::Done;
+        return;
+    }
+    bool pull[2];
+    for (int h = 0; h < 2; ++h) {
+        pull[h] = m_triggerReady[h] && in.trigger[h] > 0.6f;
+        if (pull[h])
+            m_triggerReady[h] = false;
+    }
+    if (pull[1] && !m_stopAsked) { // a picture instead
+        DropRecording("a photo instead");
+        m_phase = Phase::Capturing;
+        m_captureAt = now + 0.06;
+        return;
+    }
+    m_stopAsked |= pull[0] || t >= kRecordMax;
+    if (hands.ok) { // the frame follows the middle of the hands; its size stays what it was when recording started (user)
+        const float cx = (hands.x0 + hands.x1) * 0.5f, cy = (hands.y0 + hands.y1) * 0.5f;
+        const float hw = (m_rect.x1 - m_rect.x0) * 0.5f, hh = (m_rect.y1 - m_rect.y0) * 0.5f;
+        m_rect.x0 = cx - hw, m_rect.x1 = cx + hw, m_rect.y0 = cy - hh, m_rect.y1 = cy + hh;
+    }
+    // The mirror image is a little behind, so the outline in it is where the frame was then: moving or
+    // turning the head fast, it used to slip into the picture. So the picture is cut where the frame was
+    // then too, and the outline keeps further out the more the frame has moved just now.
+    Rect then = m_rect;
+    {
+        const float cx = (m_rect.x0 + m_rect.x1) * 0.5f, cy = (m_rect.y0 + m_rect.y1) * 0.5f;
+        m_path[m_pathAt++ % std::size(m_path)] = { now, cx, cy };
+        float moved = 0;
+        double nearest = 1e9;
+        Spot was;
+        for (const Spot& s : m_path) {
+            if (now - s.t < 0.09)
+                moved = std::max({ moved, std::fabs(s.x - cx), std::fabs(s.y - cy) });
+            if (const double off = std::fabs(now - kMirrorLag - s.t); off < nearest)
+                nearest = off, was = s;
+        }
+        then.x0 += was.x - cx, then.x1 += was.x - cx, then.y0 += was.y - cy, then.y1 += was.y - cy;
+        m_outlineRoom = std::max(moved * 0.8f, m_outlineRoom - 0.3f * static_cast<float>(now - m_path[(m_pathAt + std::size(m_path) - 2) % std::size(m_path)].t));
+    }
+    std::vector<uint32_t> px;
+    int at = 0;
+    while (m_grabber.Poll(m_context, &px, &at)) {
+        if (m_poster.empty())
+            m_poster = px;
+        ++m_recorded;
+        m_clip->Push(std::move(px), at);
+        px.clear();
+    }
+    if (!m_recorded && t > 1.5) {
+        DropRecording("no pictures came");
+        m_phase = Phase::Done;
+        return;
+    }
+    if (m_stopAsked && m_recorded >= 5) { // (a few pictures at least, however quick the trigger was)
+        FinishRecording(in, now);
+        return;
+    }
+    if (now >= m_nextGrab) {
+        m_grabber.Grab(m_context, RecordView(then), static_cast<int>(t * 100.0 + 0.5));
+        m_nextGrab = std::max(m_nextGrab + kRecordStep, now); // (behind: from now, no catching up)
+    }
+}
+
+void Camera::FinishRecording(const Input& in, double now)
+{
+    const int length = std::max(1, static_cast<int>((now - m_recordAt) * 100.0 + 0.5));
+    Log("photo: recorded %.1f s, %d pictures", length / 100.0, m_recorded);
+    m_clip->Finish(length);
+    m_saved = m_clipSaved;
+    m_grabber.Stop();
+    m_photoRect = m_rect;
+    m_photoHead = in.head;
+    m_photoAt = m_flashAt = now;
+    m_message = "photo";
+    m_phase = Phase::Done;
+    if (m_set.show) {
+        // The card bigger than the GIF, so the print's edges and writing stay sharp.
+        const int sw = m_clip->Width(), sh = m_clip->Height(), w = sw * 3 / 2, h = sh * 3 / 2;
+        std::vector<uint32_t> big(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                big[static_cast<size_t>(y) * w + x] = m_poster[static_cast<size_t>(y * sh / h) * sw + x * sw / w];
+        m_anim = m_clip;
+        m_animFrame.reset();
+        m_animAt = now;
+        ShowPhoto(big, w, h);
+        m_photoTime = std::max(kPhotoTime, length / 100.0f + 2.5f); // (once through, at least)
+    }
+    m_clip.reset();
+    m_poster.clear();
+    if (m_set.sound) {
+        const std::vector<uint8_t>& wav = ShutterSound();
+        PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
+    Buzz(0);
+    Buzz(1);
+}
+
+bool Camera::ShowFrame(int cs)
+{
+    if (!m_anim || !m_device)
+        return false;
+    const std::shared_ptr<const gifrec::Frame> f = m_anim->At(cs);
+    if (!f || f == m_animFrame)
+        return false;
+    const int w = m_anim->Width(), h = m_anim->Height();
+    if (!m_animTex) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w, td.Height = h;
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_animTex)) || FAILED(m_device->CreateShaderResourceView(m_animTex.Get(), nullptr, &m_animSrv))) {
+            m_anim.reset(); // (the still stays)
+            return false;
+        }
+    }
+    m_animPixels.resize(f->index.size());
+    for (size_t i = 0; i < f->index.size(); ++i)
+        m_animPixels[i] = f->palette[f->index[i]];
+    m_context->UpdateSubresource(m_animTex.Get(), 0, nullptr, m_animPixels.data(), w * 4, 0);
+    m_animFrame = f;
+    return true;
+}
+
 // The photo, in a white border (thicker at the bottom, like an instant photo), shown where the frame was.
 void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
 {
@@ -979,6 +1325,8 @@ void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
     const D3D11_SUBRESOURCE_DATA init{ card.data(), static_cast<UINT>(tw * 4), 0 };
     m_photoTex.Reset(), m_buttonsTex.Reset(), m_cardOutTex.Reset();
     m_photoSrv.Reset(), m_buttonsSrv.Reset(), m_cardOutRtv.Reset();
+    m_animTex.Reset(), m_animSrv.Reset();
+    m_photoTime = kPhotoTime;
     if (FAILED(m_device->CreateTexture2D(&td, &init, &m_photoTex)))
         return;
     m_cardShown.assign(static_cast<size_t>(tw) * th, 0); // the buttons layer: clear but for the buttons
@@ -997,6 +1345,7 @@ void Camera::ShowPhoto(const std::vector<uint32_t>& rgba, int w, int h)
     m_buttonR = std::max(16.0f, std::min(tw, th) * 0.085f);
     m_buttonX = tw - b - m_buttonR * 1.25f, m_buttonY = b + m_buttonR * 1.25f; // inside the picture's top-right corner
     m_keepX = b + m_buttonR * 1.25f, m_keepY = m_buttonY;                       // and its top-left one
+    m_editX = tw * 0.5f, m_editY = m_buttonY;                                  // between them
     m_keeping = false;
     m_buttonState = -1;
     m_deleteArmedUntil = 0;
@@ -1019,13 +1368,16 @@ bool Camera::Update(const Input& in, double now)
         return false;
     const float dt = static_cast<float>(std::clamp(now - m_last, 0.0, 0.1));
     m_last = now;
-    if (!m_set.on && m_phase != Phase::Capturing) // turned off: let whatever's up finish fading, start nothing
+    if (!m_set.on && m_phase != Phase::Capturing) { // turned off: let whatever's up finish fading, start nothing
+        DropRecording("turned off");
         m_phase = Phase::Idle;
+    }
     auto posed = [&](int h) {
         return in.valid[h] && in.grip[h] > 0.6f && in.trigger[h] < 0.12f && !(in.buttons[h] & kTriggerTouch) && !(in.buttons[h] & kThumbTouches);
     };
     Rect r;
-    if (m_set.on && posed(0) && posed(1) && !in.blocked && m_holder < 0) {
+    // (recording: the triggers are its buttons, so only the hands' places matter)
+    if (m_set.on && !in.blocked && m_holder < 0 && (m_phase == Phase::Recording ? in.valid[0] && in.valid[1] : posed(0) && posed(1))) {
         // Starts where the hands are, then follows a little behind them (in the room, so turning your
         // head doesn't make it swim): over 80 ms. Always level with your view (no tilt: the hands'
         // own roll is too unsteady, and holding them the other way round flipped it).
@@ -1077,10 +1429,18 @@ bool Camera::Update(const Input& in, double now)
             m_still += dt;
         }
         progress = Clamp01(m_still / std::max(0.1f, m_set.hold));
-        if (progress >= 1) { // the picture, a moment after the outline is gone (so it isn't in it)
-            m_phase = Phase::Capturing;
-            m_captureAt = now + 0.06;
+        if (progress >= 1) {
+            if (StartRecording(now)) {
+                m_phase = Phase::Recording;
+            } else { // can't record: the picture, a moment after the outline is gone (so it isn't in it)
+                Log("photo: couldn't start recording, taking a photo");
+                m_phase = Phase::Capturing;
+                m_captureAt = now + 0.06;
+            }
         }
+        break;
+    case Phase::Recording:
+        UpdateRecording(in, now, r);
         break;
     case Phase::Capturing:
         if (now >= m_captureAt) {
@@ -1100,20 +1460,51 @@ bool Camera::Update(const Input& in, double now)
             m_phase = Phase::Done;
         }
         break;
-    case Phase::Done: // one picture per frame: let go of the pose for the next
-        if (!r.ok)
+    case Phase::Done: // one picture per frame: let go of a grip for the next (a pulled trigger ends the pose too, so that alone isn't it)
+        if (in.grip[0] < 0.35f || in.grip[1] < 0.35f || !in.valid[0] || !in.valid[1])
             m_phase = Phase::Idle;
         break;
     }
+    // The triggers are ours while recording, and until they're let go after it: games don't get them.
+    if (m_triggerHeld[0] || m_triggerHeld[1]) {
+        for (int h = 0; h < 2; ++h)
+            if (m_phase != Phase::Recording && in.trigger[h] < 0.3f)
+                m_triggerHeld[h] = false;
+        if (now - m_triggerHoldAt > 0.1) { // (each lasts 0.3 s)
+            m_triggerHoldAt = now;
+            for (int h = 0; h < 2; ++h)
+                if (m_triggerHeld[h])
+                    Hold(h, 2);
+        }
+    }
 
-    HoldMirror(m_phase == Phase::Framing || m_phase == Phase::Capturing, now);
+    // Everything else of ours steps aside for the shot (user), gone before the first picture: the countdown is longer.
+    const bool shot = m_phase == Phase::Recording || m_phase == Phase::Capturing || (m_phase == Phase::Framing && progress > 0);
+    m_others = shot ? std::max(0.0f, m_others - dt / 0.2f) : std::min(1.0f, m_others + dt / 0.25f);
+
+    HoldMirror(m_phase == Phase::Framing || m_phase == Phase::Recording || m_phase == Phase::Capturing, now);
 
     // The viewfinder: the outline while framing, then the flash where the picture was taken.
+    const bool recording = m_phase == Phase::Recording;
     const bool framing = m_phase == Phase::Framing && now - m_since > kShowAfter;
     const float flash = static_cast<float>(1.0 - (now - m_flashAt) / 0.2);
     // Fades in over 0.12 s, and out the same when you let go (gone at once for the picture).
-    m_fade = framing ? std::min(1.0f, m_fade + dt / 0.12f) : m_phase == Phase::Capturing ? 0.0f : std::max(0.0f, m_fade - dt / 0.12f);
-    if (framing || flash > 0 || m_fade > 0) {
+    m_fade = framing || recording ? std::min(1.0f, m_fade + dt / 0.12f) : m_phase == Phase::Capturing ? 0.0f : std::max(0.0f, m_fade - dt / 0.12f);
+    if (recording) {
+        // Just outside the frame, so it isn't in the GIF. Drawn once (it keeps its size).
+        Rect out = m_rect;
+        const float m = 0.018f;
+        out.x0 -= m, out.x1 += m, out.y0 -= m, out.y1 += m;
+        if (!m_recordOutline)
+            DrawViewfinder(out, 0.0f, 0.0f, true);
+        m_recordOutline = true;
+        const float room = 2 * std::min(m_outlineRoom, kMostRoom), ow = out.x1 - out.x0, oh = out.y1 - out.y0; // (see UpdateRecording)
+        PlaceOnHead(m_finder, out, 0.0f, ow * out.depth * std::max((ow + room) / ow, (oh + room) / oh));
+        vr::VROverlay()->SetOverlayAlpha(m_finder, Clamp01(1 - (m_outlineRoom - kMostRoom) / 0.04f));
+        if (!m_finderShown)
+            vr::VROverlay()->ShowOverlay(m_finder);
+        m_finderShown = true;
+    } else if (framing || flash > 0 || m_fade > 0) {
         if (flash > 0 && !framing) { // the flash stays where the picture was
             DrawViewfinder(m_photoRect, 0.0f, flash);
             PlaceOn(m_finder, m_photoHead, m_photoRect, 0.0f, 0.0f, 0.0f);
@@ -1136,7 +1527,7 @@ bool Camera::Update(const Input& in, double now)
     // ring once it runs. The ring fades out when the countdown is reset or the pose ends (user,
     // 2026-12-08), then the crosshair fades back in. Gone at once for the picture itself.
     const int want = !framing ? 0 : progress > 0 ? 2 : 1;
-    if (m_phase == Phase::Capturing) {
+    if (m_phase == Phase::Capturing || recording) {
         m_ringMode = 0;
         m_ringAlpha = 0;
     } else if (want == m_ringMode || (want == 2 && m_ringMode == 1) || m_ringMode == 0) {
@@ -1156,7 +1547,18 @@ bool Camera::Update(const Input& in, double now)
             m_ringDrawn = -1;
         }
     }
-    if (m_ringMode != 0 && m_ringAlpha > 0) {
+    if (recording) { // the record light, over the frame's top edge (outside the GIF)
+        const float t = static_cast<float>(now - m_recordAt);
+        DrawRecord(Clamp01(t / kRecordMax), std::fmod(t, 1.0f) < 0.6f);
+        Rect at = m_rect;
+        at.y0 = at.y1 = m_rect.y1 + 0.085f + std::min(m_outlineRoom, kMostRoom) * 1.5f;
+        PlaceOnHead(m_ring, at, 0.002f, 0.085f * m_rect.depth);
+        vr::VROverlay()->SetOverlayAlpha(m_ring, Clamp01(1 - (m_outlineRoom - kMostRoom) / 0.04f));
+        if (!m_ringShown)
+            vr::VROverlay()->ShowOverlay(m_ring);
+        m_ringShown = true;
+        m_ringDrawn = -1;
+    } else if (m_ringMode != 0 && m_ringAlpha > 0) {
         DrawRing(m_ringMode == 2 ? m_ringHeld : 0.0f);
         PlaceOnHead(m_ring, m_rect, 0.002f, 0.032f * m_rect.depth / 0.34f);
         vr::VROverlay()->SetOverlayAlpha(m_ring, m_ringAlpha * m_ringAlpha * (3 - 2 * m_ringAlpha));
@@ -1173,7 +1575,7 @@ bool Camera::Update(const Input& in, double now)
     m_dotWanted[0] = m_dotWanted[1] = false;
     UpdatePhoto(in, now, dt);
     ShowDots();
-    return framing;
+    return framing || recording;
 }
 
 // The card as shown, on the GPU: the plain card with its picture developed (comes up out of a dark
@@ -1181,7 +1583,11 @@ bool Camera::Update(const Input& in, double now)
 static const char kComposeShader[] = R"(
 Texture2D card : register(t0);
 Texture2D buttons : register(t1);
-cbuffer P : register(b0) { float4 pic; float4 dev; }; // the picture's x0 y0 x1 y1 (pixels); dev.x 0..1
+Texture2D anim : register(t2);
+SamplerState smp : register(s0);
+// The picture's x0 y0 x1 y1 (pixels); dev: 0..1 developed, 1 = a GIF (anim) in place of the picture,
+// its corners' radius, the inner shadow's reach (both as PolaroidCard draws them).
+cbuffer P : register(b0) { float4 pic; float4 dev; };
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
@@ -1190,6 +1596,16 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     int3 at = int3(pos.xy, 0);
     float4 c = card.Load(at);
     float k = dev.x;
+    if (dev.y > 0 && pos.x >= pic.x && pos.y >= pic.y && pos.x < pic.z && pos.y < pic.w) {
+        float2 wh = pic.zw - pic.xy, d = pos.xy - pic.xy;
+        float3 p = anim.SampleLevel(smp, d / wh, 0).rgb;
+        float2 sh = 1 - saturate(d / dev.w); // the same shadow and sheen as PolaroidCard
+        p *= 1 - (0.28 * sh.y * sh.y + 0.16 * sh.x * sh.x);
+        float diag = d.x / wh.x + d.y / wh.y * 0.8;
+        p += (1 - p) * (0.10 * exp(-(diag - 0.42) * (diag - 0.42) / 0.012) + 0.05 * saturate(1 - diag * 1.6));
+        float2 q = abs(d - wh * 0.5) - wh * 0.5 + dev.z; // rounded corners
+        c.rgb = lerp(c.rgb, p, saturate(0.5 - (length(max(q, 0)) - dev.z)));
+    }
     if (k < 1 && pos.x >= pic.x && pos.y >= pic.y && pos.x < pic.z && pos.y < pic.w) {
         float lum = dot(c.rgb, float3(0.299, 0.587, 0.114));
         float a = saturate(k * 1.35 - (1 - lum) * 0.35);
@@ -1210,6 +1626,11 @@ bool Camera::BuildCompose()
         Log("photo: card shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
         return false;
     }
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    m_device->CreateSamplerState(&sd, &m_animSampler);
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = 32;
     cb.Usage = D3D11_USAGE_DEFAULT;
@@ -1225,7 +1646,7 @@ void Camera::ComposeCard()
     ID3D11Texture2D* shown = m_photoTex.Get(); // (no shader: the plain card, no buttons)
     if (m_cardOutRtv && m_photoSrv && m_buttonsSrv) {
         const float p[8] = { static_cast<float>(m_picX), static_cast<float>(m_picY), static_cast<float>(m_picX + m_picW), static_cast<float>(m_picY + m_picH),
-                             m_develop, 0, 0, 0 };
+                             m_develop, m_anim && m_animFrame && m_animSrv ? 1.0f : 0.0f, std::max(2.0f, m_picX * 0.35f), m_picX * 0.7f };
         m_context->UpdateSubresource(m_composeCb.Get(), 0, nullptr, p, 0, 0);
         ID3D11RenderTargetView* rtv = m_cardOutRtv.Get();
         m_context->OMSetRenderTargets(1, &rtv, nullptr);
@@ -1238,13 +1659,15 @@ void Camera::ComposeCard()
         m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_context->VSSetShader(m_composeVs.Get(), nullptr, 0);
         m_context->PSSetShader(m_composePs.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* srv[2] = { m_photoSrv.Get(), m_buttonsSrv.Get() };
-        m_context->PSSetShaderResources(0, 2, srv);
+        ID3D11ShaderResourceView* srv[3] = { m_photoSrv.Get(), m_buttonsSrv.Get(), m_animSrv.Get() };
+        m_context->PSSetShaderResources(0, 3, srv);
+        ID3D11SamplerState* smp = m_animSampler.Get();
+        m_context->PSSetSamplers(0, 1, &smp);
         ID3D11Buffer* cbuf = m_composeCb.Get();
         m_context->PSSetConstantBuffers(0, 1, &cbuf);
         m_context->Draw(3, 0);
-        ID3D11ShaderResourceView* none[2] = {};
-        m_context->PSSetShaderResources(0, 2, none);
+        ID3D11ShaderResourceView* none[3] = {};
+        m_context->PSSetShaderResources(0, 3, none);
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
         shown = m_cardOutTex.Get();
     }
@@ -1290,14 +1713,14 @@ void Camera::DrawCard(int state)
         return;
     }
     m_buttonState = state;
-    // The buttons layer: cleared round both buttons (all it ever draws on), drawn, and just those
-    // two squares sent to the GPU.
+    // The buttons layer: cleared round its buttons (all it ever draws on), drawn, and just those
+    // squares sent to the GPU.
     const float clearExt = m_buttonR * 1.08f * 1.55f + 6;
-    const int bx0[2] = { static_cast<int>(m_buttonX - clearExt), static_cast<int>(m_keepX - clearExt) };
-    const int by0[2] = { static_cast<int>(m_buttonY - clearExt), static_cast<int>(m_keepY - clearExt) };
+    const int bx0[3] = { static_cast<int>(m_buttonX - clearExt), static_cast<int>(m_keepX - clearExt), static_cast<int>(m_editX - clearExt) };
+    const int by0[3] = { static_cast<int>(m_buttonY - clearExt), static_cast<int>(m_keepY - clearExt), static_cast<int>(m_editY - clearExt) };
     const int bsz = static_cast<int>(clearExt * 2) + 2;
-    D3D11_BOX boxes[2];
-    for (int i = 0; i < 2; ++i) {
+    D3D11_BOX boxes[3];
+    for (int i = 0; i < 3; ++i) {
         const int x0 = std::clamp(bx0[i], 0, m_cardW), y0 = std::clamp(by0[i], 0, m_cardH);
         const int x1 = std::clamp(bx0[i] + bsz, 0, m_cardW), y1 = std::clamp(by0[i] + bsz, 0, m_cardH);
         boxes[i] = { static_cast<UINT>(x0), static_cast<UINT>(y0), 0, static_cast<UINT>(x1), static_cast<UINT>(y1), 1 };
@@ -1305,7 +1728,7 @@ void Camera::DrawCard(int state)
             std::fill_n(&m_cardShown[static_cast<size_t>(y) * m_cardW + x0], x1 - x0, 0u);
     }
     const float R = m_buttonR, cx = m_buttonX, cy = m_buttonY;
-    const bool hot = state & 1, armed = state & 2, keepHot = state & 4;
+    const bool hot = state & 1, armed = state & 2, keepHot = state & 4, editHot = state & 8;
     const float scale = armed ? 1.08f : 1.0f, Rd = R * scale;
     auto blend = [&](int x, int y, float r, float g, float b, float a) {
         if (x < 0 || y < 0 || x >= m_cardW || y >= m_cardH || a <= 0)
@@ -1396,6 +1819,31 @@ void Camera::DrawCard(int state)
                     blend(x, y, 166, 230, 0, ink);
             }
     }
+    // Edit: an ink disc with a pencil; pointed at, the disc goes periwinkle, the pencil ink.
+    {
+        const float tx = m_editX, ty = m_editY, ts = R / 22.0f, text = R * 1.55f + 4;
+        for (int y = static_cast<int>(ty - text); y <= static_cast<int>(ty + text); ++y)
+            for (int x = static_cast<int>(tx - text); x <= static_cast<int>(tx + text); ++x) {
+                const float px = x + 0.5f - tx, py = y + 0.5f - ty, d = std::sqrt(px * px + py * py);
+                halo(x, y, px, py, d, R, editHot, 138, 148, 255);
+                const float disc = Clamp01(R - d + 0.5f);
+                if (disc <= 0)
+                    continue;
+                if (editHot)
+                    blend(x, y, 138, 148, 255, disc);
+                else
+                    blend(x, y, 18, 6, 11, disc * 0.84f);
+                rim(x, y, d, py, R, ts);
+                const float bx = px / ts, by = py / ts;
+                // (along the pencil, from its tip at the bottom left up to its end, and across it)
+                const float along = (bx - by) * 0.7071f, across = std::fabs(bx + by) * 0.7071f;
+                const float tip = std::max(across - 4.2f * (along + 14.0f) / 7.5f, along + 6.0f) * 0.87f;
+                const float wood = std::max({ across - 4.2f, -7.0f - along, along - 13.0f });
+                const float gap = std::max(6.2f - along, along - 8.2f); // (the band before its end)
+                const float ink = Clamp01(0.5f - std::min(tip, std::max(wood, -gap)) * ts) * disc;
+                blend(x, y, editHot ? 18.0f : 246.0f, editHot ? 6.0f : 243.0f, editHot ? 11.0f : 255.0f, ink);
+            }
+    }
     if (m_buttonsTex)
         for (const D3D11_BOX& bx : boxes)
             if (bx.right > bx.left && bx.bottom > bx.top)
@@ -1422,10 +1870,13 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         } else {
             FaceBurst(in.head);
             vr::VROverlay()->SetOverlayTransformAbsolute(m_burst, vr::TrackingUniverseStanding, &m_burstPose);
+            vr::VROverlay()->SetOverlayAlpha(m_burst, Others());
             DrawBurst(t);
         }
     }
     if (!m_photoShown) {
+        m_anim.reset(); // (a GIF's frames can be ~80 MB)
+        m_animFrame.reset();
         for (int h = 0; h < 2; ++h)
             m_gripReady[h] = in.grip[h] < 0.35f; // (the frame gesture's squeeze doesn't count as a fresh one)
         return;
@@ -1433,7 +1884,8 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
     const float t = static_cast<float>(now - m_photoAt);
     // Developing: redrawn on the GPU every frame until done.
     m_develop = Clamp01(static_cast<float>(now - m_developAt) / kDevelopTime);
-    if (m_develop != m_developDrawn)
+    const bool moved = m_anim && ShowFrame(static_cast<int>((now - m_animAt) * 100.0));
+    if (moved || m_develop != m_developDrawn)
         ComposeCard();
     if (m_keeping) { // Keep: shrinks, rises a little and fades (0.35 s)
         const float k = Clamp01(static_cast<float>(now - m_keepAt) / 0.35f), e = k * k;
@@ -1446,7 +1898,7 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         pose.m[1][3] += 0.08f * e;
         vr::VROverlay()->SetOverlayWidthInMeters(m_photo, m_photoW * (1.0f - 0.65f * e));
         vr::VROverlay()->SetOverlayTransformAbsolute(m_photo, vr::TrackingUniverseStanding, &pose);
-        vr::VROverlay()->SetOverlayAlpha(m_photo, 1.0f - k);
+        vr::VROverlay()->SetOverlayAlpha(m_photo, (1.0f - k) * Others());
         return;
     }
     if (m_flying) { // in the air: falls, spins, then bursts
@@ -1483,7 +1935,7 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         }
         return;
     }
-    if (t > kPhotoTime && m_holder < 0 && !m_placed) { // (never grabbed: it fades; once grabbed it stays until put away)
+    if (t > m_photoTime && m_holder < 0 && !m_placed) { // (never grabbed: it fades; once grabbed it stays until put away)
         vr::VROverlay()->HideOverlay(m_photo);
         m_photoShown = false;
         return;
@@ -1506,7 +1958,7 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
     if (t >= 0.5f && m_cardW > 0) {
         const vr::HmdMatrix34_t L = Inverse(m_photoPose);
         for (int h = 0; h < 2; ++h) {
-            if (!in.laserOk[h])
+            if (!in.laserOk[h] || m_triggerHeld[h] || m_others < 0.5f) // (its trigger is still the recording's)
                 continue;
             const vr::HmdMatrix34_t& T = in.laser[h];
             float o[3], d[3]; // the ray in the photo's own coordinates
@@ -1554,23 +2006,29 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
     // A pull is a squeeze past 60% from a trigger let go below 30% (however slowly it's squeezed),
     // and it counts for a button the laser was on up to 0.25 s ago (pulling the trigger nudges
     // the controller off it).
-    bool pointed = false, keepPointed = false;
+    bool pointed = false, keepPointed = false, editPointed = false;
     m_dotHot[0] = m_dotHot[1] = false;
     for (int h = 0; h < 2; ++h) {
+        if (m_triggerHeld[h]) {
+            m_hoverButton[h] = 0;
+            continue;
+        }
         if (in.trigger[h] < 0.3f)
             m_triggerReady[h] = true;
         const bool pulled = m_triggerReady[h] && in.trigger[h] > 0.6f;
         if (pulled)
             m_triggerReady[h] = false;
-        int on = 0; // 1 Delete, 2 Keep
+        int on = 0; // 1 Delete, 2 Keep, 3 the pencil
         if (hit[h]) {
             const float u = (hx[h] / m_photoW + 0.5f) * m_cardW, v = (0.5f - hy[h] / m_photoH) * m_cardH;
             const float reach = m_buttonR * 1.75f;
-            const float dk = std::hypot(u - m_keepX, v - m_keepY), dd = std::hypot(u - m_buttonX, v - m_buttonY);
-            if (dd <= reach && dd <= dk)
+            const float dk = std::hypot(u - m_keepX, v - m_keepY), dd = std::hypot(u - m_buttonX, v - m_buttonY), dc = std::hypot(u - m_editX, v - m_editY);
+            if (dd <= reach && dd <= dk && dd <= dc)
                 on = 1;
-            else if (dk <= reach)
+            else if (dk <= reach && dk <= dc)
                 on = 2;
+            else if (dc <= reach)
+                on = 3;
         }
         if (on) {
             m_hoverButton[h] = on;
@@ -1583,15 +2041,17 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         if (!on)
             continue;
         const bool onKeep = on == 2;
-        (onKeep ? keepPointed : pointed) = true;
+        (onKeep ? keepPointed : on == 3 ? editPointed : pointed) = true;
         m_dotHot[h] = hit[h];
         Hold(h, 2); // (games don't get this trigger while it's on a button)
         if (!pulled)
             continue;
         m_hoverButton[h] = 0;
         Buzz(h);
-        if (onKeep) {
-            Log("photo: Keep pressed (put away)");
+        if (onKeep || on == 3) { // (the pencil: put away too, the photo card takes over)
+            Log("photo: %s", onKeep ? "Keep pressed (put away)" : "Edit pressed");
+            if (!onKeep)
+                m_toEdit = m_saved;
             m_holder = -1;
             m_keeping = true;
             m_keepAt = now;
@@ -1610,9 +2070,9 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         m_deleteArmedUntil = now + 4.0;
     }
     const bool armed = now < m_deleteArmedUntil;
-    if (pointed || keepPointed || armed)
+    if (pointed || keepPointed || editPointed || armed)
         m_photoAt = std::max(m_photoAt, now - 0.6);
-    DrawCard((armed ? 2 : 0) + (pointed ? 1 : 0) + (keepPointed ? 4 : 0));
+    DrawCard((armed ? 2 : 0) + (pointed ? 1 : 0) + (keepPointed ? 4 : 0) + (editPointed ? 8 : 0));
 
     if (m_holder >= 0) {
         const int h = m_holder;
@@ -1653,7 +2113,7 @@ void Camera::UpdatePhoto(const Input& in, double now, float dt)
         }
         vr::VROverlay()->SetOverlayTransformAbsolute(m_photo, vr::TrackingUniverseStanding, &m_photoPose);
     }
-    vr::VROverlay()->SetOverlayAlpha(m_photo, m_placed || t < kPhotoTime - 0.7f ? 1.0f : (kPhotoTime - t) / 0.7f);
+    vr::VROverlay()->SetOverlayAlpha(m_photo, (m_placed || t < m_photoTime - 0.7f ? 1.0f : (m_photoTime - t) / 0.7f) * Others());
     vr::VROverlay()->ShowOverlay(m_photo);
 }
 
@@ -2335,14 +2795,89 @@ bool Camera::TestRender(const fs::path& dir)
         f.write(png.data(), static_cast<std::streamsize>(png.size()));
         ok = ok && f.good();
     }
-    const char* names[] = { "card_plain", "card_delete_hot", "card_delete_armed", "card_delete_armed_hot", "card_keep_hot" };
-    const int states[] = { 0, 1, 2, 3, 4 };
-    for (int i = 0; i < 5; ++i) {
+    const char* names[] = { "card_plain", "card_delete_hot", "card_delete_armed", "card_delete_armed_hot", "card_keep_hot", "card_edit_hot" };
+    const int states[] = { 0, 1, 2, 3, 4, 8 };
+    for (int i = 0; i < 6; ++i) {
         DrawCard(states[i]);
         const std::string png = EncodePng(ReadCard(), m_cardW, m_cardH);
         std::ofstream f(dir / (std::string(names[i]) + ".png"), std::ios::binary);
         f.write(png.data(), static_cast<std::streamsize>(png.size()));
         ok = ok && f.good();
+    }
+    // A GIF, recorded from two made-up eyes (a ball crossing a grid; the right eye's image is tinted
+    // where only it reaches) through the real grabber and clip: the file, and its card.
+    m_grabber.Init(device.Get());
+    {
+        const int ew = 1200, eh = 1200, frames = 25;
+        gifrec::View v;
+        v.x0 = -0.2f, v.x1 = 1.1f, v.y0 = -0.4f, v.y1 = 0.4f, v.depth = 0.4f; // (past the left eye's inner edge)
+        const float proj[2][4] = { { -1.2f, 0.8f, -1.0f, 1.0f }, { -0.8f, 1.2f, -1.0f, 1.0f } };
+        ComPtr<ID3D11Texture2D> tex[2];
+        ComPtr<ID3D11ShaderResourceView> srv[2];
+        D3D11_TEXTURE2D_DESC ed{};
+        ed.Width = ew, ed.Height = eh, ed.MipLevels = ed.ArraySize = 1;
+        ed.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        ed.SampleDesc.Count = 1;
+        ed.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        for (int e = 0; e < 2; ++e) {
+            if (FAILED(device->CreateTexture2D(&ed, nullptr, &tex[e])) || FAILED(device->CreateShaderResourceView(tex[e].Get(), nullptr, &srv[e])))
+                return false;
+            v.eye[e] = srv[e].Get();
+            for (int i = 0; i < 3; ++i)
+                v.toEye[e][i][i] = 1;
+            std::copy(proj[e], proj[e] + 4, v.proj[e]);
+        }
+        const int gw = 720, gh = 442;
+        HANDLE finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        bool saved = false;
+        m_clip = gifrec::Clip::Start(gw, gh, [&](const std::string& gif) {
+            std::ofstream f(dir / "clip.gif", std::ios::binary);
+            f.write(gif.data(), static_cast<std::streamsize>(gif.size()));
+            f.close();
+            saved = !gif.empty() && f.good();
+            SetEvent(finished);
+        });
+        ok = m_grabber.Start(device.Get(), v, gw, gh) && ok;
+        std::vector<uint32_t> eye(static_cast<size_t>(ew) * eh), got;
+        m_poster.clear();
+        for (int k = 0; k < frames; ++k) {
+            for (int e = 0; e < 2; ++e) {
+                for (int y = 0; y < eh; ++y)
+                    for (int x = 0; x < ew; ++x) {
+                        const float tx = proj[e][0] + (x + 0.5f) / ew * (proj[e][1] - proj[e][0]), ty = proj[e][3] - (y + 0.5f) / eh * (proj[e][3] - proj[e][2]);
+                        const bool ball = std::hypot(tx - k * 0.04f, ty) < 0.12f;
+                        const bool line = std::fabs(tx * 10 - std::round(tx * 10)) < 0.04f || std::fabs(ty * 10 - std::round(ty * 10)) < 0.04f;
+                        eye[static_cast<size_t>(y) * ew + x] = ball ? Pack(255, 61, 127, 1) : line ? Pack(235, 235, 235, 1)
+                            : Pack(e ? 90.0f : 30.0f, 80 + 100 * (ty + 0.5f), 120 + 60 * tx, 1);
+                    }
+                context->UpdateSubresource(tex[e].Get(), 0, nullptr, eye.data(), ew * 4, 0);
+            }
+            int at = 0;
+            ok = m_grabber.Grab(context.Get(), v, k * 8) && ok;
+            for (int tries = 0; tries < 500 && !m_grabber.Poll(context.Get(), &got, &at); ++tries)
+                Sleep(1);
+            if (m_poster.empty())
+                m_poster = got;
+            m_clip->Push(got, at);
+        }
+        m_clip->Finish(frames * 8);
+        ok = WaitForSingleObject(finished, 20000) == WAIT_OBJECT_0 && saved && ok;
+        CloseHandle(finished);
+        m_anim = m_clip;
+        ShowPhoto(std::vector<uint32_t>(static_cast<size_t>(gw) * 2 * gh * 2, 0xff808080u), gw * 2, gh * 2); // (gray: it must not show)
+        m_develop = 1;
+        for (int cs : { 0, 100, 199 }) {
+            ok = ShowFrame(cs) && ok;
+            m_buttonState = -1;
+            DrawCard(0);
+            const std::string png = EncodePng(ReadCard(), m_cardW, m_cardH);
+            std::ofstream f(dir / ("card_gif_" + std::to_string(cs) + ".png"), std::ios::binary);
+            f.write(png.data(), static_cast<std::streamsize>(png.size()));
+            ok = ok && f.good();
+        }
+        m_grabber.Stop();
+        m_anim.reset();
+        m_clip.reset();
     }
     // The burst, thrown to the right, seen from 0.6 m away.
     m_photoW = 0.32f;

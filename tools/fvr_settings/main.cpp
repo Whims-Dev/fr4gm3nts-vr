@@ -105,7 +105,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
         dir.erase(dir.find_last_not_of(L" \"") + 1);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         photo::Camera cam;
-        return cam.TestRender(dir) ? 0 : 2;
+        if (!cam.TestRender(dir))
+            return 2;
+        // Captions: on the test's GIF and on card pictures, short and long.
+        const std::string longer = "When you finally get the viewfinder to make a GIF and everybody in the world walks through it";
+        const std::filesystem::path out(dir);
+        return !caption::Make(out / "clip.gif", "Text Here", out / "caption.gif").empty() &&
+               !caption::Make(out / "card_plain.png", longer, out / "caption_long.png").empty() &&
+               !caption::Make(out / "develop_100.png", "Text Here", out / "caption_short.png").empty() &&
+               // Crops; and an extra.gif put there (one that clears, see-through, interlaced...) goes through both.
+               !caption::Crop(out / "clip.gif", { 0.25f, 0.1f, 0.9f, 0.75f }, out / "crop.gif").empty() &&
+               !caption::Crop(out / "caption.gif", { 0.25f, 0.1f, 0.9f, 0.75f }, out / "crop_caption.gif").empty() &&
+               !caption::Crop(out / "card_plain.png", { 0.25f, 0.1f, 0.9f, 0.75f }, out / "crop.png").empty() &&
+               (!std::filesystem::exists(out / "extra.gif") ||
+                   (!caption::Crop(out / "extra.gif", { 0.25f, 0.1f, 0.9f, 0.75f }, out / "extra_crop.gif").empty() &&
+                       !caption::Make(out / "extra.gif", "Text Here", out / "extra_caption.gif").empty())) ? 0 : 3;
     }
     if (const size_t tm = a.find(L"--test-mirror"); tm != std::wstring::npos) {
         std::wstring dir = a.substr(tm + 13);

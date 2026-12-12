@@ -210,6 +210,9 @@ void SetupStyle(float baseSize)
     g_fonts.bold = addFont("C:\\Windows\\Fonts\\segoeuib.ttf");
     if (!g_fonts.bold)
         g_fonts.bold = g_fonts.semibold;
+    g_fonts.impact = addFont("C:\\Windows\\Fonts\\impact.ttf");
+    if (!g_fonts.impact)
+        g_fonts.impact = g_fonts.bold;
 
     ImGuiStyle& s = ImGui::GetStyle();
     ImGui::StyleColorsDark(&s);

@@ -350,6 +350,39 @@ static vr::HmdMatrix34_t EyePopupOffset()
     return HeadOffset(kEyePopSide, kEyePopUp, kEyePopAhead);
 }
 
+// What of the crop frame a spot on the photo card (its pixels) is on: 1 left, 2 right, 4 top, 8 bottom edge
+// (two of them: a corner), 16 inside it (all of it moves), 0 nothing.
+static int CropGrab(const Ui::PhotoView& pv, float u, float v)
+{
+    const ImVec4& r = pv.picture;
+    const float w = r.z - r.x, h = r.w - r.y, reach = 34;
+    const float x0 = r.x + pv.part.x0 * w, x1 = r.x + pv.part.x1 * w, y0 = r.y + pv.part.y0 * h, y1 = r.y + pv.part.y1 * h;
+    if (w <= 0 || h <= 0 || u < x0 - reach || u > x1 + reach || v < y0 - reach || v > y1 + reach)
+        return 0;
+    const float inX = std::min(reach, (x1 - x0) * 0.3f), inY = std::min(reach, (y1 - y0) * 0.3f); // (a small one keeps a middle)
+    const int on = (u < x0 + inX ? 1 : u > x1 - inX ? 2 : 0) | (v < y0 + inY ? 4 : v > y1 - inY ? 8 : 0);
+    return on ? on : 16;
+}
+
+static caption::Part DragCrop(caption::Part p, int grab, float dx, float dy)
+{
+    constexpr float kLeast = 0.08f;
+    auto snap = [](float f) { return f < 0.008f ? 0.0f : f > 0.992f ? 1.0f : f; };
+    if (grab & 16) {
+        dx = std::clamp(dx, -p.x0, 1 - p.x1), dy = std::clamp(dy, -p.y0, 1 - p.y1);
+        return { p.x0 + dx, p.y0 + dy, p.x1 + dx, p.y1 + dy };
+    }
+    if (grab & 1)
+        p.x0 = snap(std::clamp(p.x0 + dx, 0.0f, p.x1 - kLeast));
+    if (grab & 2)
+        p.x1 = snap(std::clamp(p.x1 + dx, p.x0 + kLeast, 1.0f));
+    if (grab & 4)
+        p.y0 = snap(std::clamp(p.y0 + dy, 0.0f, p.y1 - kLeast));
+    if (grab & 8)
+        p.y1 = snap(std::clamp(p.y1 + dy, p.y0 + kLeast, 1.0f));
+    return p;
+}
+
 int RunOverlay()
 {
     g_cardFx = true;
@@ -506,7 +539,7 @@ int RunOverlay()
         float twoHandStartWidth = 0;
         vr::HmdMatrix34_t grabOffset{};
         // What SteamVR was last told (each Set* is a call into vrserver: sent only on a change).
-        float sentAlpha = -1;
+        float wantAlpha = 1, sentAlpha = -1; // its own, and that times camera.Others()
         int headAs = 0;               // riding the headset as: 0 no, 1 voice, 2 talk, 3 pop-up
         float headWidth = 0;
         vr::HmdMatrix34_t headRel{};
@@ -527,6 +560,7 @@ int RunOverlay()
     bool addonClosePending[kPanelSlots] = {}; // closed from the watch: tell the add-on once the turn-off has played
     auto lastBatteryPoll = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     float hudAlpha = -1; // faded in while you look at it (lookToShow)
+    float hudSent = -1;  // ... times camera.Others(), as SteamVR was told
     bool triggerWasDown[2] = {}, gripWasDownHand[2] = {};
     int keyHeld[2] = { -1, -1 }, keyRepeats[2] = {}; // a keyboard key held down (it repeats)
     // The soundboard card's progress bar or volume bar being dragged (trigger held): by which
@@ -565,6 +599,11 @@ int RunOverlay()
     KeyAim keyTrail[2][kKeyTrail] = {};
     int keyTrailAt[2] = {};
     bool blinkWas = false;  // the typing caret's blink
+    bool captionWanted = false, captionMake = false, captionWas = false; // a photo's caption: start typing it / make it
+    bool cropMake = false;
+    int cropHand = -1, cropGrab = 0; // dragging the crop frame: which hand, what of it (CropGrab), from where
+    ImVec2 cropFrom{};
+    caption::Part cropWas;
     // Each controller's laser tip, relative to the controller (see ControllerTip).
     vr::TrackedDeviceIndex_t tipDevice[2] = { vr::k_unTrackedDeviceIndexInvalid, vr::k_unTrackedDeviceIndexInvalid };
     vr::HmdMatrix34_t tipOffset[2] = { { { { 1, 0, 0, 0 }, { 0, 1, 0, -0.01f }, { 0, 0, 1, -0.10f } } },
@@ -1035,10 +1074,10 @@ int RunOverlay()
             fz /= len;
             // (Files: twice as big. A notification pops up lower, ~23 degrees under where you look, so it
             // never covers what you're looking at; the notification list a bit higher than most.)
-            const float dist = card == kCardPopup && popEyes ? kEyePopAhead : card == kCardFiles || card == kCardPopup ? 0.85f : card == kCardAlerts ? 0.75f : 0.7f;
+            const float dist = card == kCardPopup && popEyes ? kEyePopAhead : card == kCardFiles || card == kCardPhoto || card == kCardPopup ? 0.85f : card == kCardAlerts ? 0.75f : 0.7f;
             // (Eye mode: the pop-up waits up at the top left instead, a little above eye level, where a glance
             // doesn't land on it by accident: see kEyePopSide.)
-            const float below = card == kCardFiles ? 0.12f : card == kCardPopup ? (popEyes ? -kEyePopUp : 0.36f) : card == kCardAlerts ? 0.15f : 0.25f;
+            const float below = card == kCardFiles || card == kCardPhoto ? 0.12f : card == kCardPopup ? (popEyes ? -kEyePopUp : 0.36f) : card == kCardAlerts ? 0.15f : 0.25f;
             const float px = E.m[0][3] + fx * dist - fz * side, py = E.m[1][3] - below, pz = E.m[2][3] + fz * dist + fx * side;
             // Its +Z (the side you see) points back at your eyes; +Y stays mostly up.
             float zx = E.m[0][3] - px, zy = E.m[1][3] - py, zz = E.m[2][3] - pz;
@@ -1051,7 +1090,7 @@ int RunOverlay()
             WristSettings::Card& c = ui.wrist.cards[card];
             const float pose[3][4] = { { xx, yx, zx, px }, { 0, yy, zy, py }, { xz, yz, zz, pz } };
             std::memcpy(c.pose, pose, sizeof(pose));
-            c.width = card == kCardFiles ? 0.8f : card == kCardPopup ? (popEyes ? kEyePopWidth : 0.62f) : card == kCardAlerts ? 0.62f : card == kCardVoice ? 0.34f : 0.42f;
+            c.width = card == kCardFiles || card == kCardPhoto ? 0.8f : card == kCardPopup ? (popEyes ? kEyePopWidth : 0.62f) : card == kCardAlerts ? 0.62f : card == kCardVoice ? 0.34f : 0.42f;
             c.floating = true;
             cardRt[card].moved = true;
             if (card != kCardPopup) // (a pop-up's place isn't worth a write)
@@ -1198,6 +1237,18 @@ int RunOverlay()
             }
             ++cardRt[kCardKeyboard].version;
         }
+        { // The popped-out photo's pencil: that picture on the photo card, to crop or caption.
+            std::filesystem::path file;
+            if (camera.TakeEdit(&file)) {
+                Ui::PhotoView& pv = ui.photoView;
+                pv.list = { file };
+                pv.index = 0;
+                pv.deleteArmedUntil = 0;
+                pv.message.clear();
+                pv.captioning = pv.cropping = false;
+                ui.photoViewWanted = true;
+            }
+        }
         // The photo card: a picture picked in the Files card's grid, opened in front of that card
         // (20 cm closer, a little higher). Picking another while it's open just shows that one.
         if (ui.photoViewWanted) {
@@ -1213,6 +1264,95 @@ int RunOverlay()
             ++cardRt[kCardPhoto].version;
             if (const std::filesystem::path* p = ui.photoView.Current())
                 Log("photo: showing %s (%d of %d)", Utf8String(p->filename().c_str()).c_str(), ui.photoView.index + 1, static_cast<int>(ui.photoView.list.size()));
+        }
+        { // A caption for it: typed on the keyboard (Enter, or Add caption), then made on its own thread.
+            Ui::PhotoView& pv = ui.photoView;
+            const bool open = ui.wrist.cards[kCardPhoto].open && !CardClosing(kCardPhoto);
+            if (captionWanted && open && pv.Current() && !pv.job) {
+                pv.words = keys::Field();
+                pv.deleteArmedUntil = 0;
+                pv.message.clear();
+                keys::Request kr;
+                kr.field = &pv.words;
+                kr.enter = [&ui, &captionMake] { captionMake = !ui.photoView.words.Text().empty(); };
+                kr.closed = [&ui] { ui.photoView.captioning = false; };
+                const bool wasOpen = ui.wrist.cards[kCardKeyboard].open && !CardClosing(kCardKeyboard);
+                ui.keyboard.Open(std::move(kr));
+                pv.captioning = true;
+                placeBelow(kCardKeyboard, kCardPhoto);
+                if (!wasOpen) {
+                    g_cardCloseAt[kCardKeyboard] = 0;
+                    ui.wrist.cards[kCardKeyboard].open = true;
+                }
+                ++cardRt[kCardKeyboard].version;
+                ++cardRt[kCardPhoto].version;
+                Log("photo: typing a caption");
+            }
+            captionWanted = false;
+            if (captionMake && pv.captioning && pv.Current()) {
+                pv.job = caption::Start(*pv.Current(), pv.words.Text());
+                pv.made = "Captioned";
+                pv.captioning = false;
+                pv.message = "Adding the caption...";
+                pv.messageAt = media::SteadyNow() + 60;
+                ++cardRt[kCardPhoto].version;
+            }
+            captionMake = false;
+            if (!open)
+                pv.cropping = false;
+            if (cropMake && pv.cropping && pv.Current()) {
+                pv.cropping = false;
+                const caption::Part& c = pv.part;
+                if (c.x0 > 0 || c.y0 > 0 || c.x1 < 1 || c.y1 < 1) { // (all of it: nothing to do)
+                    pv.job = caption::StartCrop(*pv.Current(), c);
+                    pv.made = "Cropped";
+                    pv.message = "Cropping...";
+                    pv.messageAt = media::SteadyNow() + 60;
+                }
+                ++cardRt[kCardPhoto].version;
+            }
+            cropMake = false;
+            if ((!pv.captioning || !open) && ui.keyboard.IsOpen() && ui.keyboard.GetField() == &pv.words)
+                ui.keyboard.Close(); // (made, cancelled, another picture, or the card closed)
+            if (pv.captioning != captionWas) {
+                captionWas = pv.captioning;
+                ++cardRt[kCardPhoto].version;
+            }
+            if (pv.job) {
+                std::filesystem::path from, file;
+                bool done = false, copied = false;
+                {
+                    std::lock_guard l(pv.job->lock);
+                    done = pv.job->done, copied = pv.job->copied, from = pv.job->from, file = pv.job->file;
+                }
+                if (done) {
+                    pv.job.reset();
+                    pv.messageAt = media::SteadyNow();
+                    pv.message = file.empty() ? "That didn't work" : std::string(pv.made) + (copied ? " and copied" : " and saved");
+                    if (!file.empty()) {
+                        const auto it = std::find(pv.list.begin(), pv.list.end(), from);
+                        if (it != pv.list.end()) { // next to the one it's of, and shown if that still is
+                            const int at = static_cast<int>(it - pv.list.begin());
+                            pv.list.insert(it + 1, file);
+                            if (pv.index >= at)
+                                ++pv.index;
+                            pv.deleteArmedUntil = 0;
+                        }
+                        if (ui.files.IsOpen()) {
+                            ui.files.Refresh();
+                            ++cardRt[kCardFiles].version;
+                        }
+                    }
+                    ++cardRt[kCardPhoto].version;
+                }
+            }
+            if (pv.captioning) { // the caret blinks
+                const bool on = std::fmod(media::SteadyNow(), 1.0) < 0.6;
+                if (on != pv.caretOn) {
+                    pv.caretOn = on;
+                    ++cardRt[kCardPhoto].version;
+                }
+            }
         }
         { // the opened pop-up's picture came (or didn't)
             static uint64_t popThumbsSeen = 0;
@@ -1362,6 +1502,8 @@ int RunOverlay()
             keysSeen = ui.keyboard.Version();
             ++cardRt[kCardKeyboard].version;
             ++cardRt[kCardFiles].version; // (what's typed shows there)
+            if (ui.photoView.captioning)
+                ++cardRt[kCardPhoto].version;
         }
         if (ui.files.typing) { // the caret blinks
             const bool on = std::fmod(ImGui::GetTime(), 1.0) < 0.6;
@@ -1417,7 +1559,8 @@ int RunOverlay()
                     gazeAt = media::SteadyNow();
                 }
             }
-            const float grip[2] = { in[0], in[1] }, trigger[2] = { in[2], in[3] }, stickY[2] = { in[5], in[7] };
+            const float grip[2] = { in[0], in[1] }, stickY[2] = { in[5], in[7] };
+            float trigger[2] = { in[2], in[3] };
             {
                 photo::Input pin;
                 for (int h = 0; h < 2; ++h) {
@@ -1442,6 +1585,9 @@ int RunOverlay()
                 camera.Set({ ui.wrist.photo, ui.wrist.photoHold, ui.wrist.photoSound, ui.wrist.photoClipboard, ui.wrist.photoShow });
                 camera.Update(pin, std::chrono::duration<double>(now.time_since_epoch()).count());
                 cameraBusy = camera.Busy() || (grip[0] > 0.3f && grip[1] > 0.3f);
+                for (int h = 0; h < 2; ++h)
+                    if (camera.OwnsTrigger(h)) // (stopping a recording mustn't press a card behind it)
+                        trigger[h] = 0;
                 const std::string said = camera.TakeMessage();
                 if (said == "photo")
                     Log("photo: taken");
@@ -1469,10 +1615,12 @@ int RunOverlay()
             }
             if (hudShown) {
                 const float dt = std::min(0.1f, std::chrono::duration<float>(now - lastFade).count());
-                const float before = hudAlpha;
                 hudAlpha = hudAlpha < 0 ? target : target > hudAlpha ? std::min(target, hudAlpha + dt * 6.0f) : std::max(target, hudAlpha - dt * 4.0f);
-                if (std::fabs(hudAlpha - before) > 0.001f)
-                    vr::VROverlay()->SetOverlayAlpha(hud, hudAlpha);
+                const float show = hudAlpha * camera.Others(); // (gone while the viewfinder takes its shot)
+                if (std::fabs(show - hudSent) > 0.001f || (show != hudSent && (show == 0 || show == 1))) {
+                    hudSent = show;
+                    vr::VROverlay()->SetOverlayAlpha(hud, show);
+                }
             }
             const float dt = std::min(0.1f, std::chrono::duration<float>(now - lastFade).count());
             lastFade = now;
@@ -1487,12 +1635,13 @@ int RunOverlay()
                 float widthM = 0, texW = 0, texH = 0, range = 0;
                 int onlyHand = -1; // the hand not wearing the watch, for things on the wrist
             } targets[1 + kCardCount];
-            targets[0] = { hudShown && valid(wearer) && hudAlpha > 0.5f, Mul(H, HudOverlayTransform(ui.wrist)), ui.wrist.size / 100.0f,
+            const bool here = camera.Others() > 0.5f; // (faded away for the viewfinder: nothing to point at)
+            targets[0] = { here && hudShown && valid(wearer) && hudAlpha > 0.5f, Mul(H, HudOverlayTransform(ui.wrist)), ui.wrist.size / 100.0f,
                 static_cast<float>(kHudWidth), static_cast<float>(kHudHeight), kPointerRange, 1 - wearHand };
             for (int k = 0; k < kCardCount; ++k) {
                 const WristSettings::Card& c = ui.wrist.cards[k];
                 Target& t = targets[1 + k];
-                if (!cardRt[k].shown || !c.open || (!ui.wrist.watch && !IsFreeCard(k)))
+                if (!here || !cardRt[k].shown || !c.open || (!ui.wrist.watch && !IsFreeCard(k)))
                     continue;
                 t.texW = static_cast<float>(CardW(k));
                 t.texH = static_cast<float>(CardH(k));
@@ -1768,7 +1917,7 @@ int RunOverlay()
                 float u = 0, v = 0;
                 if (ui.wrist.cards[kCardTalk].open) {
                     const bool looked = (gazeUV(kCardTalk, u, v) && inRect(ui.cards[kCardTalk].rect, u, v, 60)) || pointedBy(1 + kCardTalk) >= 0;
-                    talkLook = looked ? talkLook + dt : 0.0f;
+                    talkLook = looked && camera.Others() > 0.5f ? talkLook + dt : 0.0f;
                     const float shown = std::clamp(talkLook, 0.0f, 1.0f);
                     if (shown != ui.talkLook) { // (the chip fills while you look: every frame then)
                         ui.talkLook = shown;
@@ -1868,7 +2017,8 @@ int RunOverlay()
                     popQueue.clear();
                 WristSettings::Card& pc = ui.wrist.cards[kCardPopup];
                 // An add-on says you're busy (a chase, a round): new ones wait in the queue (and the list).
-                const bool holding = alertStore.Get().quietBusy && !addonHost.Busy().empty();
+                // So does the viewfinder while it takes its shot (everything's faded away then).
+                const bool holding = camera.Others() < 1 || (alertStore.Get().quietBusy && !addonHost.Busy().empty());
                 while (pop.phase == Ui::Popup::None && !popQueue.empty() && !holding) {
                     const uint64_t id = popQueue.front();
                     popQueue.pop_front();
@@ -1909,8 +2059,12 @@ int RunOverlay()
                         if (len > 0.05f)
                             looked = -(E.m[0][2] * v[0] + E.m[1][2] * v[1] + E.m[2][2] * v[2]) / len > 0.988f;
                     }
+                    if (camera.Others() < 0.5f) { // (hidden for the viewfinder: it waits)
+                        looked = false;
+                        popLeft += dt;
+                    }
                     popLook = looked ? popLook + dt : 0.0f;
-                    popAway = looked || pointed ? 0.0f : popAway + dt;
+                    popAway = looked || pointed || camera.Others() < 0.5f ? 0.0f : popAway + dt;
                     const float total = pop.eyes ? kEyeSeconds : kPopSeconds;
                     if (pop.eyes && (pop.phase == Ui::Popup::Chip || pop.phase == Ui::Popup::Card)) {
                         // Grip (squeezed while your eyes are on it) puts it away; the game doesn't get that squeeze.
@@ -2022,6 +2176,34 @@ int RunOverlay()
                     continue;
                 keyTrail[h][keyTrailAt[h]] = { hit[h].target == 1 + kCardKeyboard ? handMedia[h] : -1, now };
                 keyTrailAt[h] = (keyTrailAt[h] + 1) % kKeyTrail;
+            }
+            // The crop frame: an edge, a corner or (inside it) all of it follows the laser while the trigger's held.
+            if (Ui::PhotoView& pv = ui.photoView; pv.cropping) {
+                for (int h = 0; h < 2; ++h) { // what each laser is on lights up
+                    const int on = cropHand == h ? cropGrab : hit[h].target == 1 + kCardPhoto && handMedia[h] == kPhotoCropArea ? CropGrab(pv, hit[h].u, hit[h].v) : 0;
+                    if (on != pv.cropGrab[h]) {
+                        pv.cropGrab[h] = on;
+                        ++cardRt[kCardPhoto].version;
+                    }
+                }
+                if (cropHand >= 0) {
+                    const int h = cropHand;
+                    if (trigger[h] > 0.3f && valid(handDev[h])) {
+                        driver(h ? "hold 1 2" : "hold 0 2");
+                        if (hit[h].target == 1 + kCardPhoto) {
+                            const ImVec4& r = pv.picture;
+                            const caption::Part next = DragCrop(cropWas, cropGrab, (hit[h].u - cropFrom.x) / std::max(1.0f, r.z - r.x), (hit[h].v - cropFrom.y) / std::max(1.0f, r.w - r.y));
+                            if (std::memcmp(&next, &pv.part, sizeof(next)) != 0) {
+                                pv.part = next;
+                                ++cardRt[kCardPhoto].version;
+                            }
+                        }
+                    } else {
+                        cropHand = -1;
+                    }
+                }
+            } else {
+                cropHand = -1;
             }
             // Dragging the soundboard's progress bar or volume bar: the knob follows the laser
             // along the bar (even off its ends), and the sound / volume follows the knob.
@@ -2207,6 +2389,27 @@ int RunOverlay()
                         pv.index = std::clamp(pv.index + (t == kPhotoNext ? 1 : -1), 0, std::max(0, static_cast<int>(pv.list.size()) - 1));
                         pv.deleteArmedUntil = 0;
                         pv.message.clear();
+                    } else if (t == kPhotoCaption) {
+                        (pv.captioning ? captionMake : captionWanted) = !pv.captioning || !pv.words.Text().empty();
+                    } else if (t == kPhotoCancel) {
+                        pv.captioning = pv.cropping = false;
+                    } else if (t == kPhotoCrop) {
+                        if (pv.cropping) {
+                            cropMake = true;
+                        } else if (!pv.job) {
+                            pv.cropping = true;
+                            pv.part = {};
+                            pv.deleteArmedUntil = 0;
+                            pv.message.clear();
+                            Log("photo: cropping");
+                        }
+                    } else if (t == kPhotoCropArea) {
+                        if (const int grab = CropGrab(pv, hit[h].u, hit[h].v)) { // (the other hand can take over)
+                            cropHand = h;
+                            cropGrab = grab;
+                            cropFrom = ImVec2(hit[h].u, hit[h].v);
+                            cropWas = pv.part;
+                        }
                     } else if (const std::filesystem::path* p = pv.Current(); p && t == kPhotoCopy) {
                         const bool ok = photo::CopyFileToClipboard(*p);
                         pv.message = ok ? "Copied: paste it anywhere" : "Couldn't copy that picture";
@@ -2698,7 +2901,9 @@ int RunOverlay()
         vr::HmdMatrix34_t H{};
         // The inked outlines boil: a new drawing ~8 times a second while the watch is in view.
         const int inkFrame = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() / 125 % kInkFrames);
-        auto cardAlpha = [](CardRuntime& rt, float a) {
+        auto cardAlpha = [&camera](CardRuntime& rt, float a) {
+            rt.wantAlpha = a;
+            a *= camera.Others();
             if (a != rt.sentAlpha) {
                 rt.sentAlpha = a;
                 vr::VROverlay()->SetOverlayAlpha(rt.overlay, a);
@@ -2891,6 +3096,8 @@ int RunOverlay()
                     ui.perf = perf::Stats();
                 }
             }
+            if (wanted) // (a card floating in the room is only placed when it moves: this fades it for the viewfinder)
+                cardAlpha(rt, rt.wantAlpha);
             cardDirty[k] = wanted && (rt.version != rt.shownVersion || !rt.shown);
         }
         auto submitCards = [&] {

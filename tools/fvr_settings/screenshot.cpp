@@ -615,6 +615,15 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
                 pv.message = msg;
                 pv.messageAt = media::SteadyNow() + 1000;
             }
+            if (const char* words = std::getenv("FVR_SHOT_PHOTO_CAPTION")) { // that caption being typed
+                pv.captioning = pv.caretOn = true;
+                pv.words.Set(words);
+            }
+            if (std::getenv("FVR_SHOT_PHOTO_CROP")) { // being cropped, the left hand on its top right corner
+                pv.cropping = true;
+                pv.part = { 0.18f, 0.12f, 0.8f, 0.85f };
+                pv.cropGrab[0] = 2 | 4;
+            }
             if (const char* hover = std::getenv("FVR_SHOT_PHOTO_HOVER"))
                 ui.cards[kCardPhoto].mediaHover[1] = std::atoi(hover);
         }

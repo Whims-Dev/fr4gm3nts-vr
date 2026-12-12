@@ -131,14 +131,15 @@ static void ViewfinderCard(Ui& ui, float width)
     CardLabel("VIEWFINDER");
     ToggleRow("photo", "Frame gesture",
         "Hold both hands up like a camera frame: grips squeezed, fingers off the triggers, thumbs off the buttons. An outline "
-        "shows the shot; hold still to take it.",
+        "shows the shot; hold still to start recording. Left trigger: stop and save a GIF (10 seconds at most). Right trigger: take "
+        "a photo instead. Letting go of the grips drops the recording.",
         &w.photo, true, true);
-    SliderToggleRow("hold", "Hold still for", "How long the ring takes to fill. Longer means fewer accidental photos.", &w.photoHold, 0.3f,
+    SliderToggleRow("hold", "Hold still for", "How long the ring takes to fill before it records. Longer means fewer accidental ones.", &w.photoHold, 0.3f,
         1.5f, 0.6f, "%.1f s", w.photo);
     w.photoHold = std::round(w.photoHold * 10.0f) / 10.0f; // (tenths)
-    ToggleRow("photosound", "Shutter sound", "A camera click, only in your ears (not sent to the mic).", &w.photoSound, w.photo, false);
-    ToggleRow("photoclip", "Copy to clipboard", "Each photo is ready to paste into Discord or anywhere else.", &w.photoClipboard, w.photo, false);
-    ToggleRow("photoshow", "Show the photo", "Pops out in front of you for a few seconds after it's taken.", &w.photoShow, w.photo, false);
+    ToggleRow("photosound", "Shutter sound", "A camera click, and two notes when recording starts. Only in your ears (not sent to the mic).", &w.photoSound, w.photo, false);
+    ToggleRow("photoclip", "Copy to clipboard", "Each photo or GIF is ready to paste into Discord or anywhere else.", &w.photoClipboard, w.photo, false);
+    ToggleRow("photoshow", "Show the photo", "The photo or GIF pops out in front of you for a few seconds.", &w.photoShow, w.photo, false);
     // Saved to: the folder, and a button that opens it in the Files card
     {
         const float inner = ImGui::GetContentRegionAvail().x, left = ImGui::GetCursorPosX(), right = left + inner;
@@ -192,7 +193,7 @@ files::Request PhotoFilesRequest(Ui& ui)
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     r.title = "Your photos";
-    r.types = { L".png", L".jpg", L".jpeg" };
+    r.types = { L".png", L".jpg", L".jpeg", L".gif" };
     r.places.push_back({ "Photos", folder, files::Icon::Image, "" });
     r.start = folder;
     r.gallery = true;
@@ -211,6 +212,7 @@ files::Request PhotoFilesRequest(Ui& ui)
             v.list.push_back(p);
         v.deleteArmedUntil = 0;
         v.message.clear();
+        v.captioning = v.cropping = false;
         ui.photoViewWanted = true;
     };
     return r;
