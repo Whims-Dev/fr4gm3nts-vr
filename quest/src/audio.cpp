@@ -75,9 +75,16 @@ void AudioPlayer::Push(const proto::AudioPacketHeader& h, const int16_t* samples
             return;
     }
 
-    if (m_packets > 0 && h.sequence != m_nextSequence)
-        m_lost += h.sequence - m_nextSequence;
-    m_nextSequence = h.sequence + 1;
+    // How far past the expected packet this one is. Negative = a late or repeated packet (a few behind), or
+    // the PC's audio started over (far behind): neither is a loss.
+    const int32_t ahead = m_packets > 0 ? static_cast<int32_t>(h.sequence - m_nextSequence) : 0;
+    const bool late = ahead < 0 && ahead >= -16;
+    if (ahead > 0)
+        m_lost += static_cast<uint32_t>(ahead);
+    else if (late && ahead < -1 && m_lost > 0)
+        --m_lost; // counted as lost when a later packet overtook it (-1 = the last packet again)
+    if (!late)
+        m_nextSequence = h.sequence + 1;
     ++m_packets;
 
     m_buffer.Write(samples, h.frames);
