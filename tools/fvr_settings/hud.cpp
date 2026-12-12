@@ -917,7 +917,7 @@ static void DrawSoundboardIcon(ImDrawList* dl, ImVec2 c, float s, const ImVec4& 
 }
 
 // A bell, about `s` tall: a dome flaring into a rim, and the clapper under it.
-static void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
+static void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color, bool off = false, ImU32 gap = 0) // (off: crossed out, like the mic's)
 {
     const float u = s / 24.0f;
     auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
@@ -925,6 +925,10 @@ static void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
     dl->PathStroke(color, 0, 2.4f * u);
     dl->AddRectFilled(P(3, 12.5f), P(8, 20.5f), color, 2.2f * u); // the ear cups
     dl->AddRectFilled(P(16, 12.5f), P(21, 20.5f), color, 2.2f * u);
+    if (off) {
+        dl->AddLine(P(2, 2.5f), P(22, 22.5f), gap, 5.6f * u);
+        dl->AddLine(P(2, 2.5f), P(22, 22.5f), color, 2.6f * u);
+    }
 }
 
 void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
@@ -1040,7 +1044,8 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                 }
             }
         }
-        // Discord voice: a headset (lime while someone talks, coral when you're muted). Not with the list in view: its
+        // Discord voice: a headset (lime while someone talks); muted, a crossed-out mic,
+        // and deafened, a crossed-out headset, both coral. Not with the list in view: its
         // chip does this (2026-12-10, user).
         if (ui.discord && ui.voice.kind == discord::Voice::InCall && !ui.voiceInView) {
             const ImVec2 bc(left - 12 - r, c.y);
@@ -1051,11 +1056,15 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
                 for (const discord::Member& m : ui.voice.members)
                     talking |= m.speaking;
                 const bool open = ui.wrist.cards[kCardVoice].open, hover = ui.watchHover == kWatchVoice, pressed = ui.watchPress == kWatchVoice;
-                const ImVec4 tint = ui.voice.selfMute || ui.voice.selfDeaf ? col::Warn : talking || open ? col::Good : col::Text;
+                const bool deaf = ui.voice.Deafened(), muted = ui.voice.Muted();
+                const ImVec4 tint = muted ? col::Warn : talking || open ? col::Good : col::Text;
                 if (talking)
                     dl->AddCircle(bc, r + 5, U32(col::Good, 0.45f), 40, 4.0f);
                 DrawRoundButton(dl, bc, r, tint, open, hover, pressed);
-                DrawHeadsetIcon(dl, bc, 28, U32(tint));
+                if (muted && !deaf)
+                    DrawMicIcon(dl, bc, 28, U32(tint), true, U32(kCardFill));
+                else
+                    DrawHeadsetIcon(dl, bc, 28, U32(tint), deaf, U32(kCardFill));
             }
         }
         if (ui.addons) {
@@ -3044,7 +3053,7 @@ static float DrawVoiceBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
     }
     // Your own buttons along the bottom.
     const float bh = 68, by = p.y + height - bh, bw = (width - 20) * 0.5f;
-    pill(kVoiceMute, ImVec2(p.x, by), ImVec2(p.x + bw, by + bh), v.selfMute ? "Unmute" : "Mute", v.selfMute, col::Warn);
+    pill(kVoiceMute, ImVec2(p.x, by), ImVec2(p.x + bw, by + bh), v.selfMute || v.selfDeaf ? "Unmute" : "Mute", v.selfMute || v.selfDeaf, col::Warn); // (deafened: it undeafens, as in Discord)
     pill(kVoiceDeaf, ImVec2(p.x + bw + 20, by), ImVec2(p.x + width, by + bh), v.selfDeaf ? "Undeafen" : "Deafen", v.selfDeaf, col::Warn);
     // Everyone, one to a row (past what fits, "+N more").
     // (This card is ~0.57 mm a pixel, ~0.7 m away: names at 30 px.)
@@ -3073,11 +3082,12 @@ static float DrawVoiceBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
         }
         // Muted / deafened: a coral badge at the row's right end.
         float nameRight = r1.x - 24;
-        if (m.muted || m.deafened) {
+        const bool deaf = m.me ? v.Deafened() : m.deafened, muted = m.me ? v.Muted() : m.muted;
+        if (muted || deaf) {
             const ImVec2 bc(r1.x - 24 - 18, c.y);
             dl->AddCircleFilled(bc, 20, U32(col::Warn), 24);
-            if (m.deafened)
-                DrawHeadsetIcon(dl, bc, 22, U32(col::Ink));
+            if (deaf)
+                DrawHeadsetIcon(dl, bc, 22, U32(col::Ink), true, U32(col::Warn));
             else
                 DrawMicIcon(dl, bc, 22, U32(col::Ink), true, U32(col::Warn));
             nameRight = bc.x - 30;
@@ -3307,24 +3317,29 @@ static void DrawTalkWindow(Ui& ui)
         lo = ImVec2(std::min(lo.x, a.x), std::min(lo.y, a.y));
         hi = ImVec2(std::max(hi.x, b.x), std::max(hi.y, b.y));
     };
-    { // The chip on top, there all through the call: a headset and how many are in it (coral: you're muted).
+    { // The chip on top, there all through the call: a headset and how many are in it. Muted: a crossed-out mic
+        // (coral) joins it; deafened: both crossed out, on solid coral.
         // Look at it (or the list) for a second: the Voice card opens here.
-        const bool off = ui.voice.selfMute || ui.voice.selfDeaf;
+        const bool deaf = ui.voice.Deafened(), off = ui.voice.Muted();
         const std::string count = std::to_string(ui.voice.members.size());
-        const float cw = g_fonts.bold->CalcTextSizeA(30, FLT_MAX, 0, count.c_str()).x, chipH = 60, chipW = 30 + 34 + 12 + cw + 24;
+        const float cw = g_fonts.bold->CalcTextSizeA(30, FLT_MAX, 0, count.c_str()).x, chipH = 60, micW = off ? 42.0f : 0.0f, chipW = 30 + micW + 34 + 12 + cw + 24;
         const ImVec2 p0(origin.x + W - 8 - chipW, y), p1(origin.x + W - 8, y + chipH);
-        const ImVec4 tint = off ? col::Warn : col::Text;
+        const ImVec4 tint = deaf ? col::Ink : col::Text;
+        const ImU32 fill = deaf ? U32(col::Warn) : IM_COL32(20, 17, 48, 215);
         const float look = ui.talkLook; // looking at it: lime, filling from the left until the card opens (1 s)
-        dl->AddRectFilled(p0, p1, IM_COL32(20, 17, 48, 215), chipH * 0.5f);
+        dl->AddRectFilled(p0, p1, fill, chipH * 0.5f);
         if (look > 0) {
             dl->PushClipRect(p0, ImVec2(p0.x + (p1.x - p0.x) * look, p1.y), true);
             dl->AddRectFilled(p0, p1, U32(col::Good, 0.3f), chipH * 0.5f);
             dl->PopClipRect();
             dl->AddRect(ImVec2(p0.x - 5, p0.y - 5), ImVec2(p1.x + 5, p1.y + 5), U32(col::Good), chipH * 0.5f + 5, 0, 4.0f);
         }
-        dl->AddRect(p0, p1, U32(tint, off ? 0.8f : 0.25f), chipH * 0.5f, 0, 2.5f);
-        DrawHeadsetIcon(dl, ImVec2(p0.x + 30 + 17, y + chipH * 0.5f), 30, U32(tint));
-        dl->AddText(g_fonts.bold, 30, ImVec2(p0.x + 30 + 34 + 12, y + (chipH - 30) * 0.5f - 2), U32(tint), count.c_str());
+        dl->AddRect(p0, p1, U32(off ? col::Warn : col::Text, off ? 0.9f : 0.25f), chipH * 0.5f, 0, off ? 3.5f : 2.5f);
+        const ImU32 behind = deaf ? fill : IM_COL32(20, 17, 48, 255);
+        if (off)
+            DrawMicIcon(dl, ImVec2(p0.x + 30 + 14, y + chipH * 0.5f), 32, U32(deaf ? col::Ink : col::Warn), true, behind);
+        DrawHeadsetIcon(dl, ImVec2(p0.x + 30 + micW + 17, y + chipH * 0.5f), 30, U32(tint), deaf, behind);
+        dl->AddText(g_fonts.bold, 30, ImVec2(p0.x + 30 + micW + 34 + 12, y + (chipH - 30) * 0.5f - 2), U32(tint), count.c_str());
         grow(p0, p1);
         y += chipH + gap;
     }

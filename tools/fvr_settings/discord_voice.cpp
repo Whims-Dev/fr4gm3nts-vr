@@ -150,6 +150,8 @@ Member FromVoiceState(const JsonObject& vs)
         m.avatarUrl = "https://cdn.discordapp.com/embed/avatars/" + std::to_string((std::stoull(m.id) >> 22) % 6) + ".png";
     m.muted = Bool(state, L"mute") || Bool(state, L"self_mute") || Bool(state, L"suppress") || Bool(vs, L"mute");
     m.deafened = Bool(state, L"deaf") || Bool(state, L"self_deaf");
+    m.serverMuted = Bool(state, L"mute") || Bool(state, L"suppress");
+    m.serverDeafened = Bool(state, L"deaf");
     return m;
 }
 
@@ -287,16 +289,24 @@ Voice Client::Get() const
     return m_voice;
 }
 
-void Client::SetMute(bool on)
+void Client::PressMute()
 {
     std::lock_guard l(m_mutex);
+    const bool on = !(m_voice.selfMute || m_voice.selfDeaf);
+    if (m_voice.selfDeaf) // (one at a time: Discord's own undeafen may change the mute as well)
+        m_commands.push_back("{\"deaf\":false}");
     m_commands.push_back(std::string("{\"mute\":") + (on ? "true" : "false") + "}");
+    m_voice.selfMute = on;
+    m_voice.selfDeaf = false;
+    ++m_version;
 }
 
-void Client::SetDeaf(bool on)
+void Client::PressDeaf()
 {
     std::lock_guard l(m_mutex);
-    m_commands.push_back(std::string("{\"deaf\":") + (on ? "true" : "false") + "}");
+    m_voice.selfDeaf = !m_voice.selfDeaf;
+    m_commands.push_back(std::string("{\"deaf\":") + (m_voice.selfDeaf ? "true" : "false") + "}");
+    ++m_version;
 }
 
 void Client::AuthorizeAgain()
@@ -455,6 +465,7 @@ void Client::Run()
         send("GET_VOICE_SETTINGS", "{}");
         send("GET_SELECTED_VOICE_CHANNEL", "{}");
         size_t lastCount = static_cast<size_t>(-1);
+        int lastOwn = -1; // your mute / deafen, as last logged
         while (m_run) {
             {
                 std::deque<std::string> out;
@@ -483,9 +494,11 @@ void Client::Run()
             const JsonObject data = Obj(o, L"data");
             if (evt == "ERROR") {
                 panel::Log("discord: %s failed (%s)", cmd.c_str(), Str(data, L"message").c_str());
+                if (cmd == "SET_VOICE_SETTINGS")
+                    send("GET_VOICE_SETTINGS", "{}"); // (a button showed it as done already)
                 continue;
             }
-            bool changed = false;
+            bool changed = false, askOwn = false;
             std::unique_lock l(m_mutex);
             if (cmd == "GET_SELECTED_VOICE_CHANNEL") {
                 const std::string id = Str(data, L"id");
@@ -499,12 +512,16 @@ void Client::Run()
                     l.lock();
                 }
                 m_voice.members.clear();
+                m_voice.serverMute = m_voice.serverDeaf = false;
+                askOwn = true;
                 if (data && data.HasKey(L"voice_states"))
                     for (const auto& v : data.GetNamedArray(L"voice_states")) {
                         if (v.ValueType() != JsonValueType::Object)
                             continue;
                         Member m = FromVoiceState(v.GetObject());
                         m.me = m.id == myId;
+                        if (m.me)
+                            m_voice.serverMute = m.serverMuted, m_voice.serverDeaf = m.serverDeafened;
                         m_voice.members.push_back(std::move(m));
                     }
                 m_voice.channel = Str(data, L"name");
@@ -518,6 +535,10 @@ void Client::Run()
             } else if (evt == "VOICE_STATE_CREATE" || evt == "VOICE_STATE_UPDATE") {
                 Member m = FromVoiceState(data);
                 m.me = m.id == myId;
+                if (m.me) { // (and your own settings again: they don't always come by themselves)
+                    m_voice.serverMute = m.serverMuted, m_voice.serverDeaf = m.serverDeafened;
+                    askOwn = true;
+                }
                 auto it = std::find_if(m_voice.members.begin(), m_voice.members.end(), [&](const Member& x) { return x.id == m.id; });
                 if (it == m_voice.members.end()) {
                     m_voice.members.push_back(std::move(m));
@@ -539,15 +560,20 @@ void Client::Run()
                         m.speaking = evt == "SPEAKING_START";
                         changed = true;
                     }
-            } else if (cmd == "GET_VOICE_SETTINGS" || evt == "VOICE_SETTINGS_UPDATE") {
-                const bool mute = Bool(data, L"mute"), deaf = Bool(data, L"deaf");
-                changed = mute != m_voice.selfMute || deaf != m_voice.selfDeaf;
-                m_voice.selfMute = mute;
-                m_voice.selfDeaf = deaf;
-            } else if (cmd == "SET_VOICE_SETTINGS") {
-                m_voice.selfMute = Bool(data, L"mute");
-                m_voice.selfDeaf = Bool(data, L"deaf");
-                changed = true;
+            } else if (cmd == "GET_VOICE_SETTINGS" || cmd == "SET_VOICE_SETTINGS" || evt == "VOICE_SETTINGS_UPDATE") {
+                if (data && m_commands.empty()) { // (a button pressed since: its answer is still to come)
+                    const bool mute = data.HasKey(L"mute") ? Bool(data, L"mute") : m_voice.selfMute; // (only what it says)
+                    const bool deaf = data.HasKey(L"deaf") ? Bool(data, L"deaf") : m_voice.selfDeaf;
+                    changed = mute != m_voice.selfMute || deaf != m_voice.selfDeaf;
+                    m_voice.selfMute = mute;
+                    m_voice.selfDeaf = deaf;
+                }
+            }
+            const int own = (m_voice.selfMute ? 1 : 0) | (m_voice.selfDeaf ? 2 : 0) | (m_voice.serverMute ? 4 : 0) | (m_voice.serverDeaf ? 8 : 0);
+            if (own != lastOwn && m_voice.kind == Voice::InCall) {
+                lastOwn = own;
+                panel::Log("discord: you're %s%s", m_voice.Deafened() ? "deafened" : m_voice.Muted() ? "muted" : "not muted",
+                    own & 12 ? " (by the server)" : own == 3 ? " (and muted)" : "");
             }
             if (changed) {
                 ++m_version;
@@ -559,6 +585,9 @@ void Client::Run()
                         panel::Log("discord: not in a voice channel");
                 }
             }
+            l.unlock();
+            if (askOwn)
+                send("GET_VOICE_SETTINGS", "{}");
         }
         Set(Voice::NotRunning, "Discord closed");
         wait(3000);

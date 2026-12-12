@@ -38,6 +38,7 @@ struct Member
     bool speaking = false;
     bool muted = false;    // by themself or by the server
     bool deafened = false;
+    bool serverMuted = false, serverDeafened = false; // (the part of those the server did)
     bool me = false;
 };
 
@@ -47,7 +48,11 @@ struct Voice
     std::string text;    // for the panel: "Not in a voice channel", "Click Authorize in Discord", ...
     std::string channel; // the voice channel's name (InCall)
     std::vector<Member> members;
-    bool selfMute = false, selfDeaf = false;
+    bool selfMute = false, selfDeaf = false; // as Discord keeps them: deafened with the mic on is selfMute false
+    bool serverMute = false, serverDeaf = false; // done to you by the server
+    // What you are to everyone else, as Discord's own icons show it (deafened: the mic's off too).
+    bool Deafened() const { return selfDeaf || serverDeaf; }
+    bool Muted() const { return selfMute || serverMute || Deafened(); }
 };
 
 class Client
@@ -58,8 +63,10 @@ public:
     void Stop();
     Voice Get() const;
     uint64_t Version() const { return m_version; } // goes up on every change
-    void SetMute(bool on);
-    void SetDeaf(bool on);
+    // The two buttons, as in Discord: Mute while you're deafened undeafens and turns the mic on.
+    // What they do shows at once; what Discord says afterwards wins.
+    void PressMute();
+    void PressDeaf();
     void AuthorizeAgain(); // after Denied: ask in Discord once more
 
 private:

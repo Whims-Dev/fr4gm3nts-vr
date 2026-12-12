@@ -2261,11 +2261,11 @@ int RunOverlay()
                 } else if (handMedia[h] >= 0 && i == 1 + kCardVoice) { // the voice card: mute, deafen, connect
                     const int t = handMedia[h];
                     if (t == kVoiceMute) {
-                        discordVoice.SetMute(!ui.voice.selfMute);
-                        Log("voice: %s", ui.voice.selfMute ? "unmuted" : "muted");
+                        Log("voice: Mute pressed (%s)", ui.voice.selfDeaf ? "undeafens" : ui.voice.selfMute ? "unmutes" : "mutes");
+                        discordVoice.PressMute();
                     } else if (t == kVoiceDeaf) {
-                        discordVoice.SetDeaf(!ui.voice.selfDeaf);
-                        Log("voice: %s", ui.voice.selfDeaf ? "undeafened" : "deafened");
+                        Log("voice: Deafen pressed (%s)", ui.voice.selfDeaf ? "undeafens" : "deafens");
+                        discordVoice.PressDeaf();
                     } else if (t == kVoiceConnect) {
                         discordVoice.AuthorizeAgain();
                         Log("voice: asking Discord again");

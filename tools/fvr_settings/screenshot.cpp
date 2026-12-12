@@ -498,6 +498,8 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             v.members.push_back(m);
         }
         v.selfMute = std::getenv("FVR_SHOT_VOICE_MUTED") != nullptr;
+        v.selfDeaf = std::getenv("FVR_SHOT_VOICE_DEAF") != nullptr;
+        ui.voiceInView = std::getenv("FVR_SHOT_TALK") != nullptr; // (the list's chip instead of the watch's button)
         if (const char* k = std::getenv("FVR_SHOT_VOICE_STATE")) {
             v.kind = static_cast<discord::Voice::Kind>(std::atoi(k));
             v.text = v.kind == discord::Voice::Denied ? "Not authorized in Discord" : "Discord isn't running";
