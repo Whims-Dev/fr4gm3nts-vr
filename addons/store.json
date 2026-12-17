@@ -1,0 +1,46 @@
+{
+    "addons":  [
+                   {
+                       "file":  "battery.lua",
+                       "name":  "Battery",
+                       "version":  "1.0",
+                       "description":  "A notification when your headset, a controller or a tracker runs low. Each kind of device has its own level: open Settings.",
+                       "sha256":  "cd0081b4802f2f52cf5278163e2d6ffc6bc4b856fb4beedc237c40791fcdc307"
+                   },
+                   {
+                       "file":  "slashco.lua",
+                       "name":  "SlashCo",
+                       "version":  "2.2",
+                       "description":  "Round timer and the round\u0027s special items, on your wrist, plus your health, when the helicopter was called and when you died. The final time stays up for a minute after a round ends. If you join mid-round, it also shows that round\u0027s slasher (you\u0027re waiting it out in the lobby, so it spoils nothing).",
+                       "sha256":  "85bd4c2da0c64b3af028ddec1374282df841619e8f5532ec576548df118e5a79"
+                   },
+                   {
+                       "file":  "slimevr.lua",
+                       "name":  "SlimeVR",
+                       "version":  "1.0",
+                       "description":  "A SlimeVR button on the watch: lit while SlimeVR is open, grayed out when it isn\u0027t. Press it to start SlimeVR.",
+                       "sha256":  "76dd13f62bc6812633ba9d18e23d531837969afe989246759db3243d277475de"
+                   },
+                   {
+                       "file":  "vrchat.lua",
+                       "name":  "VRChat",
+                       "version":  "2.0",
+                       "description":  "Time in the current instance, with the world\u0027s name, the instance type (Public, Friends+, Invite...) and how many people are in it. Its People button shows who joined and left (scroll it with the stick); its Alerts button lists friend requests, invites and boops as they arrive.",
+                       "sha256":  "7ae6c67962a83dc584c2f3cd7061e1933cd24707f2c6a84026f3478471b9cab2"
+                   },
+                   {
+                       "file":  "vrchat_notify.lua",
+                       "name":  "VRChat notifications",
+                       "version":  "1.1",
+                       "description":  "Invites, join and friend requests, videos that didn\u0027t play, VRChat closing to update, who came and went each hour and the worlds you visited, in the Notifications list. Invites, failed videos and VRChat closing pop up in front of you (each can be turned off).",
+                       "sha256":  "cbf71cd286838a8bb2d1ee0d991913c82bd420e61417be08ce087166f193090f"
+                   },
+                   {
+                       "file":  "vrchat_survive_the_night.lua",
+                       "name":  "Survive the Night",
+                       "version":  "1.15",
+                       "description":  "Time until dawn or nightfall, the game\u0027s clock, and whether Uncanny is on you (with a notification in front of you when it turns to you).",
+                       "sha256":  "3be5e11f9192b484dfe34f378db3edf854221c545e2ecaf3b6d412d2489835fa"
+                   }
+               ]
+}

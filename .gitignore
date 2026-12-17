@@ -1,0 +1,17 @@
+/build/
+/driver_package/fragments/bin/
+/third_party/
+*.user
+.vs/
+/recordings/
+/bin/
+/quest/debug.keystore
+__pycache__/
+
+# local handoff notes
+/NOTES.md
+/CLAUDE.md
+
+# design sketches, kept local
+/docs/mockups/
+/NOTES-log.md

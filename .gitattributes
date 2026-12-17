@@ -1,0 +1,3 @@
+addons/*.lua text eol=lf
+addons/*.md text eol=lf
+addons/store.json text eol=lf
