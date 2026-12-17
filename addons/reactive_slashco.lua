@@ -12,7 +12,7 @@
 -- Boosts: when you use a Balkan Boost or Rascal Rage the stems go quiet until it's over. With a boost song
 -- picked, that song plays from the moment you use it: it climbs to a third of its volume during the windup, goes
 -- to full when the boost starts and fades out over the last 5 seconds (the boost's or its own, whichever comes
--- first). VRChat is muted while the boost's own song is loud.
+-- first). VRChat fades out over the windup and stays muted while the boost's own song is loud.
 -- (All of VRChat, voices too: its world slider can't be moved from outside.) SlashCo logs only the use
 -- ("... Balkan Boost with reason: ItemUse"), so the rest is timed: both items' songs hit full volume at
 -- 0:32 and the effects end at 2:41.7. Lining the song up with that is up to whoever makes the file: the
@@ -33,7 +33,7 @@ addon = {
         .. "the other instruments when Hurt, and the vocals when Critical, or when Scathed or worse during the escape. "
         .. "Pick a folder with the song's stems (Drums, Bass, Other, Vocals) in Settings. Only you hear it. "
         .. "Can also play your own song over a Balkan Boost or Rascal Rage.",
-    version = "1.3",
+    version = "1.4",
     requires = "vrchat",
 }
 
@@ -41,10 +41,11 @@ local PREVIEW_FOR = 20 -- seconds
 local RISE, CALM, CUT = 1.0, 1.5, 0.4 -- fades: more stems, fewer (or healed), dead / round over
 
 local BOOSTS = { ["Balkan Boost"] = true, ["Rascal Rage"] = true }
--- Seconds after use: VRChat muted, your song at full volume, the effects' end.
+-- Seconds after use: VRChat faded out (from the use on), your song at full volume, the effects' end.
 local BOOST_LOUD, BOOST_DROP, BOOST_OVER = 31.8, 32.0, 161.7
 local WINDUP_LEVEL, DROP_RISE, BOOST_FADE = 1 / 3, 0.1, 5 -- the song's level at the windup's end; fades
 local LOG_LAG = 0.2 -- the log line reaches us about this late
+local DUCK_STEP = 1 -- seconds between VRChat's volume steps during the windup
 
 local ORDER = { "drums", "bass", "other", "vocals" }
 local NAMES = { drums = "Drums", bass = "Bass", other = "Other", vocals = "Vocals" }
@@ -60,13 +61,14 @@ settings.define({
     { id = "try", kind = "buttons", label = "Try it", detail = "Plays that mix for " .. PREVIEW_FOR .. " seconds.",
         options = { { "Scathed", "scathed" }, { "Hurt", "hurt" }, { "Critical", "critical" }, { "Stop", "stop" } } },
     { id = "boost_on", label = "Your song during boosts", default = true,
-        detail = "When you use a Balkan Boost or Rascal Rage: plays the song below and mutes VRChat, voices too, "
-            .. "while the boost's own is loud (0:32 to 2:42)." },
+        detail = "When you use a Balkan Boost or Rascal Rage: plays the song below, fades VRChat out over the windup "
+            .. "and keeps it muted, voices too, while the boost's own is loud (0:32 to 2:42)." },
     { id = "boost_song", kind = "file", label = "Boost song",
         detail = "You line the file up with the boost yourself. The guide has the times.",
         guide = {
-            { "0:00", "You use the item, and your file starts. It fades in slowly, up to a third of your volume." },
-            { "0:32", "Put your drop here. Your song goes to full volume and VRChat is muted." },
+            { "0:00", "You use the item, and your file starts. It fades in slowly, up to a third of your volume, "
+                .. "while VRChat fades out." },
+            { "0:32", "Put your drop here. Your song goes to full volume. VRChat is silent by now." },
             { "2:37", "Your song fades out over 5 seconds. A shorter file does that at its own end." },
             { "2:42", "The boost is over and VRChat is back." },
             { "Drop too late?", "Cut the start of the file. A drop at 0:50 needs the first 18 seconds gone." },
@@ -89,7 +91,8 @@ local boost_ready = false -- there's a boost song that opens
 local song_over = BOOST_OVER -- when it has faded out: with the boost, or at the file's end if that's sooner
 local song_stage = nil -- "windup", "full" or "ending": the fade it was last given
 local song_for = nil -- the boost (its boost_at) the song is playing for
-local muted_for = nil -- ...and the one VRChat is muted for
+local muted_for = nil -- ...and the one VRChat is turned down for
+local muted_level, muted_next = 1, 0 -- how far down it was last sent, and when the next step is due
 local song_settled = 0 -- started partway in: the next fade waits until it's up to its level
 local song_try = nil -- the "Try the boost song" buttons: plays until then...
 local try_zero = 0 -- ...as if the boost was used at this time
@@ -222,10 +225,17 @@ local function boost()
         follow_song(now - try_zero)
     end
 
-    if on and at >= BOOST_LOUD then
-        if muted_for ~= boost_at then
-            muted_for = boost_at
-            fvr.duck_app("VRChat.exe", 0, BOOST_OVER - at, 0.2) -- (comes back by itself then)
+    -- VRChat fades out over the windup, a step a second (the panel's fades are short), silent by BOOST_LOUD.
+    if on then
+        if muted_for ~= boost_at or (muted_level > 0 and now >= muted_next) then
+            local reach = math.min(at + DUCK_STEP, BOOST_LOUD)
+            local level = math.max(0, 1 - reach / BOOST_LOUD)
+            if at >= BOOST_LOUD then
+                level = 0
+            end
+            -- (comes back by itself when the boost is over)
+            fvr.duck_app("VRChat.exe", level, BOOST_OVER - at, math.max(0.2, reach - at))
+            muted_for, muted_level, muted_next = boost_at, level, now + DUCK_STEP
         end
     elseif muted_for then
         muted_for = nil
