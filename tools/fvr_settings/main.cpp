@@ -277,7 +277,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
             std::wistringstream pin(a.substr(pr + 8));
             std::wstring id;
             pin >> id;
-            g_shotPress = Utf8String(id.c_str());
+            g_shotPress = Utf8(id.c_str());
         }
         g_shotFloating = a.find(L"--floating") != std::wstring::npos;
         if (const size_t hv = a.find(L"--hover"); hv != std::wstring::npos)

@@ -12,6 +12,7 @@
 //   overlay.cpp        SteamVR mode: dashboard tab and wrist overlays (RunOverlay)
 //   screenshot.cpp, desktop.cpp, vrview.cpp, restart.cpp: the other modes
 //   driver_link.h, system_probe.h: the driver connection and the PC usage probe
+//   text.h             UTF-8 <-> UTF-16
 #pragma once
 
 #include <imgui.h>
@@ -734,7 +735,6 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
     ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* const* cardRtvs = nullptr);
 
 // overlay.cpp
-std::string Utf8String(const wchar_t* w);
 int RunOverlay();
 
 // Cards play their turn-on effect when they open (only in the live overlay: screenshots and

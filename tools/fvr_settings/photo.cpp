@@ -1062,7 +1062,7 @@ bool Camera::Capture(const Input& in)
             ok = f.good();
         }
         const bool copied = clip && CopyToClipboard(pixels, w, h, png);
-        Log("photo: %dx%d %s, %s", w, h, ok ? Utf8String(file.c_str()).c_str() : "NOT saved", !clip ? "not copied (off)" : copied ? "copied" : "NOT copied");
+        Log("photo: %dx%d %s, %s", w, h, ok ? Utf8(file.c_str()).c_str() : "NOT saved", !clip ? "not copied (off)" : copied ? "copied" : "NOT copied");
         {
             std::lock_guard<std::mutex> g(saved->lock);
             saved->file = ok ? file : fs::path();
@@ -1140,7 +1140,7 @@ bool Camera::StartRecording(double now)
         }
         if (!gone) {
             const bool copied = clip && ok && CopyAsFile(file);
-            Log("photo: GIF (recorded %dx%d), %.1f MB, %s, %s", w, h, gif.size() / 1048576.0, ok ? Utf8String(file.c_str()).c_str() : "NOT saved",
+            Log("photo: GIF (recorded %dx%d), %.1f MB, %s, %s", w, h, gif.size() / 1048576.0, ok ? Utf8(file.c_str()).c_str() : "NOT saved",
                 !clip ? "not copied (off)" : copied ? "copied" : "NOT copied");
         }
         CoUninitialize();

@@ -1,5 +1,6 @@
 #include "alerts.h"
 #include "netutil.h"
+#include "text.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -521,7 +522,7 @@ static std::string ToastLogo(uint32_t id)
     if (src.size() < 4 || src[1] != ':' || src.find("&amp;") != std::string::npos) // a plain local path only
         return {};
     std::error_code ec;
-    const std::filesystem::path p = std::filesystem::path(net::Widen(src));
+    const std::filesystem::path p = std::filesystem::path(text::Wide(src));
     if (!std::filesystem::is_regular_file(p, ec) || std::filesystem::file_size(p, ec) > 4u * 1024 * 1024)
         return {};
     return src;

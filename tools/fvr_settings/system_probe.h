@@ -1,6 +1,8 @@
 // What the PC is busy with (CPU / RAM / GPU / VRAM, per process), for the Overview's chips.
 #pragma once
 
+#include "text.h"
+
 #include <windows.h>
 #include <dxgi1_4.h>
 #include <pdh.h>
@@ -20,6 +22,7 @@
 namespace panel {
 
 using Microsoft::WRL::ComPtr;
+using text::Utf8;
 
 // What the PC is busy with, per process, for the Overview's CPU / RAM / GPU / VRAM chips
 // and their breakdowns: process times and working sets, Windows' "GPU Engine" counters,
@@ -152,13 +155,6 @@ public:
 
 private:
     static uint64_t ToU64(const FILETIME& f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
-
-    static std::string Utf8(const wchar_t* w)
-    {
-        char buf[MAX_PATH * 2];
-        const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), nullptr, nullptr);
-        return n > 0 ? std::string(buf) : std::string();
-    }
 
     // Counter instance names look like "pid_1234_luid_0x..._phys_0[_eng_0_engtype_3D]".
     static DWORD PidOf(const std::string& name)

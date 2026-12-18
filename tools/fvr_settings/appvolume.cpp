@@ -1,4 +1,5 @@
 #include "appvolume.h"
+#include "text.h"
 
 #include <windows.h>
 #include <audioclient.h>
@@ -18,6 +19,8 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
+using text::Utf8;
+
 double Steady()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -27,14 +30,6 @@ std::string Lower(std::string s)
 {
     for (char& c : s)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-std::string Utf8(const wchar_t* w)
-{
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
     return s;
 }
 

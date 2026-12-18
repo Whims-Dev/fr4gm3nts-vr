@@ -1,6 +1,7 @@
 // The keyboard card's typing (see keys.h). Drawing is in hud.cpp (DrawKeysBody), with the other cards.
 
 #include "keys.h"
+#include "text.h"
 
 #include <windows.h>
 
@@ -12,26 +13,11 @@ namespace keys {
 
 namespace {
 
+using text::Utf8;
+using text::Wide;
+
 bool IsCont(char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; } // a UTF-8 continuation byte
 bool IsWordChar(char c) { return static_cast<unsigned char>(c) >= 0x80 || std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
-
-std::wstring Wide(const std::string& s)
-{
-    if (s.empty())
-        return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-
-std::string Utf8(const wchar_t* w)
-{
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
-    return s;
-}
 
 } // namespace
 

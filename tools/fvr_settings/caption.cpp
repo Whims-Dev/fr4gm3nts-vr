@@ -15,6 +15,7 @@
 #include "gifrec.h"
 #include "media.h"
 #include "netutil.h"
+#include "text.h"
 #include "panel.h" // Log
 #include "photo.h"
 
@@ -78,7 +79,7 @@ std::vector<uint8_t> DrawBar(const std::string& text, int w, int* barH)
     };
     const Layout l = LayOut(text, static_cast<float>(w), [&](const std::string& s, float px) {
         use(px);
-        const std::wstring t = net::Widen(s);
+        const std::wstring t = text::Wide(s);
         SIZE size{};
         GetTextExtentPoint32W(dc, t.c_str(), static_cast<int>(t.size()), &size);
         return static_cast<float>(size.cx);
@@ -99,7 +100,7 @@ std::vector<uint8_t> DrawBar(const std::string& text, int w, int* barH)
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
         for (size_t i = 0; i < l.lines.size(); ++i) {
-            const std::wstring t = net::Widen(text.substr(l.lines[i].from, l.lines[i].to - l.lines[i].from));
+            const std::wstring t = text::Wide(text.substr(l.lines[i].from, l.lines[i].to - l.lines[i].from));
             const int top = static_cast<int>(std::lround(l.Top(static_cast<int>(i))));
             RECT r{ 0, top, w, top + static_cast<int>(std::lround(l.lineH)) };
             DrawTextW(dc, t.c_str(), static_cast<int>(t.size()), &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
@@ -436,7 +437,7 @@ std::shared_ptr<Job> Run(const fs::path& from, const char* what, std::function<f
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const fs::path file = make();
         const bool copied = !file.empty() && photo::CopyFileToClipboard(file);
-        panel::Log("photo: %s %s, %s", what, file.empty() ? "FAILED" : panel::Utf8String(file.c_str()).c_str(), copied ? "copied" : "NOT copied");
+        panel::Log("photo: %s %s, %s", what, file.empty() ? "FAILED" : text::Utf8(file.c_str()).c_str(), copied ? "copied" : "NOT copied");
         {
             std::lock_guard l(job->lock);
             job->file = file;

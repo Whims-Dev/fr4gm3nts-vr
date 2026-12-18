@@ -3,6 +3,7 @@
 #include "thumbs.h"
 
 #include "netutil.h"
+#include "text.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -113,7 +114,7 @@ void Worker()
         std::shared_ptr<const media::Picture> pic;
         const bool file = url.rfind("file:", 0) == 0, big = url.rfind("big:", 0) == 0, icon = url.rfind("icon:", 0) == 0;
         if (file || big || icon) { // a picture on this PC
-            std::ifstream in(std::filesystem::path(net::Widen(url.substr(big ? 4 : 5))), std::ios::binary);
+            std::ifstream in(std::filesystem::path(text::Wide(url.substr(big ? 4 : 5))), std::ios::binary);
             body.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             if (!body.empty() && body.size() < 64u * 1024 * 1024)
                 pic = big && body.compare(0, 4, "GIF8") == 0 ? media::DecodeAnimation(body, kAnimWidth, kAnimHeight, 176u * 1024 * 1024) // (ours: 10 s, every frame)

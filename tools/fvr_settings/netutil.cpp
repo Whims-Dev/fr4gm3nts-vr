@@ -1,4 +1,5 @@
 #include "netutil.h"
+#include "text.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -17,21 +18,11 @@ namespace fs = std::filesystem;
 
 namespace net {
 
-std::wstring Widen(const std::string& s)
-{
-    if (s.empty())
-        return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    return w;
-}
-
 // GET a URL. The body goes to `sink` in pieces; `total` is the Content-Length when the server says (else 0).
 bool HttpGet(const std::string& url, const std::function<bool(const char*, size_t, uint64_t total)>& sink, std::string& error,
     const wchar_t* agent, const wchar_t* headers)
 {
-    std::wstring wurl = Widen(url);
+    std::wstring wurl = text::Wide(url);
     URL_COMPONENTS uc{ sizeof uc };
     wchar_t host[256]{}, path[2048]{};
     uc.lpszHostName = host;
@@ -202,7 +193,7 @@ bool HttpPostForm(const std::string& url, const std::string& body, std::string& 
 {
     answer.clear();
     status = 0;
-    std::wstring wurl = Widen(url);
+    std::wstring wurl = text::Wide(url);
     URL_COMPONENTS uc{ sizeof uc };
     wchar_t host[256]{}, path[2048]{};
     uc.lpszHostName = host;

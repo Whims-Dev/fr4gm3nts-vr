@@ -2,6 +2,7 @@
 // Drawing is in hud.cpp (DrawFilesBody), with the other cards.
 
 #include "files.h"
+#include "text.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -15,19 +16,11 @@ namespace files {
 
 namespace {
 
+using text::Utf8;
+
 double Now()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-std::string Utf8(const std::wstring& w)
-{
-    if (w.empty())
-        return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
 }
 
 std::wstring Lower(std::wstring s)

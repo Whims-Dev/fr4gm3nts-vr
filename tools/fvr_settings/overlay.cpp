@@ -49,13 +49,6 @@ static void EnsurePlaySpace()
 
 // ---------------------------------------------------------------- the watch
 
-std::string Utf8String(const wchar_t* w)
-{
-    char buf[256];
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), nullptr, nullptr);
-    return n > 0 ? std::string(buf, n - 1) : std::string();
-}
-
 // Now, the way Windows is set to show it: "21:55" (or "9:55 PM"), "29/11/2026 Sunday".
 static void FormatClock(std::string* time, std::string* date)
 {
@@ -63,8 +56,8 @@ static void FormatClock(std::string* time, std::string* date)
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, t, 64);
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, d, 64, nullptr);
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"dddd", day, 32, nullptr);
-    *time = Utf8String(t);
-    *date = Utf8String(d) + " " + Utf8String(day);
+    *time = Utf8(t);
+    *date = Utf8(d) + " " + Utf8(day);
 }
 
 // How far ahead the frame being made now will be on screen (the usual OpenVR estimate:
@@ -1421,7 +1414,7 @@ int RunOverlay()
             }
             ++cardRt[kCardPhoto].version;
             if (const std::filesystem::path* p = ui.photoView.Current())
-                Log("photo: showing %s (%d of %d)", Utf8String(p->filename().c_str()).c_str(), ui.photoView.index + 1, static_cast<int>(ui.photoView.list.size()));
+                Log("photo: showing %s (%d of %d)", Utf8(p->filename().c_str()).c_str(), ui.photoView.index + 1, static_cast<int>(ui.photoView.list.size()));
         }
         { // A caption for it: typed on the keyboard (Enter, or Add caption), then made on its own thread.
             Ui::PhotoView& pv = ui.photoView;
@@ -2578,12 +2571,12 @@ int RunOverlay()
                         const bool ok = photo::CopyFileToClipboard(*p);
                         pv.message = ok ? "Copied: paste it anywhere" : "Couldn't copy that picture";
                         pv.messageAt = at;
-                        Log("photo: %s %s", ok ? "copied" : "couldn't copy", Utf8String(p->filename().c_str()).c_str());
+                        Log("photo: %s %s", ok ? "copied" : "couldn't copy", Utf8(p->filename().c_str()).c_str());
                     } else if (p && t == kPhotoDelete) {
                         if (pv.deleteArmedUntil > at) { // the second press: to the Recycle Bin
                             const std::filesystem::path gone = *p;
                             const bool ok = photo::RecycleFile(gone);
-                            Log("photo: %s %s", ok ? "deleted (Recycle Bin)" : "couldn't delete", Utf8String(gone.filename().c_str()).c_str());
+                            Log("photo: %s %s", ok ? "deleted (Recycle Bin)" : "couldn't delete", Utf8(gone.filename().c_str()).c_str());
                             pv.deleteArmedUntil = 0;
                             if (ok) {
                                 pv.list.erase(pv.list.begin() + pv.index);

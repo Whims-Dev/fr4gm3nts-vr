@@ -7,7 +7,6 @@
 
 namespace net {
 
-std::wstring Widen(const std::string& s);
 // GET a URL. The body goes to `sink` in pieces; `total` is the Content-Length when the server says (else 0).
 // agent / headers: the User-Agent and extra request headers (default: the updater's, GitHub's JSON).
 bool HttpGet(const std::string& url, const std::function<bool(const char*, size_t, uint64_t total)>& sink, std::string& error,

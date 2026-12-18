@@ -3,6 +3,7 @@
 
 #include "soundboard.h"
 #include "audio_io.h"
+#include "text.h"
 
 #include <windows.h>
 #include <mfapi.h>
@@ -26,6 +27,8 @@ namespace sb {
 
 namespace {
 
+using text::Utf8;
+
 constexpr float kTargetDb = -14.0f;   // gated RMS every sound is leveled to (about as loud as a voice speaking up)
 constexpr float kLimiterRoomDb = 9.0f; // leveling may push a sound's peaks this far past full scale: the limiter takes them
 
@@ -38,16 +41,6 @@ fs::path DocumentsFolder()
         out = p;
     CoTaskMemFree(p);
     return out;
-}
-
-std::string Utf8(const std::wstring& w)
-{
-    if (w.empty())
-        return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
 }
 
 bool Supported(const fs::path& p)

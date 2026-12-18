@@ -29,12 +29,6 @@ std::string g_open;    // the stamp+kind shown with Details
 std::string g_copied;  // "Copied ..." under the list, for a few seconds
 double g_copiedAt = -100;
 
-std::string Narrow(const std::filesystem::path& p)
-{
-    const std::u8string s = p.u8string();
-    return std::string(s.begin(), s.end());
-}
-
 void List()
 {
     g_reports.clear();
@@ -44,7 +38,7 @@ void List()
     for (const auto& e : std::filesystem::directory_iterator(folder, ec)) {
         if (!e.is_regular_file(ec))
             continue;
-        const std::string stem = Narrow(e.path().stem());
+        const std::string stem = Utf8(e.path().stem().wstring());
         if (stem.size() < 21 || stem[4] != '-' || stem[10] != ' ')
             continue; // not one of ours
         Report& r = byName[stem];
@@ -154,7 +148,7 @@ files::Request CrashFilesRequest(Ui& ui)
     r.action = [](const std::filesystem::path&) -> std::string { return "Copy"; };
     r.pick = [&ui](const std::filesystem::path& p) {
         if (files::CopyToClipboard({ p }))
-            ui.files.Say("Copied " + Narrow(p.filename()) + ": paste it into Discord or a folder");
+            ui.files.Say("Copied " + Utf8(p.filename().wstring()) + ": paste it into Discord or a folder");
         else
             ui.files.Say("Couldn't copy it");
     };

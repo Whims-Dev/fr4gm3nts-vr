@@ -399,7 +399,7 @@ void ViewfinderCard(Ui& ui, float width)
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S()));
         Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, "Saved to");
         static const std::string where = [] {
-            std::string f = Utf8String(photo::Folder().c_str());
+            std::string f = Utf8(photo::Folder().c_str());
             const size_t cut = f.rfind("\\Pictures\\");
             return cut == std::string::npos ? f : f.substr(cut + 1); // "Pictures\FragmentsVR"
         }();

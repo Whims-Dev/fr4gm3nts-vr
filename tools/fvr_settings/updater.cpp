@@ -19,6 +19,7 @@
 
 #include "../version.h"
 #include "netutil.h"
+#include "text.h"
 
 namespace fs = std::filesystem;
 using namespace net;
@@ -78,7 +79,7 @@ bool OnlyPanelChanges(const std::string& sums)
         if (path.find("..") != std::string::npos || path.find(':') != std::string::npos || path[0] == '/' || path[0] == '\\')
             return false;
         std::string have;
-        if (!Sha256File(root / Widen(path), have) || have != want)
+        if (!Sha256File(root / text::Wide(path), have) || have != want)
             return false;
         driver = driver || path.find("driver_fragments.dll") != std::string::npos;
     }
@@ -398,7 +399,7 @@ bool Updater::LaunchUpdate(unsigned long gamePid)
         path = m_installerPath;
         live = m_snap.panelOnly;
     }
-    std::wstring cmd = L"\"" + Widen(path) + L"\" /update";
+    std::wstring cmd = L"\"" + text::Wide(path) + L"\" /update";
     if (live)
         cmd += L" /live /panelpid=" + std::to_wstring(GetCurrentProcessId());
     else if (gamePid)
@@ -421,7 +422,7 @@ bool Updater::LaunchInstaller()
             return false;
         path = m_installerPath;
     }
-    std::wstring cmd = L"\"" + Widen(path) + L"\"";
+    std::wstring cmd = L"\"" + text::Wide(path) + L"\"";
     STARTUPINFOW si{ sizeof si };
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))

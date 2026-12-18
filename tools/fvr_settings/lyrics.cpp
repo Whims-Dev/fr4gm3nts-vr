@@ -1,6 +1,7 @@
 #include "lyrics.h"
 
 #include "netutil.h"
+#include "text.h"
 #include "../version.h"
 
 #include <algorithm>
@@ -66,7 +67,7 @@ std::vector<std::string> Objects(const std::string& json)
 bool HttpText(const std::string& url, std::string& body, std::string& error)
 {
     body.clear();
-    static const std::wstring agent = net::Widen(std::string("FragmentsVR/") + FVR_VERSION + " (https://github.com/Whims-Dev/fr4gm3nts-vr)");
+    static const std::wstring agent = text::Wide(std::string("FragmentsVR/") + FVR_VERSION + " (https://github.com/Whims-Dev/fr4gm3nts-vr)");
     return net::HttpGet(url, [&](const char* data, size_t n, uint64_t) {
         body.append(data, n);
         return body.size() < 4 * 1024 * 1024;
