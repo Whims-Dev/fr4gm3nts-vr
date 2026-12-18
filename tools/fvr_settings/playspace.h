@@ -126,10 +126,8 @@ public:
 
     bool Dragging() const { return m_dragging; }
     bool Spinning() const { return m_spinning; }
-    bool Airborne() const { return m_lift > 0.001f; }
     // A short message for the toast ("Gravity on", "Play space reset"); returns true once per message.
     bool TakeNotice(std::string* text);
-    bool Live() const { return m_live; }
     // The tilt lives in SteamVR's transform, our driver adds none: SteamVR's own raw poses
     // (smoothed, predicted to the frame) are then the right input, better than the driver's.
     bool UsesSteamTilt() const { return m_tiltPaths; }
@@ -146,7 +144,6 @@ private:
     Track Poll(Track& t, const Binding& b, const Frame& f);
     void Apply(); // push m_z to SteamVR (throttled)
     void Notice(const char* text);
-    Mat Z0() const { return m_z0; }
 
     bool m_live = false;
     std::filesystem::path m_ini;

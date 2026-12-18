@@ -96,18 +96,6 @@ std::vector<AudioDevice> Audio::Devices(bool capture)
     return out;
 }
 
-std::wstring Audio::DefaultDevice(bool capture)
-{
-    ComPtr<IMMDevice> d = OpenDevice(L"", capture);
-    LPWSTR id = nullptr;
-    std::wstring s;
-    if (d && SUCCEEDED(d->GetId(&id))) {
-        s = id;
-        CoTaskMemFree(id);
-    }
-    return s;
-}
-
 bool Audio::Start(const std::wstring& mic, const std::wstring& out)
 {
     Stop();

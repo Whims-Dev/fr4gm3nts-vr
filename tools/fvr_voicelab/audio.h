@@ -27,15 +27,12 @@ public:
     ~Audio() { Stop(); }
 
     static std::vector<AudioDevice> Devices(bool capture);
-    static std::wstring DefaultDevice(bool capture);
 
     // Opens the two devices (an empty id: Windows' default) and starts. Returns false (Error() says why) if either fails;
     // the other keeps running.
     bool Start(const std::wstring& mic, const std::wstring& out);
     void Stop();
     const std::string& Error() const { return m_error; }
-    bool MicOk() const { return m_micOk; }
-    bool OutOk() const { return m_outOk; }
 
     void SetVoice(const voicefx::Params& p);
 
