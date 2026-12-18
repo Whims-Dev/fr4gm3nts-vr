@@ -477,6 +477,21 @@ private:
     double m_gpuWorst = 0, m_worst[kParts] = {};
 };
 
+// Whether a card placed in the room can be noticed from here: within ~45 degrees of where the head points,
+// no more than 2 m away, and not showing its back (its +Z is the side you see).
+static bool CardInSight(const vr::HmdMatrix34_t& head, const float (&pose)[3][4])
+{
+    float v[3], dist = 0, ahead = 0, facing = 0;
+    for (int i = 0; i < 3; ++i) {
+        v[i] = pose[i][3] - head.m[i][3];
+        dist += v[i] * v[i];
+        ahead -= head.m[i][2] * v[i]; // (the head looks down its -Z)
+        facing -= pose[i][2] * v[i];
+    }
+    dist = std::sqrt(dist);
+    return dist < 0.05f || (dist <= 2.0f && ahead > 0.707f * dist && facing > 0);
+}
+
 int RunOverlay()
 {
     g_cardFx = true;
@@ -1378,14 +1393,29 @@ int RunOverlay()
             }
         }
         // The photo card: a picture picked in the Files card's grid, opened in front of that card
-        // (20 cm closer, a little higher). Picking another while it's open just shows that one.
+        // (20 cm closer, a little higher). Picking another while it's open just shows that one, and
+        // brings the card back, the size it was, if it's somewhere you wouldn't see that happen.
         if (ui.photoViewWanted) {
             ui.photoViewWanted = false;
-            if (!ui.wrist.cards[kCardPhoto].open || CardClosing(kCardPhoto)) {
+            WristSettings::Card& pc = ui.wrist.cards[kCardPhoto];
+            const bool wasOpen = pc.open && !CardClosing(kCardPhoto);
+            bool lost = false;
+            if (wasOpen && cardRt[kCardPhoto].holder < 0) {
+                vr::TrackedDevicePose_t head{};
+                vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &head, 1);
+                lost = head.bPoseIsValid && !CardInSight(head.mDeviceToAbsoluteTracking, pc.pose);
+            }
+            if (!wasOpen || lost) {
+                const float width = pc.width;
                 if (ui.wrist.cards[kCardFiles].open)
                     placeBy(kCardPhoto, kCardFiles, -0.08f, 0.2f);
                 else
                     placeInFront(kCardPhoto, 0.0f);
+                if (lost) {
+                    pc.width = width;
+                    saveWrist();
+                    Log("photo: the card was out of sight, brought back");
+                }
                 g_cardCloseAt[kCardPhoto] = 0;
                 ui.wrist.cards[kCardPhoto].open = true;
             }
