@@ -140,6 +140,8 @@ reset-to-default button.
 - Picture, "Show the sharp area (debug)": outlines the foveated area in the headset
 - `python tools\quest_capture.py` saves exactly what the headset is submitting
 - `python tools\fake_headset.py` tests the PC side without a headset
+- `scripts\check_panel.ps1 -Save` before a change to the panel, and without `-Save` after building it: draws every page
+  and card with both and lists what looks different
 
 ## Credits
 
