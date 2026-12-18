@@ -3,9 +3,12 @@
 // The wrist watch's performance card: frame timing from SteamVR's compositor, GPU load,
 // temperature and VRAM from NVIDIA's driver library (nvml.dll), whole-machine CPU and RAM.
 // Deliberately light: no per-process scans and no hardware-monitor driver (so no CPU
-// temperature), and it only runs while the card is open.
+// temperature), and it only runs while the card is open. GpuLog (below) runs all the time, for the log.
 
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace perf {
@@ -64,6 +67,26 @@ private:
     int (*m_temperature)(void*, int, unsigned*) = nullptr;
     int (*m_memory)(void*, void*) = nullptr;
     int (*m_shutdown)() = nullptr;
+};
+
+// The graphics card's state for the log, to put next to the driver's "encode" lines (also one per 10 s) when
+// a session goes slow: load, memory, clocks, heat, power, and what NVIDIA's driver says holds the clock back.
+// A line every `busySec` while the card is near a limit, else every `calmSec`. Reads once a second on a thread
+// of its own, so a slow answer from the graphics driver never holds up the cards. NVIDIA only.
+class GpuLog
+{
+public:
+    using Logger = void (*)(const char* fmt, ...);
+    ~GpuLog();
+    void Start(Logger log, int busySec = 10, int calmSec = 60);
+
+private:
+    void Run(Logger log, int busySec, int calmSec);
+
+    std::thread m_thread;
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    bool m_stop = false;
 };
 
 } // namespace perf

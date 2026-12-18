@@ -646,6 +646,8 @@ int RunOverlay()
         vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : k == kCardPopup ? "FragmentsVR notification" : k == kCardAlerts ? "FragmentsVR notifications" : k == kCardVoice ? "FragmentsVR voice" : k == kCardTalk ? "FragmentsVR talking" : "FragmentsVR people", &cardRt[k].overlay);
     }
     perf::Probe probe;
+    perf::GpuLog gpuLog;
+    gpuLog.Start(Log);
     uint64_t filesSeen = 0; // the Files card's content, as last drawn
     // The Files card's list: the hand that pulled the trigger on it (-1 = none), where, and on
     // which item (-1 = empty space). Let go without moving = press it; move = selection rectangle.

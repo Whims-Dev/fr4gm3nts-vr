@@ -54,6 +54,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int)
     OpenLog(L"fvr_settings.log");
     if (a.find(L"--desktop") != std::wstring::npos)
         return RunDesktop(inst);
+    if (a.find(L"--test-gpulog") != std::wstring::npos) { // the log's gpu: lines for 15 s (every 3 s busy, 5 s calm), to fvr_gpulog_test.log
+        OpenLog(L"fvr_gpulog_test.log");
+        perf::GpuLog gpuLog;
+        gpuLog.Start(Log, 3, 5);
+        Sleep(15500);
+        return 0;
+    }
     if (a.find(L"--test-updater") != std::wstring::npos) {
         // Check, download and verify against FVR_UPDATE_API (see updater.cpp); prints to fvr_updater_test.log, never installs.
         OpenLog(L"fvr_updater_test.log");

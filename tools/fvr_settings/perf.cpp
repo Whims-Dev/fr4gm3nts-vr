@@ -5,6 +5,9 @@
 #include <openvr.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <string>
 
 namespace perf {
 
@@ -29,6 +32,27 @@ struct NvmlMemory
 {
     unsigned long long total, free, used;
 };
+
+// nvml.dll (installed with NVIDIA's driver), started, and its first card. Null when there's none.
+// Each success needs its own nvmlShutdown + FreeLibrary.
+HMODULE OpenNvml(void** device)
+{
+    HMODULE lib = LoadLibraryW(L"nvml.dll");
+    if (!lib)
+        return nullptr;
+    auto init = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlInit_v2"));
+    auto byIndex = reinterpret_cast<int (*)(unsigned, void**)>(GetProcAddress(lib, "nvmlDeviceGetHandleByIndex_v2"));
+    auto shutdown = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlShutdown"));
+    if (init && byIndex && init() == 0) {
+        if (byIndex(0, device) == 0)
+            return lib;
+        if (shutdown)
+            shutdown();
+    }
+    *device = nullptr;
+    FreeLibrary(lib);
+    return nullptr;
+}
 
 constexpr size_t kHistory = 180; // frames kept for the graphs (~2 s at 90 Hz)
 
@@ -58,21 +82,13 @@ bool Probe::LoadNvml()
     if (m_nvmlTried)
         return m_device != nullptr;
     m_nvmlTried = true;
-    HMODULE lib = LoadLibraryW(L"nvml.dll"); // installed with NVIDIA's driver
+    HMODULE lib = OpenNvml(&m_device);
     if (!lib)
         return false;
-    auto init = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlInit_v2"));
-    auto byIndex = reinterpret_cast<int (*)(unsigned, void**)>(GetProcAddress(lib, "nvmlDeviceGetHandleByIndex_v2"));
     m_utilization = reinterpret_cast<int (*)(void*, void*)>(GetProcAddress(lib, "nvmlDeviceGetUtilizationRates"));
     m_temperature = reinterpret_cast<int (*)(void*, int, unsigned*)>(GetProcAddress(lib, "nvmlDeviceGetTemperature"));
     m_memory = reinterpret_cast<int (*)(void*, void*)>(GetProcAddress(lib, "nvmlDeviceGetMemoryInfo"));
     m_shutdown = reinterpret_cast<int (*)()>(GetProcAddress(lib, "nvmlShutdown"));
-    if (!init || !byIndex || init() != 0 || byIndex(0, &m_device) != 0) {
-        FreeLibrary(lib);
-        m_device = nullptr;
-        m_shutdown = nullptr;
-        return false;
-    }
     m_nvml = lib;
     return true;
 }
@@ -191,6 +207,125 @@ bool Probe::Update()
     }
     m_stats.valid = m_stats.valid || changed;
     return changed;
+}
+
+GpuLog::~GpuLog()
+{
+    {
+        std::lock_guard lock(m_mutex);
+        m_stop = true;
+    }
+    m_wake.notify_all();
+    if (m_thread.joinable())
+        m_thread.join();
+}
+
+void GpuLog::Start(Logger log, int busySec, int calmSec)
+{
+    if (!m_thread.joinable())
+        m_thread = std::thread([=, this] { Run(log, busySec, calmSec); });
+}
+
+void GpuLog::Run(Logger log, int busySec, int calmSec)
+{
+    void* dev = nullptr;
+    HMODULE lib = OpenNvml(&dev);
+    if (!lib) {
+        log("gpu: no NVIDIA readings on this PC");
+        return;
+    }
+    auto get = [&]<class F>(F& f, const char* name) { f = reinterpret_cast<F>(GetProcAddress(lib, name)); };
+    int (*utilization)(void*, void*), (*memory)(void*, void*), (*temperature)(void*, int, unsigned*);
+    int (*clock)(void*, int, unsigned*), (*power)(void*, unsigned*), (*encoder)(void*, unsigned*, unsigned*);
+    int (*reasons)(void*, unsigned long long*), (*shutdown)();
+    get(utilization, "nvmlDeviceGetUtilizationRates");
+    get(memory, "nvmlDeviceGetMemoryInfo");
+    get(temperature, "nvmlDeviceGetTemperature");
+    get(clock, "nvmlDeviceGetClockInfo");
+    get(power, "nvmlDeviceGetPowerUsage");
+    get(encoder, "nvmlDeviceGetEncoderUtilization");
+    get(reasons, "nvmlDeviceGetCurrentClocksThrottleReasons");
+    get(shutdown, "nvmlShutdown");
+
+    // One reading over the seconds since the last line.
+    struct Range
+    {
+        double sum = 0, low = 0, high = 0;
+        int n = 0;
+        void Add(double v)
+        {
+            low = n ? std::min(low, v) : v;
+            high = n ? std::max(high, v) : v;
+            sum += v;
+            ++n;
+        }
+        double Avg() const { return n ? sum / n : 0; }
+    };
+    struct Window
+    {
+        Range load, vram, core, mem, temp, watts, enc;
+        double vramTotal = 0;
+        int samples = 0, powerCap = 0, hot = 0, hardware = 0;
+    } w;
+
+    std::unique_lock lock(m_mutex);
+    while (!m_wake.wait_for(lock, std::chrono::seconds(1), [&] { return m_stop; })) {
+        lock.unlock();
+        ++w.samples;
+        unsigned v = 0, period = 0;
+        NvmlUtilization u{};
+        if (utilization && utilization(dev, &u) == 0)
+            w.load.Add(u.gpu);
+        NvmlMemory m{};
+        if (memory && memory(dev, &m) == 0) {
+            w.vram.Add(m.used / 1073741824.0);
+            w.vramTotal = m.total / 1073741824.0;
+        }
+        if (temperature && temperature(dev, 0 /* the GPU die */, &v) == 0)
+            w.temp.Add(v);
+        if (clock && clock(dev, 0 /* graphics */, &v) == 0)
+            w.core.Add(v);
+        if (clock && clock(dev, 2 /* memory */, &v) == 0)
+            w.mem.Add(v);
+        if (power && power(dev, &v) == 0)
+            w.watts.Add(v / 1000.0);
+        if (encoder && encoder(dev, &v, &period) == 0)
+            w.enc.Add(v);
+        unsigned long long why = 0;
+        if (reasons && reasons(dev, &why) == 0) { // nvmlClocksThrottleReason*
+            w.powerCap += (why & 0x4) != 0;       // software power cap: normal at full load
+            w.hot += (why & (0x20 | 0x40)) != 0;  // software / hardware thermal slowdown
+            w.hardware += (why & (0x8 | 0x80)) != 0; // hardware slowdown, power brake
+        }
+        const bool busy = w.load.Avg() >= 90 || (w.vramTotal > 0 && w.vram.high >= 0.9 * w.vramTotal) || w.hot || w.hardware;
+        if (w.samples >= (busy ? busySec : calmSec)) {
+            std::string line;
+            auto add = [&](bool known, const char* fmt, auto... values) {
+                char part[96];
+                if (!known)
+                    return;
+                snprintf(part, sizeof(part), fmt, values...);
+                line += (line.empty() ? "" : ", ") + std::string(part);
+            };
+            add(w.load.n, "load %.0f%% avg / %.0f%% max", w.load.Avg(), w.load.high);
+            add(w.vram.n, "memory %.2f of %.2f GB", w.vram.high, w.vramTotal);
+            add(w.core.n, "clock %.0f-%.0f MHz", w.core.low, w.core.high);
+            add(w.mem.n, "memory clock %.0f-%.0f MHz", w.mem.low, w.mem.high);
+            add(w.temp.n, "%.0f C", w.temp.high);
+            add(w.watts.n, "%.0f W", w.watts.Avg());
+            add(w.enc.n, "encoder %.0f%%", w.enc.high);
+            add(w.powerCap, "at its power limit %d of %d s", w.powerCap, w.samples);
+            add(w.hot, "SLOWED BY HEAT %d of %d s", w.hot, w.samples);
+            add(w.hardware, "SLOWED BY HARDWARE %d of %d s", w.hardware, w.samples);
+            log("gpu: %s", line.empty() ? "the graphics driver isn't answering" : line.c_str());
+            w = Window();
+        }
+        lock.lock();
+    }
+    lock.unlock();
+    if (shutdown)
+        shutdown();
+    FreeLibrary(lib);
 }
 
 } // namespace perf
