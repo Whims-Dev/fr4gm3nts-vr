@@ -1307,41 +1307,29 @@ int RunOverlay()
         }
         // The Files card: opened in front of you by whoever needs a file (the soundboard's "+" pad
         // and the Audio page's Add sounds); closing it tells them; its folder listed as needed.
+        auto openFiles = [&](files::Request request, const char* why) {
+            ui.files.Open(std::move(request));
+            placeInFront(kCardFiles, 0.0f);
+            g_cardCloseAt[kCardFiles] = 0;
+            ui.wrist.cards[kCardFiles].open = true;
+            ++cardRt[kCardFiles].version;
+            Log("files: opened %s", why);
+        };
         if (ui.soundFilesWanted) {
             ui.soundFilesWanted = false;
-            ui.files.Open(SoundFilesRequest(ui));
-            placeInFront(kCardFiles, 0.0f);
-            g_cardCloseAt[kCardFiles] = 0;
-            ui.wrist.cards[kCardFiles].open = true;
-            ++cardRt[kCardFiles].version;
-            Log("files: opened for the soundboard");
+            openFiles(SoundFilesRequest(ui), "for the soundboard");
         }
         if (!ui.folderForAddon.empty()) { // an add-on's folder setting
-            ui.files.Open(AddonFolderRequest(ui, ui.folderForAddon, ui.folderForSetting));
+            openFiles(AddonFolderRequest(ui, ui.folderForAddon, ui.folderForSetting), "to pick an add-on's folder");
             ui.folderForAddon.clear();
-            placeInFront(kCardFiles, 0.0f);
-            g_cardCloseAt[kCardFiles] = 0;
-            ui.wrist.cards[kCardFiles].open = true;
-            ++cardRt[kCardFiles].version;
-            Log("files: opened to pick an add-on's folder");
         }
         if (ui.photoFilesWanted) { // the Viewfinder card's "Open folder"
             ui.photoFilesWanted = false;
-            ui.files.Open(PhotoFilesRequest(ui));
-            placeInFront(kCardFiles, 0.0f);
-            g_cardCloseAt[kCardFiles] = 0;
-            ui.wrist.cards[kCardFiles].open = true;
-            ++cardRt[kCardFiles].version;
-            Log("files: opened on the photos");
+            openFiles(PhotoFilesRequest(ui), "on the photos");
         }
         if (ui.crashFilesWanted) { // the Debug page's "Show in file browser"
             ui.crashFilesWanted = false;
-            ui.files.Open(CrashFilesRequest(ui));
-            placeInFront(kCardFiles, 0.0f);
-            g_cardCloseAt[kCardFiles] = 0;
-            ui.wrist.cards[kCardFiles].open = true;
-            ++cardRt[kCardFiles].version;
-            Log("files: opened on the crash reports");
+            openFiles(CrashFilesRequest(ui), "on the crash reports");
         }
         if (!ui.wrist.cards[kCardFiles].open && !CardClosing(kCardFiles) && ui.files.IsOpen()) {
             ui.files.Close();
