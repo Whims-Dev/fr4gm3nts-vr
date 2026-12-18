@@ -25,6 +25,13 @@ Steam overlay (including in-VR store purchases) work as usual.
 - Display controls: local dimming, gamma, brightness, contrast, saturation, and the headset's own
   picture filter (off, sharpening, or sharpening + super sampling)
 - Headset battery in SteamVR and the panel
+- Wrist watch: the time, live stats and buttons on your wrist, with cards you can pull off and leave in the room
+  (performance, Now playing with lyrics, soundboard, files, notifications)
+- Voice changer (Gadgets page): built-in voices, or your own from layers and effects, heard by everything that uses the
+  Steam mic. **Voice Lab** is an optional desktop app to make and try voices without VR
+- Soundboard: play sounds through your mic, from your own files or found on YouTube
+- Viewfinder: frame a shot with both hands to take a photo or record a GIF, then crop or caption it
+- Notifications from Windows and other apps in VR
 - Updates: the panel looks for a newer release on GitHub (once a day, can be turned off on the Overview page). **Update now**
   downloads its installer, verifies the SHA-256 published beside it, closes the game and SteamVR normally, installs
   and starts SteamVR again. Nothing installs without that click
@@ -113,7 +120,7 @@ registered at the same time (the installer replaces a development registration f
 Open the SteamVR dashboard: the **FragmentsVR** tab has an Overview with live stats (frame rate,
 bitrate, encode time, tracking, battery, the headset's own load) and pages for Picture, Display, Audio
 (with live level meters), Controllers, Play space, Face & eyes (headsets with eye or face tracking), Watch,
-Notifications, Add-ons and Debug. Most settings apply immediately;
+Gadgets (viewfinder and voice changer), Notifications, Add-ons and Debug. Most settings apply immediately;
 ones marked "restart SteamVR" apply on the next start. Each changed setting has a
 reset-to-default button.
 
