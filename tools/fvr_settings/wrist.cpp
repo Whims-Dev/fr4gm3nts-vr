@@ -37,6 +37,13 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "gif_fps") w.gifFps = std::clamp(static_cast<int>(v + 0.5f), 0, 2);
         else if (k == "gif_size") w.gifSize = std::clamp(static_cast<int>(v + 0.5f), 0, 2);
         else if (k == "gif_small") w.gifSmall = v > 0.5f;
+        else if (k == "starred" || k == "unstarred") {
+            std::vector<std::string>& list = k == "starred" ? w.starred : w.unstarred;
+            std::istringstream keys(line.substr(eq + 1));
+            for (std::string key; std::getline(keys, key, '|');)
+                if (!key.empty())
+                    list.push_back(key);
+        }
         else if (k == "stats") w.cards[0].open = v > 0.5f; // (before cards had their own keys)
         else if (const size_t us = k.find('_'); k.rfind("card", 0) == 0 && us > 4 && us <= 7 && // (1-3 digits)
                  k.find_first_not_of("0123456789", 4) == us && std::atoi(k.c_str() + 4) < kCardCount) {
@@ -76,6 +83,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         w.cards[k].floating = true;
         w.cards[k].open = false;
     }
+    w.cards[kCardButtons].floating = w.cards[kCardButtons].open = false;
     return w;
 }
 
@@ -88,6 +96,12 @@ void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
       << "\nlook_to_show=" << w.lookToShow << "\nphoto=" << w.photo << "\nphoto_hold=" << w.photoHold << "\nphoto_sound=" << w.photoSound
       << "\nphoto_clipboard=" << w.photoClipboard << "\nphoto_show=" << w.photoShow << "\ngifs=" << w.gifs << "\ngif_seconds=" << w.gifSeconds
       << "\ngif_fps=" << w.gifFps << "\ngif_size=" << w.gifSize << "\ngif_small=" << w.gifSmall << "\n";
+    for (const auto& [name, list] : { std::pair{ "starred", &w.starred }, std::pair{ "unstarred", &w.unstarred } }) {
+        f << name << "=";
+        for (size_t i = 0; i < list->size(); ++i)
+            f << (i ? "|" : "") << (*list)[i];
+        f << "\n";
+    }
     for (int i = 0; i < kCardCount; ++i) {
         const WristSettings::Card& c = w.cards[i];
         f << "card" << i << "_open=" << c.open << "\ncard" << i << "_floating=" << c.floating << "\ncard" << i << "_width=" << c.width
@@ -215,13 +229,13 @@ vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w)
     return Mul(WristTransform(w), shift);
 }
 
-// The performance card's overlay: same plane and scale as the wrist display, placed so its
+// A wrist card's overlay: same plane and scale as the wrist display, placed so its
 // card (at the bottom of its texture) ends just above the watch card, whose top edge is
 // `watchTop` pixels down the wrist display's texture.
-vr::HmdMatrix34_t StatsOverlayTransform(const WristSettings& w, float watchTop)
+vr::HmdMatrix34_t CardOverlayTransform(const WristSettings& w, int card, float watchTop)
 {
     const float metersPerPixel = w.size / 100.0f / kHudWidth; // the same for both textures (same pixel width)
-    const float centerPx = watchTop - 12 + 26 - kStatsHeight * 0.5f; // in the wrist display's pixels
+    const float centerPx = watchTop - 12 + 26 - CardH(card) * 0.5f; // in the wrist display's pixels
     const float up = (kHudHeight * 0.5f - centerPx) * metersPerPixel;
     const vr::HmdMatrix34_t shift = { { { 1, 0, 0, 0 }, { 0, 1, 0, up }, { 0, 0, 1, 0.001f } } }; // (a hair in front)
     return Mul(HudOverlayTransform(w), shift);

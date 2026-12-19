@@ -2,6 +2,7 @@
 
 #include "panel.h"
 #include "alerts.h"
+#include "dock.h"
 #include "thumbs.h"
 
 static constexpr float kPi = 3.14159265f;
@@ -909,15 +910,6 @@ static void DrawMicIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color, bool mut
     }
 }
 
-// The soundboard button icon: a 2x2 pad grid, faded, with a speaker and two sound waves over
-// the whole of it, cut out of the grid (a texture made from shapes: render.cpp MakeIcons).
-static void DrawSoundboardIcon(ImDrawList* dl, ImVec2 c, float s, const ImVec4& color)
-{
-    if (g_iconSoundboard)
-        dl->AddImage(ImTextureRef(g_iconSoundboard), ImVec2(c.x - s * 0.5f, c.y - s * 0.5f), ImVec2(c.x + s * 0.5f, c.y + s * 0.5f), ImVec2(0, 0),
-            ImVec2(1, 1), U32(color));
-}
-
 // A bell, about `s` tall: a dome flaring into a rim, and the clapper under it.
 static void DrawHeadsetIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color, bool off = false, ImU32 gap = 0) // (off: crossed out, like the mic's)
 {
@@ -947,12 +939,428 @@ void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color)
     dl->PathStroke(color, 0, 2.4f * u);
 }
 
+// ---- the watch's buttons: the dock on the watch and the tiles on the Buttons card (dock.h)
+
+static const ImVec4 kNight(0.075f, 0.07f, 0.165f, 1.0f); // the card body, solid
+
+// Turns, scales and moves everything drawn since vertex `first`, around `c`.
+static void Transform(ImDrawList* dl, int first, ImVec2 c, float radians, float scale, ImVec2 move)
+{
+    const float cs = std::cos(radians) * scale, sn = std::sin(radians) * scale;
+    for (int i = first; i < dl->VtxBuffer.Size; ++i) {
+        ImVec2& v = dl->VtxBuffer[i].pos;
+        const float x = v.x - c.x, y = v.y - c.y;
+        v = ImVec2(c.x + x * cs - y * sn + move.x, c.y + x * sn + y * cs + move.y);
+    }
+}
+
+static void DrawStarIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 color)
+{
+    ImVec2 pts[10];
+    for (int i = 0; i < 10; ++i) {
+        const float a = -kPi * 0.5f + i * kPi / 5, d = i % 2 ? r * 0.48f : r;
+        pts[i] = ImVec2(c.x + std::cos(a) * d, c.y + std::sin(a) * d);
+    }
+    dl->AddConcavePolyFilled(pts, 10, color);
+}
+
+// How a button looks right now.
+struct ButtonLook
+{
+    ImVec4 tint = col::Text;
+    bool on = false;    // filled in the dock
+    bool full = false;  // its tile is solid: something wants your attention
+    bool faded = false; // an add-on's, grayed out
+    bool muted = false, deaf = false;
+    int count = 0;               // the badge
+    std::string name, tag, info; // its tile's name, its name when pointed at in the dock, the tile's live line
+};
+
+static ButtonLook LookOf(const Ui& ui, const dock::Item& it)
+{
+    static const ImVec4 kAmber(1.0f, 0.76f, 0.30f, 1.0f), kSky(0.44f, 0.83f, 1.0f, 1.0f), kMint(0.37f, 0.88f, 0.66f, 1.0f);
+    ButtonLook l;
+    switch (it.target) {
+    case kWatchAlerts:
+        l.count = ui.alerts ? ui.alerts->Unread() : 0;
+        l.tint = col::Accent;
+        l.full = l.count > 0;
+        l.on = l.full || ui.wrist.cards[kCardAlerts].open;
+        l.name = "Alerts";
+        l.info = l.count > 0 ? std::to_string(l.count) + " new" : "All caught up";
+        break;
+    case kWatchMic:
+        l.muted = l.full = ui.micMuted;
+        l.tint = l.muted ? col::Warn : col::Good;
+        l.on = true;
+        l.name = "Mic";
+        l.tag = l.muted ? "Unmute" : "Mute";
+        l.info = l.muted ? "Muted" : "Live";
+        break;
+    case kWatchSound: {
+        const int playing = ui.soundState.index, n = static_cast<int>(ui.sounds.size());
+        const bool plays = playing >= 0 && playing < n;
+        l.tint = kAmber;
+        l.on = plays || ui.wrist.cards[kCardSound].open;
+        l.name = "Sounds";
+        l.info = plays ? ui.sounds[playing].name : n == 0 ? "None yet" : std::to_string(n) + " ready";
+        break;
+    }
+    case kWatchStats:
+        l.tint = kSky;
+        l.on = ui.wrist.cards[kCardStats].open;
+        l.name = "Stats";
+        l.info = ui.perf.valid ? std::to_string(static_cast<int>(std::lround(ui.perf.fps))) + " fps" : "Frame rate";
+        break;
+    case kWatchVoice: {
+        const bool in = ui.voice.kind == discord::Voice::InCall;
+        l.deaf = in && ui.voice.Deafened();
+        l.muted = in && ui.voice.Muted();
+        l.tint = l.muted || l.deaf ? col::Warn : col::Accent2;
+        l.name = "Discord";
+        std::string who;
+        int talking = 0;
+        for (const discord::Member& m : ui.voice.members)
+            if (in && m.speaking && ++talking == 1)
+                who = m.me ? "You're" : m.name + " is";
+        l.on = talking > 0 || l.muted || l.deaf || ui.wrist.cards[kCardVoice].open;
+        l.info = !in           ? "Not in a call"
+                 : talking > 1 ? std::to_string(talking) + " people talking"
+                 : talking     ? who + " talking"
+                 : l.deaf      ? "Deafened"
+                 : l.muted     ? "Muted"
+                               : std::to_string(ui.voice.members.size()) + " in the call";
+        break;
+    }
+    default:
+        if (const addons::WatchButton* b = it.button) {
+            static const ImVec4 kTints[] = { ImVec4(1.0f, 0.48f, 0.35f, 1), ImVec4(0.84f, 0.61f, 1.0f, 1), kMint, kSky, kAmber };
+            unsigned hash = 0;
+            for (const char c : it.key)
+                hash = hash * 31 + static_cast<unsigned char>(c);
+            l.tint = b->color ? HudColor(b->color) : b->icon == "@slimevr" ? kMint : kTints[hash % 5];
+            l.on = b->active;
+            l.faded = b->dim || !b->enabled;
+            l.name = !b->name.empty() ? b->name : !it.addon->name.empty() ? it.addon->name : b->id;
+            l.info = !b->info.empty() ? b->info : b->active ? "On" : l.faded ? "Off" : "";
+        }
+    }
+    if (l.tag.empty())
+        l.tag = l.name;
+    return l;
+}
+
+// `gap`: what's behind it (a crossed-out icon's slash is cut out with it). `s`: the size of its 24-unit grid.
+static void DrawButtonIcon(ImDrawList* dl, const dock::Item& it, const ButtonLook& l, ImVec2 c, float s, const ImVec4& color, const ImVec4& gap)
+{
+    switch (it.target) {
+    case kWatchAlerts:
+        DrawBellIcon(dl, c, s, U32(color));
+        return;
+    case kWatchMic:
+        DrawMicIcon(dl, c, s, U32(color), l.muted, U32(gap));
+        return;
+    case kWatchSound:
+        if (const ImTextureID tex = s > 64 ? g_iconSoundboardBig : g_iconSoundboard)
+            dl->AddImage(ImTextureRef(tex), ImVec2(c.x - s * 0.5f, c.y - s * 0.5f), ImVec2(c.x + s * 0.5f, c.y + s * 0.5f), ImVec2(0, 0), ImVec2(1, 1), U32(color));
+        return;
+    case kWatchStats:
+        for (int i = 0; i < 3; ++i) {
+            static constexpr float kHeights[3] = { 8, 18, 12 };
+            const float u = s / 24.0f, x = c.x + (-9.7f + i * 7.2f) * u;
+            dl->AddRectFilled(ImVec2(x, c.y + (9 - kHeights[i]) * u), ImVec2(x + 5 * u, c.y + 9 * u), U32(color), 1.5f * u);
+        }
+        return;
+    case kWatchVoice:
+        if (l.muted && !l.deaf)
+            DrawMicIcon(dl, c, s, U32(color), true, U32(gap));
+        else
+            DrawHeadsetIcon(dl, c, s, U32(color), l.deaf, U32(gap));
+        return;
+    default:
+        break;
+    }
+    if (!it.button)
+        return;
+    if (it.button->icon == "@slimevr") {
+        DrawSlimeIcon(dl, c, s * 1.2f, U32(color));
+        return;
+    }
+    const float px = it.button->icon.size() > 2 ? s * 0.72f : s;
+    const ImVec2 ts = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0.0f, it.button->icon.c_str());
+    dl->AddText(g_fonts.bold, px, ImVec2(c.x - ts.x * 0.5f, CapsY(g_fonts.bold, px, c.y)), U32(color), it.button->icon.c_str());
+}
+
+constexpr float kDockR = 27;           // half a dock button
+constexpr float kDockLiftTime = 0.10f; // seconds to lift under the pointer
+
+// One dock button: a rounded square in its own color with an offset shadow, filled while it's on. `lift` 0..1: how far
+// it has risen under the pointer. item null: the dots (round), filled while the Buttons card is open.
+static void DrawDockButton(ImDrawList* dl, const Ui& ui, const dock::Item* item, const ButtonLook& l, ImVec2 c, float lift, bool pressed)
+{
+    const int first = dl->VtxBuffer.Size;
+    const ImVec4 tint = l.faded ? Mix(kNight, l.tint, 0.55f) : l.tint;
+    const bool filled = l.on || lift > 0;
+    const float r = kDockR, round = item ? 18.0f : r;
+    const ImVec2 a(c.x - r, c.y - r), b(c.x + r, c.y + r);
+    if (item && item->target == kWatchMic && !l.muted) { // swells with your voice, in steps (redrawn only when it changes)
+        const float glow = std::floor(std::clamp((ui.micLevel + 50.0f) / 35.0f, 0.0f, 1.0f) * 8) / 8;
+        if (glow > 0) {
+            const float g = 3 + 5 * glow;
+            dl->AddRect(ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), U32(col::Good, 0.15f + 0.3f * glow), round + g, 0, 3 + 4 * glow);
+        }
+    }
+    const ImVec4 shadow = lift > 0 ? col::Accent2 : l.on ? col::Text : Mix(kNight, tint, 0.38f);
+    dl->AddRectFilled(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x + 4, b.y + 4), U32(shadow), round);
+    const ImVec4 fill = filled ? Mix(tint, col::Ink, pressed ? 0.25f : 0.0f) : ImVec4(0.051f, 0.039f, 0.094f, 1.0f);
+    dl->AddRectFilled(a, b, U32(fill), round);
+    const ImVec4 ink = filled ? col::Ink : tint;
+    if (!filled)
+        dl->AddRect(ImVec2(a.x + 1.5f, a.y + 1.5f), ImVec2(b.x - 1.5f, b.y - 1.5f), U32(tint), round - 1.5f, 0, 3.0f);
+    if (item)
+        DrawButtonIcon(dl, *item, l, c, 30, ink, fill);
+    else
+        for (int i = 0; i < 9; ++i)
+            dl->AddCircleFilled(ImVec2(c.x + (i % 3 - 1) * 10.0f, c.y + (i / 3 - 1) * 10.0f), 3.6f, U32(ink), 14);
+    if (l.count > 0) {
+        const std::string n = l.count > 99 ? "99+" : std::to_string(l.count);
+        const float px = 19, tw = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0.0f, n.c_str()).x, w = std::max(26.0f, tw + 13);
+        const ImVec2 bc(b.x - 2, a.y + 3);
+        dl->AddRectFilled(ImVec2(bc.x - w * 0.5f, bc.y - 13), ImVec2(bc.x + w * 0.5f, bc.y + 13), U32(col::Text), 13);
+        dl->AddText(g_fonts.bold, px, ImVec2(bc.x - tw * 0.5f, CapsY(g_fonts.bold, px, bc.y)), U32(col::Ink), n.c_str());
+    }
+    if (lift > 0)
+        Transform(dl, first, c, -5.0f * kPi / 180 * lift, 1 + 0.2f * lift, ImVec2(0, -8 * lift));
+}
+
+// The name of the dock button pointed at, on a tag above it.
+static void DrawDockTag(ImDrawList* dl, const std::string& text, ImVec2 c, float lift, float left, float right)
+{
+    const int first = dl->VtxBuffer.Size;
+    const float px = 23, h = 36;
+    const std::string t = Ellipsize(g_fonts.bold, px, text, right - left - 40);
+    const float w = g_fonts.bold->CalcTextSizeA(px, FLT_MAX, 0.0f, t.c_str()).x + 28;
+    const float x = std::clamp(c.x - w * 0.5f, left, std::max(left, right - w)), y = c.y - kDockR - 22 - h;
+    dl->AddTriangleFilled(ImVec2(c.x - 9, y + h - 1), ImVec2(c.x + 9, y + h - 1), ImVec2(c.x, y + h + 9), U32(col::Text));
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), U32(col::Text), 10);
+    dl->AddText(g_fonts.bold, px, ImVec2(x + 14, CapsY(g_fonts.bold, px, y + h * 0.5f)), U32(col::Ink), t.c_str());
+    Transform(dl, first, ImVec2(c.x, y + h), -2.0f * kPi / 180, 0.6f + 0.4f * lift, ImVec2(0, 0));
+}
+
+// The dock: the favorites from the left, each slot always in the same place, and the dots at the right end.
+// Records where they are (Ui::watchButtons, Ui::addonButtons). Returns its height.
+static float DrawDock(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
+{
+    const float r = kDockR, cy = p.y + r, dotsX = p.x + width - r - 4;
+    const float pitch = (width - 2 * r - 20) / dock::kSlots;
+    auto rect = [&](float x) { return ImVec4(x - r - kHudX, cy - r, x + r - kHudX, cy + r); };
+    ui.watchButtons[kWatchMore] = rect(dotsX);
+    if (!dl)
+        return 2 * r + 4;
+    struct Shown
+    {
+        dock::Item item;
+        ButtonLook look;
+        float x;
+        bool hover, pressed;
+    };
+    std::vector<Shown> shown;
+    const std::vector<dock::Item> items = dock::Items(ui);
+    for (const dock::Item& it : items) {
+        if (!it.docked || shown.size() >= static_cast<size_t>(dock::kSlots))
+            continue;
+        Shown s{ it, LookOf(ui, it), p.x + r + 1 + shown.size() * pitch, false, false };
+        if (it.target >= 0) {
+            ui.watchButtons[it.target] = rect(s.x);
+            s.hover = ui.watchHover == it.target;
+            s.pressed = ui.watchPress == it.target;
+        } else if (it.button->enabled && !it.button->id.empty()) {
+            const int index = static_cast<int>(ui.addonButtons.size());
+            ui.addonButtons.push_back({ 0, rect(s.x), it.addon, it.button->id });
+            s.hover = ui.AddonButtonLit(index);
+            s.pressed = ui.addonPress == index;
+        }
+        shown.push_back(std::move(s));
+    }
+    const bool dotsHover = ui.watchHover == kWatchMore;
+    std::string hover = dotsHover ? "more" : "";
+    for (const Shown& s : shown)
+        if (s.hover)
+            hover = s.item.key;
+    if (hover != ui.dockHover) {
+        ui.dockHover = hover;
+        ui.dockHoverAt = ImGui::GetTime();
+    }
+    const float t = std::clamp(static_cast<float>(ImGui::GetTime() - ui.dockHoverAt) / kDockLiftTime, 0.0f, 1.0f);
+    ui.dockMoving = !hover.empty() && t < 1;
+    const float lift = std::max(0.15f, 1 - (1 - t) * (1 - t));
+
+    if (ui.buttonsEdit) // free slots: where starred ones will go
+        for (int i = dock::Starred(items); i < dock::kSlots; ++i)
+            for (int d = 0; d < 8; ++d) {
+                dl->PathArcTo(ImVec2(p.x + r + 1 + i * pitch, cy), r - 3, d * kPi / 4, d * kPi / 4 + 0.45f, 6);
+                dl->PathStroke(U32(col::Dim, 0.7f), 0, 2.5f);
+            }
+    dl->AddRectFilled(ImVec2(dotsX - r - 13, cy - 17), ImVec2(dotsX - r - 9.5f, cy + 17), U32(col::Track), 2);
+    ButtonLook dots;
+    dots.tint = col::Pale;
+    dots.on = ui.wrist.cards[kCardButtons].open;
+    if (!dotsHover)
+        DrawDockButton(dl, ui, nullptr, dots, ImVec2(dotsX, cy), 0, ui.watchPress == kWatchMore);
+    for (const Shown& s : shown)
+        if (!s.hover)
+            DrawDockButton(dl, ui, &s.item, s.look, ImVec2(s.x, cy), 0, s.pressed);
+    // The one pointed at last, over its neighbors.
+    if (dotsHover) {
+        DrawDockButton(dl, ui, nullptr, dots, ImVec2(dotsX, cy), lift, ui.watchPress == kWatchMore);
+        DrawDockTag(dl, "All buttons", ImVec2(dotsX, cy), lift, p.x, p.x + width);
+    }
+    for (const Shown& s : shown)
+        if (s.hover) {
+            DrawDockButton(dl, ui, &s.item, s.look, ImVec2(s.x, cy), lift, s.pressed);
+            DrawDockTag(dl, s.look.tag, ImVec2(s.x, cy), lift, p.x, p.x + width);
+        }
+    return 2 * r + 4;
+}
+
+// One tile of the Buttons card: the icon big, tilted and cut off by the tile's corner, the name and its live line.
+static void DrawButtonTile(const Ui& ui, ImDrawList* dl, const dock::Item& it, ImVec2 a, ImVec2 b, bool hover, bool pressed, int seed)
+{
+    const ButtonLook l = LookOf(ui, it);
+    const bool edit = ui.buttonsEdit, wide = b.x - a.x > 200, out = edit && !it.starred;
+    const ImVec4 tint = l.faded || out ? Mix(kNight, l.tint, 0.5f) : l.tint;
+    const bool full = l.full && !edit;
+    const ImVec4 fill = full ? Mix(tint, col::Ink, pressed ? 0.25f : hover ? 0.1f : 0.0f) : Mix(kNight, tint, pressed ? 0.4f : hover ? 0.28f : 0.14f);
+    const float radius = 18;
+    const bool shadow = full || hover;
+    if (shadow)
+        dl->AddRectFilled(ImVec2(a.x + 5, a.y + 5), ImVec2(b.x + 5, b.y + 5), U32(col::Accent2), radius);
+    dl->AddRectFilled(a, b, U32(fill), radius);
+
+    dl->PushClipRect(a, b, true);
+    {
+        const bool word = it.button && it.button->icon != "@slimevr";
+        const float s = word ? 78.0f : it.target < 0 ? 62.0f : wide ? 130.0f : 104.0f;
+        ImVec2 c(b.x - s * 0.36f, a.y + s * 0.40f);
+        if (word)
+            c = ImVec2(b.x + (it.button->icon.size() > 1 ? 12 : -6) - 0.5f * g_fonts.bold->CalcTextSizeA(it.button->icon.size() > 2 ? s * 0.72f : s, FLT_MAX, 0.0f, it.button->icon.c_str()).x, a.y + 42);
+        else if (it.target < 0)
+            c = ImVec2(b.x - s * 0.6f - 2, a.y + 32);
+        const ImVec4 front = full ? col::Ink : tint, back = full ? Mix(tint, col::Text, 0.45f) : Mix(kNight, tint, 0.36f);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int first = dl->VtxBuffer.Size;
+            const ImVec2 at(c.x + (pass ? 0 : 7), c.y + (pass ? 0 : 7));
+            DrawButtonIcon(dl, it, l, at, s, pass ? front : back, pass ? fill : back);
+            Transform(dl, first, at, -12.0f * kPi / 180, 1, ImVec2(0, 0));
+        }
+    }
+    dl->PopClipRect();
+    // The clip is square: what it left outside the tile's rounded corners on that side is covered again.
+    auto corner = [&](ImVec2 at, ImVec2 mid, float from, const ImVec4& color) {
+        for (int i = 0; i < 6; ++i) {
+            const float u = from + i * kPi / 12, v = u + kPi / 12;
+            dl->AddTriangleFilled(at, ImVec2(mid.x + std::cos(u) * radius, mid.y + std::sin(u) * radius),
+                ImVec2(mid.x + std::cos(v) * radius, mid.y + std::sin(v) * radius), U32(color));
+        }
+    };
+    const ImDrawListFlags flags = dl->Flags;
+    dl->Flags &= ~ImDrawListFlags_AntiAliasedFill; // (smoothing such thin triangles leaves hairlines; the outline covers the edge)
+    corner(ImVec2(b.x, a.y), ImVec2(b.x - radius, a.y + radius), -kPi * 0.5f, kNight);
+    corner(b, ImVec2(b.x - radius, b.y - radius), 0, shadow ? col::Accent2 : kNight);
+    dl->Flags = flags;
+    InkRect(dl, a, b, radius, U32(hover && !full ? col::Text : tint), hover ? 3.4f : 2.8f, seed);
+
+    if (edit) {
+        DrawStarIcon(dl, ImVec2(a.x + 30, a.y + 32), 18, it.starred ? IM_COL32(255, 194, 77, 255) : U32(col::Dim, 0.45f));
+    } else if (it.target == kWatchMic && !l.muted) { // your voice
+        static constexpr float kBars[11] = { 10, 18, 30, 24, 36, 28, 34, 20, 14, 24, 12 };
+        const float v = std::floor(std::clamp((ui.micLevel + 50.0f) / 35.0f, 0.0f, 1.0f) * 8) / 8;
+        for (int i = 0; i < 11; ++i) {
+            const float h = 6 + kBars[i] * v, x = a.x + 17 + i * 10.0f;
+            dl->AddRectFilled(ImVec2(x, a.y + 34 - h * 0.5f), ImVec2(x + 6, a.y + 34 + h * 0.5f), U32(tint), 3);
+        }
+    } else if (it.target == kWatchVoice && ui.voice.kind == discord::Voice::InCall) { // who's there, talking ones ringed
+        int n = 0;
+        for (const discord::Member& m : ui.voice.members) {
+            if (m.me || n >= 3)
+                continue;
+            const ImVec2 c(a.x + 36 + n * 41.0f, a.y + 34);
+            const ImTextureID tex = m.avatarUrl.empty() ? ImTextureID{} : ThumbTexture("web:" + m.avatarUrl);
+            if (tex) {
+                dl->AddImageRounded(tex, ImVec2(c.x - 16, c.y - 16), ImVec2(c.x + 16, c.y + 16), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 16);
+            } else {
+                static const ImVec4 kTints[3] = { col::Warn, col::Pale, col::Good };
+                dl->AddCircleFilled(c, 16, U32(kTints[n]), 28);
+                const char* end = m.name.c_str() + (m.name.empty() ? 0 : 1);
+                while ((static_cast<unsigned char>(*end) & 0xC0) == 0x80)
+                    ++end; // a whole UTF-8 character
+                const ImVec2 ls = g_fonts.bold->CalcTextSizeA(20, FLT_MAX, 0.0f, m.name.c_str(), end);
+                dl->AddText(g_fonts.bold, 20, ImVec2(c.x - ls.x * 0.5f, CapsY(g_fonts.bold, 20, c.y)), U32(col::Ink), m.name.c_str(), end);
+            }
+            if (m.speaking)
+                dl->AddCircle(c, 18.5f, U32(col::Good), 32, 4);
+            ++n;
+        }
+    }
+    const float room = b.x - a.x - 28;
+    const ImVec4 text = full ? col::Ink : out ? col::Dim : col::Text;
+    dl->AddText(g_fonts.bold, 24, ImVec2(a.x + 15, b.y - 62), U32(text), Ellipsize(g_fonts.bold, 24, l.name, room).c_str());
+    dl->AddText(g_fonts.semibold, 20, ImVec2(a.x + 15, b.y - 35), U32(full ? col::Ink : tint), Ellipsize(g_fonts.semibold, 20, l.info, room).c_str());
+}
+
+// The Buttons card's body: FragmentsVR's own, two or three to a row by how many there are, then the add-ons'.
+// Only what's between `clipTop` and `clipBottom` can be pressed (it scrolls). Returns its height.
+static float DrawButtonsBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, ImVec2 origin, float clipTop, float clipBottom)
+{
+    const float gap = 11, tileH = 120;
+    const std::vector<dock::Item> items = dock::Items(ui);
+    std::vector<dock::Item> own, others;
+    for (const int target : { int(kWatchMic), int(kWatchVoice), int(kWatchAlerts), int(kWatchSound), int(kWatchStats), -1 })
+        for (const dock::Item& it : items)
+            if (it.target == target)
+                (target < 0 ? others : own).push_back(it);
+    const Ui::CardView& view = ui.cards[kCardButtons];
+    float y = p.y;
+    int seed = 40;
+    auto row = [&](const std::vector<dock::Item>& list, size_t from, int columns) {
+        const float w = (width - (columns - 1) * gap) / columns;
+        for (int i = 0; dl && i < columns && from + i < list.size(); ++i) {
+            const ImVec2 a(p.x + i * (w + gap), y), b(a.x + w, y + tileH);
+            const dock::Item& it = list[from + i];
+            ++seed;
+            if (b.y < clipTop || a.y > clipBottom)
+                continue;
+            const int index = static_cast<int>(ui.buttonTiles.size());
+            const bool press = ui.buttonsEdit || it.target >= 0 || (it.button->enabled && !it.button->id.empty());
+            if (press)
+                ui.buttonTiles.push_back({ ImVec4(a.x - origin.x, std::max(a.y, clipTop) - origin.y, b.x - origin.x, std::min(b.y, clipBottom) - origin.y), it.key,
+                    it.addon ? it.addon->fileName : "", it.button ? it.button->id : "", it.target });
+            DrawButtonTile(ui, dl, it, a, b, press && (view.mediaHover[0] == index || view.mediaHover[1] == index), press && view.mediaPress == index, seed);
+        }
+        y += tileH + gap;
+    };
+    for (size_t i = 0; i < own.size();) {
+        const size_t left = own.size() - i;
+        const int columns = left == 1 ? 1 : left == 2 || left == 4 || left == 5 ? 2 : 3;
+        row(own, i, columns);
+        i += columns;
+    }
+    if (!others.empty()) {
+        if (dl)
+            AddSpacedText(dl, g_fonts.semibold, 18, ImVec2(p.x + 2, y + 4), U32(col::Accent), "ADD-ONS", 18 * 0.16f);
+        y += 34;
+        for (size_t i = 0; i < others.size(); i += 3)
+            row(others, i, 3);
+    }
+    return y - gap - p.y + 5; // (5: the last row's shadow)
+}
+
 static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
 {
     const Ui::WatchState& w = ui.watch;
     float y = p.y;
-    // Time, big; the date under it.
-    const float timePx = 84, datePx = 25, ampmPx = 30;
+    // Time, big; at the right the day, the date and the time in VR this session, under each other.
+    const float timePx = 84, datePx = 22, ampmPx = 30;
     // "12:11 PM": the digits big, AM/PM small beside them (like a watch), so a 12-hour clock
     // doesn't crowd the row's right side.
     std::string digits = w.time, ampm;
@@ -979,147 +1387,21 @@ static float DrawWatch(Ui& ui, ImDrawList* dl, ImVec2 p, float width)
     if (!ampm.empty())
         ts.x += ampmGap + ampmW;
     y += ts.y * 0.92f;
-    const ImVec2 ds = g_fonts.regular->CalcTextSizeA(datePx, FLT_MAX, 0.0f, w.date.c_str());
-    if (dl)
-        dl->AddText(g_fonts.regular, datePx, ImVec2(p.x + 3, y), U32(col::Dim), w.date.c_str());
-    const ImVec2 afterDate(p.x + 3 + ds.x, y); // (the time in VR goes here when its tag doesn't fit)
-    y += ds.y * 0.85f;
-    for (ImVec4& b : ui.watchButtons)
-        b = ImVec4(0, 0, 0, 0);
-    {
-        // The performance card's button, at the time row's right end: bars, lit while open.
-        const float r = 27;
-        // (centred on the time's digits, so the date and its IN VR tag run clear under them)
-        const ImVec2 c(p.x + width - r, p.y + timePx * 0.405f); // (the digits' middle: drawn from p.y - 0.14 timePx, about 0.55 timePx down) // (the mic's glow ring stays inside the card)
-        ui.watchButtons[3] = ImVec4(c.x - r, c.y - r, c.x + r, c.y + r);
-        // Add-ons' round buttons (watch.buttons), just left of it: pressing one calls the
-        // add-on's on_button(id). Up to 3, in add-on order.
-        float left = c.x - r; // the left edge of everything on this row's right end
-        // The soundboard button, then mic mute, left of it (mic, soundboard, performance).
-        if (ui.board) {
-            const ImVec2 bc(left - 12 - r, c.y);
-            left = bc.x - r;
-            ui.watchButtons[kWatchSound] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
-            if (dl) {
-                const bool open = ui.wrist.cards[kCardSound].open, hover = ui.watchHover == kWatchSound, pressed = ui.watchPress == kWatchSound;
-                const ImVec4 tint = open ? col::Good : col::Text;
-                DrawRoundButton(dl, bc, r, tint, open, hover, pressed);
-                DrawSoundboardIcon(dl, bc, 28, tint);
-            }
-        }
-        if (ui.micAvailable) {
-            const ImVec2 bc(left - 12 - r, c.y);
-            left = bc.x - r;
-            ui.watchButtons[kWatchMic] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
-            if (dl) {
-                const bool hover = ui.watchHover == kWatchMic, pressed = ui.watchPress == kWatchMic;
-                if (ui.micMuted) { // solid coral, ink mic with a slash
-                    dl->AddCircleFilled(bc, r, U32(col::Warn, pressed ? 0.75f : 1.0f), 40);
-                    if (hover)
-                        dl->AddCircle(bc, r - 1.5f, U32(col::Good), 40, 3.5f);
-                    DrawMicIcon(dl, bc, 28, U32(col::Ink), true, U32(col::Warn));
-                } else { // live: lime, with a ring that swells with your voice
-                    const float v = std::clamp((ui.micLevel + 50.0f) / 35.0f, 0.0f, 1.0f);
-                    const float glow = std::floor(v * 8) / 8; // in steps, so it redraws only when it changes
-                    if (glow > 0) {
-                        dl->AddCircle(bc, r + 3 + 5 * glow, U32(col::Good, 0.15f + 0.3f * glow), 40, 3 + 4 * glow);
-                        dl->AddCircleFilled(bc, r, U32(col::Good, 0.12f * glow), 40);
-                    }
-                    DrawRoundButton(dl, bc, r, col::Good, false, hover, pressed);
-                    DrawMicIcon(dl, bc, 28, U32(col::Good), false, 0);
-                }
-            }
-        }
-        if (ui.alerts) { // notifications: a bell (lit while the list is open), a pink dot while any are new
-            const ImVec2 bc(left - 12 - r, c.y);
-            left = bc.x - r;
-            ui.watchButtons[kWatchAlerts] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
-            if (dl) {
-                const bool open = ui.wrist.cards[kCardAlerts].open, hover = ui.watchHover == kWatchAlerts, pressed = ui.watchPress == kWatchAlerts;
-                const ImVec4 tint = open ? col::Good : col::Text;
-                DrawRoundButton(dl, bc, r, tint, open, hover, pressed);
-                DrawBellIcon(dl, bc, 28, U32(tint));
-                if (ui.alerts->Unread() > 0) {
-                    const ImVec2 dot(bc.x + r * 0.62f, bc.y - r * 0.62f);
-                    dl->AddCircleFilled(dot, 8.5f, U32(kCardFill), 20);
-                    dl->AddCircleFilled(dot, 6.5f, U32(col::Accent), 20);
-                }
-            }
-        }
-        // Discord voice: a headset (lime while someone talks); muted, a crossed-out mic,
-        // and deafened, a crossed-out headset, both coral. Not with the list in view: its
-        // chip does this (2026-12-10, user).
-        if (ui.discord && ui.voice.kind == discord::Voice::InCall && !ui.voiceInView) {
-            const ImVec2 bc(left - 12 - r, c.y);
-            left = bc.x - r;
-            ui.watchButtons[kWatchVoice] = ImVec4(bc.x - r, bc.y - r, bc.x + r, bc.y + r);
-            if (dl) {
-                bool talking = false;
-                for (const discord::Member& m : ui.voice.members)
-                    talking |= m.speaking;
-                const bool open = ui.wrist.cards[kCardVoice].open, hover = ui.watchHover == kWatchVoice, pressed = ui.watchPress == kWatchVoice;
-                const bool deaf = ui.voice.Deafened(), muted = ui.voice.Muted();
-                const ImVec4 tint = muted ? col::Warn : talking || open ? col::Good : col::Text;
-                if (talking)
-                    dl->AddCircle(bc, r + 5, U32(col::Good, 0.45f), 40, 4.0f);
-                DrawRoundButton(dl, bc, r, tint, open, hover, pressed);
-                if (muted && !deaf)
-                    DrawMicIcon(dl, bc, 28, U32(tint), true, U32(kCardFill));
-                else
-                    DrawHeadsetIcon(dl, bc, 28, U32(tint), deaf, U32(kCardFill));
-            }
-        }
-        if (ui.addons) {
-            int slot = 0;
-            for (const auto& a : ui.addons->List()) {
-                if (!a->enabled)
-                    continue;
-                for (const addons::WatchButton& b : a->buttons) {
-                    if (slot >= 3 || left - 12 - 2 * r < p.x + ts.x + 12) // no more room beside the time
-                        break;
-                    const ImVec2 bc(left - 12 - r, c.y);
-                    left = bc.x - r;
-                    ++slot;
-                    if (!dl)
-                        continue;
-                    int index = -1;
-                    if (b.enabled && !b.id.empty()) {
-                        index = static_cast<int>(ui.addonButtons.size());
-                        ui.addonButtons.push_back({ 0, ImVec4(bc.x - r - kHudX, bc.y - r, bc.x + r - kHudX, bc.y + r), a.get(), b.id });
-                    }
-                    const bool hover = index >= 0 && ui.AddonButtonLit(index), pressed = index >= 0 && ui.addonPress == index;
-                    const bool gray = b.dim || !b.enabled;
-                    const ImVec4 tint = gray ? col::Dim : b.color ? HudColor(b.color) : b.active ? col::Good : col::Text;
-                    const float fade = gray ? 0.55f : 1.0f;
-                    DrawRoundButton(dl, bc, r, tint, b.active, hover, pressed, fade);
-                    if (b.icon == "@slimevr") {
-                        DrawSlimeIcon(dl, bc, 2 * r - 20, U32(tint, fade));
-                        continue;
-                    }
-                    const float ip = b.icon.size() > 2 ? 20.0f : 28.0f;
-                    const ImVec2 is = g_fonts.bold->CalcTextSizeA(ip, FLT_MAX, 0.0f, b.icon.c_str());
-                    dl->AddText(g_fonts.bold, ip, ImVec2(bc.x - is.x * 0.5f, bc.y - is.y * 0.5f), U32(tint, fade), b.icon.c_str());
-                }
-            }
-        }
-        // Time in VR this session, after the date: "29/11/2026 Sunday  ·  IN VR 2h 14m".
-        if (dl && !w.session.empty()) {
-            const std::string s = "  \xC2\xB7  IN VR " + w.session;
-            if (afterDate.x + g_fonts.semibold->CalcTextSizeA(datePx, FLT_MAX, 0.0f, s.c_str()).x < p.x + width) // (the date row is under the buttons)
-                dl->AddText(g_fonts.semibold, datePx, afterDate, U32(col::Warn), s.c_str());
-        }
-        if (dl) {
-            const bool open = ui.wrist.cards[kCardStats].open, hover = ui.watchHover == 3, pressed = ui.watchPress == 3;
-            const ImVec4 tint = open ? col::Good : col::Text;
-            DrawRoundButton(dl, c, r, tint, open, hover, pressed);
-            const float bw = 5, gap = 4, base = c.y + 9;
-            const float heights[3] = { 8, 18, 12 };
-            for (int i = 0; i < 3; ++i) {
-                const float x0 = c.x - (3 * bw + 2 * gap) * 0.5f + i * (bw + gap);
-                dl->AddRectFilled(ImVec2(x0, base - heights[i]), ImVec2(x0 + bw, base), U32(tint), 1.5f);
-            }
+    if (dl) {
+        const size_t cut = w.date.find('\n'); // "29/11/2026\nSunday"
+        const std::string lines[3] = { cut == std::string::npos ? "" : w.date.substr(cut + 1), w.date.substr(0, cut), w.session.empty() ? "" : "IN VR " + w.session };
+        float ly = p.y - 5;
+        for (int i = 0; i < 3; ++i) {
+            ImFont* font = i == 2 ? g_fonts.semibold : g_fonts.regular;
+            const std::string line = Ellipsize(font, datePx, lines[i], width - ts.x - 20);
+            dl->AddText(font, datePx, ImVec2(p.x + width - font->CalcTextSizeA(datePx, FLT_MAX, 0.0f, line.c_str()).x, ly), U32(i == 2 ? col::Warn : col::Dim), line.c_str());
+            ly += 25;
         }
     }
+    for (ImVec4& b : ui.watchButtons)
+        b = ImVec4(0, 0, 0, 0);
+    y += 15;
+    y += DrawDock(ui, dl, ImVec2(p.x, y), width);
 
     // What's playing (see DrawMediaBlock).
     if (ui.wrist.media && w.media.available) {
@@ -1222,7 +1504,7 @@ void DrawHudWindow(Ui& ui)
     if (watch) {
         const float innerY = 20; // tighter top and bottom than the sides
         const float h = DrawWatch(ui, nullptr, ImVec2(0, 0), contentW);
-        const float top = kHudAnchorY - h * 0.5f - innerY;
+        const float top = std::max(4.0f, kHudAnchorY - h * 0.5f - innerY); // (never off the texture)
         DrawHudCard(dl, ImVec2(kHudX + pad, top), ImVec2(kHudX + W - pad, top + h + 2 * innerY), ui);
         ui.hudCards[0] = ImVec4(pad, top, W - pad, top + h + 2 * innerY);
         DrawWatch(ui, dl, ImVec2(kHudX + pad + inner, top + innerY), contentW);
@@ -1448,6 +1730,8 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         title = "NOTIFICATIONS";
     if (kind == kCardVoice)
         title = "VOICE";
+    if (kind == kCardButtons)
+        title = ui.buttonsEdit ? "FAVORITES" : "BUTTONS";
     if (IsAddonCard(kind)) {
         const addons::Panel* panel = ui.addons ? ui.addons->PanelAt(kind - kCardAddon).panel : nullptr;
         title = panel ? panel->title : "";
@@ -1459,7 +1743,7 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
     const float cy = p.y + r - 4;
     for (int i = 0; i < 2; ++i) {
         const ImVec2 c(p.x + width - r - (1 - i) * (2 * r + gap), cy); // [0] pop/attach, [1] close (rightmost)
-        if (i == 0 && (kind == kCardMedia || IsFreeCard(kind))) { // Now playing and Files only float
+        if (i == 0 && (kind == kCardMedia || kind == kCardButtons || IsFreeCard(kind))) { // Now playing and Files only float, Buttons never does
             view.buttons[0] = ImVec4(0, 0, 0, 0);
             continue;
         }
@@ -1511,6 +1795,27 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
             dl->PushClipRect(ImVec2(x, cy - 30), ImVec2(p.x + width - 2 * (2 * r + gap), cy + 30), true);
             dl->AddText(g_fonts.bold, 29, ImVec2(x, cy - 29 * 0.64f), U32(col::Text), what.c_str());
             dl->PopClipRect();
+        }
+        if (kind == kCardButtons) { // Favorites / Done, beside the x; while picking, how many
+            const bool edit = ui.buttonsEdit, hover = view.mediaHover[0] == 0 || view.mediaHover[1] == 0, pressed = view.mediaPress == 0;
+            const char* label = edit ? "Done" : "Favorites";
+            const float px = 21, tw = g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, label).x, icon = edit ? 0.0f : 26.0f;
+            const ImVec2 b(p.x + width - 2 * r - 12, cy + 19), a(b.x - tw - icon - 34, cy - 19);
+            if (edit)
+                dl->AddRectFilled(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x + 4, b.y + 4), U32(col::Accent), 19);
+            dl->AddRectFilled(a, b, edit ? U32(col::Good, pressed ? 0.8f : 1.0f) : U32(col::Text, pressed ? 0.3f : hover ? 0.18f : 0.06f), 19);
+            dl->AddRect(a, b, U32(hover ? col::Text : edit ? col::Good : col::Pale), 19, 0, hover ? 3.0f : 2.2f);
+            if (!edit)
+                DrawStarIcon(dl, ImVec2(a.x + 26, cy), 11, IM_COL32(255, 194, 77, 255));
+            dl->AddText(g_fonts.semibold, px, ImVec2(a.x + 17 + icon, CapsY(g_fonts.semibold, px, cy)), U32(edit ? col::Ink : col::Text), label);
+            ui.buttonTiles.push_back({ ImVec4(a.x - origin.x, a.y - origin.y, b.x - origin.x, b.y - origin.y) }); // (the first: the header draws before the tiles)
+            if (edit) {
+                const int n = dock::Starred(dock::Items(ui));
+                const bool over = n >= dock::kSlots && media::SteadyNow() - ui.buttonsFullAt < 2.5; // (tried one more)
+                const std::string what = over ? "Take one off first" : std::to_string(n) + " of " + std::to_string(dock::kSlots);
+                const float x = p.x + SpacedTextWidth(g_fonts.semibold, labelPx, title, labelPx * 0.16f) + 18, size = over ? 23.0f : 27.0f;
+                dl->AddText(g_fonts.bold, size, ImVec2(x, CapsY(g_fonts.bold, size, cy)), U32(over ? col::Warn : col::Text), what.c_str());
+            }
         }
         if (kind == kCardPhoto && ui.photoView.list.size() > 1) { // "3 of 12"
             char of[32];
@@ -3510,7 +3815,7 @@ void DrawCardWindow(Ui& ui, int kind)
     const ImVec2 origin(kCardX[kind], kCardY[kind]);
     ImGui::SetNextWindowPos(origin);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(CardW(kind)), static_cast<float>(CardH(kind))));
-    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardPhoto ? "##card_photo" : kind == kCardAlerts ? "##card_alerts" : kind == kCardVoice ? "##card_voice" : kind == kCardTalk ? "##card_talk" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
+    ImGui::Begin(kind == kCardStats ? "##card_stats" : kind == kCardMedia ? "##card_media" : kind == kCardSound ? "##card_sound" : kind == kCardFiles ? "##card_files" : kind == kCardKeyboard ? "##card_keys" : kind == kCardPhoto ? "##card_photo" : kind == kCardAlerts ? "##card_alerts" : kind == kCardVoice ? "##card_voice" : kind == kCardTalk ? "##card_talk" : kind == kCardButtons ? "##card_buttons" : kind == kCardAddon ? "##card_addon" : kind == kCardAddon + 1 ? "##card_addon2" : "##card_addon3", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -3520,11 +3825,14 @@ void DrawCardWindow(Ui& ui, int kind)
     const addons::Host::SlotPanel slotPanel = IsAddonCard(kind) && ui.addons ? ui.addons->PanelAt(kind - kCardAddon) : addons::Host::SlotPanel{};
     addons::Addon* addon = slotPanel.addon;
     const int slot = IsAddonCard(kind) ? kind - kCardAddon : 0;
+    ImVec2 clip(-FLT_MAX, FLT_MAX); // the part of the body that shows, top and bottom (the Buttons card, scrolled)
     auto body = [&](ImDrawList* d, ImVec2 at) {
         if (kind == kCardStats)
             return DrawStats(ui, d, at, contentW);
         if (kind == kCardSound)
             return DrawSoundBody(ui, d, at, contentW, view, origin);
+        if (kind == kCardButtons)
+            return DrawButtonsBody(ui, d, at, contentW, origin, clip.x, clip.y);
         if (kind == kCardFiles) // fills the card (header: 2r + 10 = 44)
             return DrawFilesBody(ui, d, at, contentW, H - 2 * pad - 2 * inner - 44.0f, view, origin);
         if (kind == kCardVoice) // fills the card (header: 44, like Files)
@@ -3569,11 +3877,13 @@ void DrawCardWindow(Ui& ui, int kind)
     float bodyH = body(nullptr, ImVec2(0, 0)), scroll = 0;
     if (kind == kCardMedia) // (measured at 0,0: not where its buttons are)
         std::fill(std::begin(view.media), std::end(view.media), ImVec4(0, 0, 0, 0));
-    if (IsAddonCard(kind)) {
-        const float room = H - pad - 2 * inner - headH;
-        ui.addonScrollMax[slot] = std::max(0.0f, bodyH - room);
-        ui.addonScroll[slot] = std::clamp(ui.addonScroll[slot], 0.0f, ui.addonScrollMax[slot]);
-        scroll = ui.addonScroll[slot];
+    float* const scrolled = IsAddonCard(kind) ? &ui.addonScroll[slot] : kind == kCardButtons ? &ui.buttonsScroll : nullptr;
+    float& scrollMax = kind == kCardButtons ? ui.buttonsScrollMax : ui.addonScrollMax[slot];
+    if (scrolled) {
+        const float room = H - pad - 2 * inner - headH - (kind == kCardButtons ? 4.0f : 0.0f);
+        scrollMax = std::max(0.0f, bodyH - room);
+        *scrolled = std::clamp(*scrolled, 0.0f, scrollMax);
+        scroll = *scrolled;
         bodyH = std::min(bodyH, room);
     }
     const float h = headH + bodyH;
@@ -3643,14 +3953,15 @@ void DrawCardWindow(Ui& ui, int kind)
     else
         view.buttons[0] = view.buttons[1] = ImVec4(0, 0, 0, 0);
     const ImVec2 bodyAt(origin.x + pad + inner, top + inner + headH);
-    if (IsAddonCard(kind) && ui.addonScrollMax[slot] > 0) {
-        dl->PushClipRect(bodyAt, ImVec2(bodyAt.x + contentW, bodyAt.y + bodyH), true);
+    if (scrolled && scrollMax > 0) {
+        clip = ImVec2(bodyAt.y, bodyAt.y + bodyH);
+        dl->PushClipRect(ImVec2(bodyAt.x - 3, bodyAt.y), ImVec2(bodyAt.x + contentW + 6, bodyAt.y + bodyH), true);
         body(dl, ImVec2(bodyAt.x, bodyAt.y - scroll));
         dl->PopClipRect();
         // A thin scroll bar down the card's right edge.
-        const float trackX = origin.x + W - pad - 11, full = bodyH + ui.addonScrollMax[slot];
+        const float trackX = origin.x + W - pad - 11, full = bodyH + scrollMax;
         const float thumb = std::max(24.0f, bodyH * bodyH / full);
-        const float thumbY = bodyAt.y + (bodyH - thumb) * (scroll / ui.addonScrollMax[slot]);
+        const float thumbY = bodyAt.y + (bodyH - thumb) * (scroll / scrollMax);
         dl->AddRectFilled(ImVec2(trackX - 2, bodyAt.y), ImVec2(trackX + 2, bodyAt.y + bodyH), U32(col::Text, 0.08f), 2.0f);
         dl->AddRectFilled(ImVec2(trackX - 3, thumbY), ImVec2(trackX + 3, thumbY + thumb), U32(col::Accent, 0.8f), 3.0f);
     } else {

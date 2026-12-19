@@ -20,7 +20,7 @@ namespace net {
 
 // GET a URL. The body goes to `sink` in pieces; `total` is the Content-Length when the server says (else 0).
 bool HttpGet(const std::string& url, const std::function<bool(const char*, size_t, uint64_t total)>& sink, std::string& error,
-    const wchar_t* agent, const wchar_t* headers)
+    const wchar_t* agent, const wchar_t* headers, bool local)
 {
     std::wstring wurl = text::Wide(url);
     URL_COMPONENTS uc{ sizeof uc };
@@ -33,12 +33,18 @@ bool HttpGet(const std::string& url, const std::function<bool(const char*, size_
         error = "Bad address";
         return false;
     }
-    HINTERNET ses = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    HINTERNET ses = WinHttpOpen(agent, local ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
     if (!ses) {
         error = "Could not start the connection";
         return false;
     }
-    WinHttpSetTimeouts(ses, 10000, 10000, 20000, 30000);
+    if (local) {
+        WinHttpSetTimeouts(ses, 2000, 2000, 2000, 3000);
+        DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(ses, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never);
+    } else {
+        WinHttpSetTimeouts(ses, 10000, 10000, 20000, 30000);
+    }
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                              uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;

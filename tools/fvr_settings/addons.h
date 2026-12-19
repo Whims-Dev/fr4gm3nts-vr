@@ -18,6 +18,7 @@
 struct lua_State;
 namespace stems { class Player; }
 class AppVolume;
+class OscCopy;
 
 namespace addons {
 
@@ -44,19 +45,22 @@ struct HudLine
     }
 };
 
-// A round button an add-on puts on the watch, next to the performance button (watch.buttons).
+// A button an add-on puts on the watch (watch.buttons; dock.h).
 struct WatchButton
 {
     std::string id;     // passed to the add-on's on_button(id) when pressed
-    std::string icon;   // up to 3 characters, drawn inside the circle
+    std::string icon;   // up to 3 characters, drawn on the button
     uint32_t color = 0; // 0xRRGGBB, 0 = default
     bool dim = false;   // grayed out (still pressable)
     bool active = false; // lit up
     bool enabled = true; // false: grayed out and not pressable
+    std::string name;    // on the Buttons card and when pointed at ("" = the add-on's name)
+    std::string info;    // the live line under it on the Buttons card
 
     bool operator==(const WatchButton& o) const
     {
-        return id == o.id && icon == o.icon && color == o.color && dim == o.dim && active == o.active && enabled == o.enabled;
+        return id == o.id && icon == o.icon && color == o.color && dim == o.dim && active == o.active && enabled == o.enabled && name == o.name &&
+               info == o.info;
     }
 };
 
@@ -168,7 +172,7 @@ struct Addon
     bool enabled = true;
     std::string error;                      // last error; the add-on is paused until it reloads
     std::vector<HudLine> hud;
-    std::vector<WatchButton> buttons;       // round buttons beside the performance button
+    std::vector<WatchButton> buttons;       // its watch buttons
     // Its panels (panel.show): cards above the watch, or popped out into the room. Each open
     // one has one of the host's kPanelSlots slots (its own card, position and scroll).
     std::vector<Panel> panels;
@@ -339,6 +343,8 @@ private:
     double m_lastUpdate = 0;
     std::shared_ptr<AppVolume> m_appVolume; // fvr.duck_app (made when first needed)
     AppVolume& Apps();
+    std::shared_ptr<OscCopy> m_oscCopy;     // osc.copy (made when first needed)
+    void TakeOscCopy();
     std::vector<NotifyPost> m_posts; // notify.post, until TakePosts
     uint64_t m_eventSeq = 0;
 };

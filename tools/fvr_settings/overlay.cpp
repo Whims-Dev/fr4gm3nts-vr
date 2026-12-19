@@ -1,6 +1,7 @@
 // SteamVR mode: the dashboard tab, the wrist display and card overlays, pointers and input (RunOverlay).
 
 #include "panel.h"
+#include "dock.h"
 #include "thumbs.h"
 #include "notify.h"
 #include "photo.h"
@@ -57,7 +58,7 @@ static void FormatClock(std::string* time, std::string* date)
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, d, 64, nullptr);
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"dddd", day, 32, nullptr);
     *time = Utf8(t);
-    *date = Utf8(d) + " " + Utf8(day);
+    *date = Utf8(d) + "\n" + Utf8(day);
 }
 
 // How far ahead the frame being made now will be on screen (the usual OpenVR estimate:
@@ -651,7 +652,7 @@ int RunOverlay()
     } cardRt[kCardCount];
     for (int k = 0; k < kCardCount; ++k) {
         cardRt[k].texture.Create(device.Get(), CardW(k), CardH(k));
-        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : k == kCardPopup ? "FragmentsVR notification" : k == kCardAlerts ? "FragmentsVR notifications" : k == kCardVoice ? "FragmentsVR voice" : k == kCardTalk ? "FragmentsVR talking" : "FragmentsVR people", &cardRt[k].overlay);
+        vr::VROverlay()->CreateOverlay(kCardKeys[k], k == kCardStats ? "FragmentsVR performance" : k == kCardMedia ? "FragmentsVR now playing" : k == kCardSound ? "FragmentsVR soundboard" : k == kCardFiles ? "FragmentsVR files" : k == kCardKeyboard ? "FragmentsVR keyboard" : k == kCardPhoto ? "FragmentsVR photo" : k == kCardPopup ? "FragmentsVR notification" : k == kCardAlerts ? "FragmentsVR notifications" : k == kCardVoice ? "FragmentsVR voice" : k == kCardTalk ? "FragmentsVR talking" : k == kCardButtons ? "FragmentsVR buttons" : "FragmentsVR people", &cardRt[k].overlay);
     }
     perf::Probe probe;
     perf::GpuLog gpuLog;
@@ -1099,13 +1100,14 @@ int RunOverlay()
             if (!ec && t != wristFileTime) {
                 wristFileTime = t;
                 const bool preview = ui.wrist.preview;
-                const WristSettings::Card filesCard = ui.wrist.cards[kCardFiles], keysCard = ui.wrist.cards[kCardKeyboard], photoCard = ui.wrist.cards[kCardPhoto], popupCard = ui.wrist.cards[kCardPopup], alertsCard = ui.wrist.cards[kCardAlerts]; // (not from the file: open while in use)
+                const WristSettings::Card filesCard = ui.wrist.cards[kCardFiles], keysCard = ui.wrist.cards[kCardKeyboard], photoCard = ui.wrist.cards[kCardPhoto], popupCard = ui.wrist.cards[kCardPopup], alertsCard = ui.wrist.cards[kCardAlerts], buttonsCard = ui.wrist.cards[kCardButtons]; // (not from the file: open while in use)
                 ui.wrist = LoadWrist(addonHost.Folder());
                 ui.wrist.cards[kCardFiles] = filesCard;
                 ui.wrist.cards[kCardKeyboard] = keysCard;
                 ui.wrist.cards[kCardPhoto] = photoCard;
                 ui.wrist.cards[kCardPopup] = popupCard;
                 ui.wrist.cards[kCardAlerts] = alertsCard;
+                ui.wrist.cards[kCardButtons] = buttonsCard;
                 ui.wrist.preview = preview;
                 ++ui.wristVersion;
             }
@@ -1810,7 +1812,7 @@ int RunOverlay()
                     t.range = kFloatRange;
                 } else {
                     t.on = valid(wearer) && hudAlpha > 0.5f && cardRt[k].placedTop >= 0;
-                    t.world = Mul(H, StatsOverlayTransform(ui.wrist, cardRt[k].placedTop));
+                    t.world = Mul(H, CardOverlayTransform(ui.wrist, k, cardRt[k].placedTop));
                     t.widthM = ui.wrist.size / 100.0f * kStatsWidth / kHudWidth;
                     t.range = kPointerRange;
                     t.onlyHand = 1 - wearHand;
@@ -1944,6 +1946,9 @@ int RunOverlay()
                             mhover = b;
                     for (int b = 0; on && hover < 0 && k == kCardFiles && b < static_cast<int>(ui.files.targets.size()); ++b)
                         if (inButton(ui.files.targets[b].rect, u, v, 2))
+                            mhover = b;
+                    for (int b = 0; on && hover < 0 && k == kCardButtons && b < static_cast<int>(ui.buttonTiles.size()); ++b)
+                        if (inButton(ui.buttonTiles[b].rect, u, v, 2))
                             mhover = b;
                     if (on && hover < 0 && k == kCardKeyboard) {
                         // Keys are small: the one you're on stays until you're well onto another
@@ -2316,6 +2321,55 @@ int RunOverlay()
                 ++cardRt[kCardMedia].version;
             };
 
+            // One of FragmentsVR's own watch buttons, pressed on the watch or on the Buttons card.
+            auto pressWatchButton = [&](int button) {
+                if (button == kWatchStats) {
+                    Log("watch: pressed performance");
+                    openCard(kCardStats, !ui.wrist.cards[kCardStats].open);
+                } else if (button == kWatchMic) {
+                    if (SettingRow* r = FindSetting(link, "micMuted")) {
+                        r->value = ui.micMuted ? 0.0f : 1.0f;
+                        link.Set(*r);
+                        ui.micMuted = !ui.micMuted;
+                        Log("watch: mic %s", ui.micMuted ? "muted" : "live");
+                    }
+                } else if (button == kWatchAlerts) {
+                    Log("watch: pressed notifications");
+                    if (ui.wrist.cards[kCardAlerts].open)
+                        openCard(kCardAlerts, false);
+                    else
+                        ui.alertsWanted = true;
+                } else if (button == kWatchVoice) {
+                    Log("watch: pressed voice");
+                    if (ui.wrist.cards[kCardVoice].open) {
+                        openCard(kCardVoice, false);
+                        voiceByLook = false;
+                    } else {
+                        voiceByLook = false;
+                        voiceHeadLocked = false; // (in front of you, in the room)
+                        placeInFront(kCardVoice, 0.0f);
+                        openCard(kCardVoice, true);
+                    }
+                } else if (button == kWatchSound) {
+                    Log("watch: pressed soundboard");
+                    openCard(kCardSound, !ui.wrist.cards[kCardSound].open);
+                } else if (button == kWatchMore) {
+                    Log("watch: pressed buttons");
+                    openCard(kCardButtons, !ui.wrist.cards[kCardButtons].open);
+                } else if (button == kWatchMediaCard) {
+                    Log("watch: pressed now playing card");
+                    WristSettings::Card& c = ui.wrist.cards[kCardMedia];
+                    if (c.open) {
+                        openCard(kCardMedia, false);
+                    } else {
+                        if (c.floating)
+                            placeInFront(kCardMedia, 0.0f); // in front of you, for reading the lyrics
+                        openCard(kCardMedia, true);
+                    }
+                }
+                ++watchVersion;
+            };
+
             for (int h = 0; h < 2; ++h) { // what each hand is on, on the keyboard, frame by frame
                 if (trigger[h] > 0.15f) // (the squeeze has started: from here the laser may dip)
                     continue;
@@ -2650,55 +2704,41 @@ int RunOverlay()
                     ui.cards[kCardAlerts].mediaPress = t;
                     cardPressedAt = now;
                     ++cardRt[kCardAlerts].version;
+                } else if (handMedia[h] >= 0 && i == 1 + kCardButtons) { // a tile, or the Favorites / Done pill
+                    const Ui::ButtonTile t = ui.buttonTiles[handMedia[h]];
+                    if (t.key.empty()) {
+                        ui.buttonsEdit = !ui.buttonsEdit;
+                        Log("watch: picking favorites %s", ui.buttonsEdit ? "on" : "off");
+                    } else if (ui.buttonsEdit) {
+                        const bool done = dock::Toggle(ui.wrist, dock::Items(ui), t.key);
+                        Log("watch: favorite %s%s", t.key.c_str(), done ? "" : ": no room");
+                        if (done)
+                            saveWrist();
+                        else
+                            ui.buttonsFullAt = media::SteadyNow();
+                    } else if (t.target >= 0) {
+                        pressWatchButton(t.target);
+                    } else {
+                        Log("watch: pressed %s's \"%s\"", t.addonFile.c_str(), t.id.c_str());
+                        for (const auto& a : addonHost.List())
+                            if (a->fileName == t.addonFile && a->enabled)
+                                addonHost.PressButton(*a, t.id);
+                        redrawPanels();
+                    }
+                    ui.cards[kCardButtons].mediaPress = handMedia[h];
+                    cardPressedAt = now;
+                    ++cardRt[kCardButtons].version;
+                    ++watchVersion;
                 } else if (handMedia[h] >= 0) { // on the Now playing card
                     Ui::CardView& view = ui.cards[kCardMedia];
                     pressMedia(handMedia[h], view.media[kWatchSeek], hit[h].u);
                     view.mediaPress = handMedia[h];
                     cardPressedAt = now;
                 } else if (i == 0) {
-                    if (button == 3) {
-                        Log("watch: pressed performance");
-                        openCard(kCardStats, !ui.wrist.cards[kCardStats].open);
-                    } else if (button == kWatchMic) {
-                        if (SettingRow* r = FindSetting(link, "micMuted")) {
-                            r->value = ui.micMuted ? 0.0f : 1.0f;
-                            link.Set(*r);
-                            ui.micMuted = !ui.micMuted;
-                            Log("watch: mic %s", ui.micMuted ? "muted" : "live");
-                        }
-                    } else if (button == kWatchAlerts) {
-                        Log("watch: pressed notifications");
-                        if (ui.wrist.cards[kCardAlerts].open)
-                            openCard(kCardAlerts, false);
-                        else
-                            ui.alertsWanted = true;
-                    } else if (button == kWatchVoice) {
-                        Log("watch: pressed voice");
-                        if (ui.wrist.cards[kCardVoice].open) {
-                            openCard(kCardVoice, false);
-                            voiceByLook = false;
-                        } else {
-                            voiceByLook = false;
-                            voiceHeadLocked = false; // (in front of you, in the room)
-                            placeInFront(kCardVoice, 0.0f);
-                            openCard(kCardVoice, true);
-                        }
-                    } else if (button == kWatchSound) {
-                        Log("watch: pressed soundboard");
-                        openCard(kCardSound, !ui.wrist.cards[kCardSound].open);
-                    } else if (button == kWatchMediaCard) {
-                        Log("watch: pressed now playing card");
-                        WristSettings::Card& c = ui.wrist.cards[kCardMedia];
-                        if (c.open) {
-                            openCard(kCardMedia, false);
-                        } else {
-                            if (c.floating)
-                                placeInFront(kCardMedia, 0.0f); // in front of you, for reading the lyrics
-                            openCard(kCardMedia, true);
-                        }
-                    } else {
+                    if (button < kWatchStats || button == kWatchSeek)
                         pressMedia(button, ui.watchButtons[kWatchSeek], hit[h].u);
-                    }
+                    else
+                        pressWatchButton(button);
                     ui.watchPress = button;
                     pressedAt = now;
                     ++watchVersion;
@@ -2713,7 +2753,7 @@ int RunOverlay()
                         ++cardRt[k].version;
                         continue;
                     }
-                    Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : k == kCardAlerts ? "notifications" : k == kCardVoice ? "voice" : "add-on",
+                    Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : k == kCardAlerts ? "notifications" : k == kCardVoice ? "voice" : k == kCardButtons ? "buttons" : "add-on",
                         button == 1 ? "closed" : c.floating ? "back on the wrist" : "popped out");
                     if (button == 1) {
                         openCard(k, false);
@@ -2723,7 +2763,7 @@ int RunOverlay()
                         // Floating cards are drawn in the middle of their image, not at its
                         // bottom: move the overlay down by that much so the card stays put.
                         const ImVec4& r = ui.cards[k].rect;
-                        const float shiftM = ((r.y + r.w) * 0.5f - kStatsHeight * 0.5f) * targets[i].widthM / kStatsWidth;
+                        const float shiftM = ((r.y + r.w) * 0.5f - CardH(k) * 0.5f) * targets[i].widthM / kStatsWidth;
                         const vr::HmdMatrix34_t down = { { { 1, 0, 0, 0 }, { 0, 1, 0, -shiftM }, { 0, 0, 1, 0 } } };
                         const vr::HmdMatrix34_t placed = Mul(targets[i].world, down);
                         // It lifts off toward you (5 cm along its face), animated (g_cardPopAt).
@@ -2760,18 +2800,22 @@ int RunOverlay()
                     ++cardRt[k].version;
                 }
 
-            // Pointing at an add-on panel that has more lines than fit: the stick scrolls it
+            // Pointing at an add-on panel or the Buttons card with more on it than fits: the stick scrolls it
             // (and games don't see that stick meanwhile).
             for (int h = 0; h < 2; ++h) {
-                const int card = hit[h].target - 1, slot = card - kCardAddon;
-                if (!IsAddonCard(card) || !ui.wrist.cards[card].open || ui.addonScrollMax[slot] <= 0 || cardRt[card].holder == h || grip[h] > 0.4f)
+                const int card = hit[h].target - 1;
+                if (!IsAddonCard(card) && card != kCardButtons)
+                    continue;
+                float& scroll = card == kCardButtons ? ui.buttonsScroll : ui.addonScroll[card - kCardAddon];
+                const float most = card == kCardButtons ? ui.buttonsScrollMax : ui.addonScrollMax[card - kCardAddon];
+                if (!ui.wrist.cards[card].open || most <= 0 || cardRt[card].holder == h || grip[h] > 0.4f)
                     continue;
                 driver(h ? "hold 1 1" : "hold 0 1");
                 const float s = std::fabs(stickY[h]) > 0.15f ? stickY[h] : 0.0f;
                 if (s != 0.0f) {
-                    const float before = ui.addonScroll[slot];
-                    ui.addonScroll[slot] = std::clamp(ui.addonScroll[slot] - s * 520.0f * dt, 0.0f, ui.addonScrollMax[slot]); // stick up = earlier lines
-                    if (ui.addonScroll[slot] != before)
+                    const float before = scroll;
+                    scroll = std::clamp(scroll - s * 520.0f * dt, 0.0f, most); // stick up = earlier lines
+                    if (scroll != before)
                         ++cardRt[card].version;
                 }
             }
@@ -3065,6 +3109,11 @@ int RunOverlay()
             }
             cardAlpha(rt, 1.0f);
         };
+        if (ui.dockMoving) { // a dock button lifting under the pointer: every frame (drawing it sets this again)
+            ui.dockMoving = false;
+            ++watchVersion;
+            ++watchOnlyBumps;
+        }
         bool inkTick = false;
         if (inkFrame != g_inkFrame) {
             g_inkFrame = inkFrame;
@@ -3104,7 +3153,8 @@ int RunOverlay()
             if (rt.overlay == vr::k_ulOverlayHandleInvalid)
                 continue;
             const bool wanted = (ui.wrist.watch || IsFreeCard(k)) && (c.open || CardClosing(k)) && (c.floating || (hudShown && hudAlpha > 0.05f));
-            if (wanted && k == kCardStats && probe.Update()) {
+            const bool statsTile = k == kCardButtons && !ui.wrist.cards[kCardStats].open; // (its Stats tile shows the frame rate)
+            if (wanted && (k == kCardStats || statsTile) && probe.Update()) {
                 ui.perf = probe.Get();
                 if (const std::string lost = link.Stat("videoLostTotal"); !lost.empty()) {
                     auto count = [&](const char* key) { return std::strtoll(link.Stat(key).c_str(), nullptr, 10); };
@@ -3127,6 +3177,16 @@ int RunOverlay()
             if (k == kCardMedia && rt.watchSeen != watchVersion - watchOnlyBumps) { // Now playing shows what the watch does
                 rt.watchSeen = watchVersion - watchOnlyBumps; // (but not the mic glow or the watch's ink)
                 ++rt.version;
+            }
+            if (k == kCardButtons) {
+                if (!c.open) {
+                    ui.buttonsEdit = false;
+                    ui.buttonsScroll = 0;
+                }
+                if (rt.watchSeen != watchVersion || panelsChanged) { // its tiles show what the watch's buttons do
+                    rt.watchSeen = watchVersion;
+                    ++rt.version;
+                }
             }
             if (inkTick && wanted) {
                 // The ink boil: only cards you can see. Held, riding the headset or flying back: in view.
@@ -3193,7 +3253,7 @@ int RunOverlay()
                     const float widthTo = ui.wrist.size / 100.0f * kStatsWidth / kHudWidth;
                     const float dropM = ui.cards[k].wristDrop * widthTo / kStatsWidth;
                     const vr::HmdMatrix34_t down = { { { 1, 0, 0, 0 }, { 0, 1, 0, -dropM }, { 0, 0, 1, 0 } } };
-                    const vr::HmdMatrix34_t to = Mul(Mul(H, StatsOverlayTransform(ui.wrist, ui.hudCards[0].y)), down);
+                    const vr::HmdMatrix34_t to = Mul(Mul(H, CardOverlayTransform(ui.wrist, k, ui.hudCards[0].y)), down);
                     const float s = static_cast<float>((media::SteadyNow() - g_cardReturnAt[k]) / kReturnTime);
                     // A small pull back first, then quickening into the watch (ease in, back);
                     // it turns to face the way it will sit over the whole flight (smooth).
@@ -3221,7 +3281,7 @@ int RunOverlay()
                         rt.placedFor = ui.wristVersion;
                         rt.placedFloating = false;
                         rt.placedHand = hand;
-                        const vr::HmdMatrix34_t pose = StatsOverlayTransform(ui.wrist, rt.placedTop);
+                        const vr::HmdMatrix34_t pose = CardOverlayTransform(ui.wrist, k, rt.placedTop);
                         vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, ui.wrist.size / 100.0f * kStatsWidth / kHudWidth);
                         vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, hand, &pose);
                         rt.headAs = 0;
@@ -3236,7 +3296,7 @@ int RunOverlay()
                 rt.placedTop = -1;
                 rt.placedHand = vr::k_unTrackedDeviceIndexInvalid;
                 rt.holder = rt.scaler = -1;
-                if (k == kCardStats) {
+                if (k == kCardStats || statsTile) {
                     probe.Reset(); // no history carried across a closed card
                     ui.perf = perf::Stats();
                 }

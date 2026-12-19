@@ -1,6 +1,9 @@
 // --screenshot: renders a page (optionally with demo data) to PNG, for checking the design.
 
 #include "panel.h"
+#include "dock.h"
+
+#include <sstream>
 #include "alerts.h"
 #include "thumbs.h"
 
@@ -257,7 +260,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     // The watch, with fixed sample content (--no-watch: without it; --no-media: nothing playing).
     ui.wrist.watch = !g_shotNoWatch;
     ui.watch.time = std::getenv("FVR_SHOT_CLOCK") ? std::getenv("FVR_SHOT_CLOCK") : "21:55"; // e.g. "12:11 PM"
-    ui.watch.date = "29/11/2026 Sunday";
+    ui.watch.date = "29/11/2026\nSunday";
     ui.watch.session = "2h 14m";
     if (!g_shotNoMedia)
     {
@@ -529,6 +532,27 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (const char* hover = std::getenv("FVR_SHOT_LIST_HOVER"))
             ui.cards[kCardAlerts].mediaHover[1] = std::atoi(hover);
     }
+    // The Buttons card: FVR_SHOT_BUTTONS=1 open, =edit picking favorites; FVR_SHOT_BUTTONS_HOVER=<n>: on its n-th target
+    // (0: the pill); FVR_SHOT_BUTTONS_SCROLL=<px>; FVR_SHOT_BUTTONS_FULL=1: one too many was starred.
+    // FVR_SHOT_UNSTAR=<keys, "stats|mic">: those pressed while picking, in order.
+    ui.wrist.cards[kCardButtons].floating = false;
+    if (const char* keys = std::getenv("FVR_SHOT_UNSTAR")) {
+        std::istringstream list(keys);
+        for (std::string key; std::getline(list, key, '|');)
+            dock::Toggle(ui.wrist, dock::Items(ui), key);
+    }
+    if (const char* b = std::getenv("FVR_SHOT_BUTTONS")) {
+        ui.wrist.cards[kCardButtons].open = true;
+        ui.buttonsEdit = std::string(b) == "edit";
+        ui.perf.valid = true;
+        ui.perf.fps = 87;
+        if (const char* h = std::getenv("FVR_SHOT_BUTTONS_HOVER"))
+            ui.cards[kCardButtons].mediaHover[1] = std::atoi(h);
+        if (const char* at = std::getenv("FVR_SHOT_BUTTONS_SCROLL"))
+            ui.buttonsScroll = static_cast<float>(std::atof(at));
+        if (std::getenv("FVR_SHOT_BUTTONS_FULL"))
+            ui.buttonsFullAt = 1e30;
+    }
     if (g_shotStats) {
         perf::Stats& s = ui.perf;
         s.valid = true;
@@ -702,7 +726,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (!ui.wrist.cards[k].open)
             continue;
         std::filesystem::path cardOut = out;
-        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardPopup ? "_popup.png" : k == kCardAlerts ? "_list.png" : k == kCardVoice ? "_voice.png" : k == kCardTalk ? "_talk.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardPopup ? "_popup.png" : k == kCardAlerts ? "_list.png" : k == kCardVoice ? "_voice.png" : k == kCardTalk ? "_talk.png" : k == kCardButtons ? "_buttons.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
         ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
     }
     link.Stop();

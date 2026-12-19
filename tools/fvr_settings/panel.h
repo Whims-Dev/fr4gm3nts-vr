@@ -105,24 +105,25 @@ constexpr int kPanelSlots = addons::Host::kPanelSlots;
 // kCardSound is the soundboard, kCardFiles the Files card, kCardKeyboard the keyboard, kCardPhoto a
 // photo opened from the Files card's picture grid (added last: wrist.ini keys are card<index>_...).
 enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound = 2 + kPanelSlots, kCardFiles = 3 + kPanelSlots, kCardKeyboard = 4 + kPanelSlots,
-    kCardPhoto = 5 + kPanelSlots, kCardPopup = 6 + kPanelSlots, kCardAlerts = 7 + kPanelSlots, kCardVoice = 8 + kPanelSlots, kCardTalk = 9 + kPanelSlots, kCardCount = 10 + kPanelSlots };
+    kCardPhoto = 5 + kPanelSlots, kCardPopup = 6 + kPanelSlots, kCardAlerts = 7 + kPanelSlots, kCardVoice = 8 + kPanelSlots, kCardTalk = 9 + kPanelSlots, kCardButtons = 10 + kPanelSlots, kCardCount = 11 + kPanelSlots };
 // kCardPopup: a notification popping up in front of you (a chip that opens into a card);
 // kCardAlerts: the notification list (the watch's bell). kCardVoice: the Discord voice channel (discord_voice.h; the
 // watch's headset button, there while you're in a voice channel). kCardTalk: who's talking in Discord, a list down
 // the left of your view (head-locked; Ui::talk), when the "in view" setting is on.
+// kCardButtons: every watch button as a tile (the dots at the end of the watch's dock; dock.h). Only on the wrist.
 // Each card's texture size: all kStatsWidth x kStatsHeight, but the Files card, twice that each way
 // (an Explorer with a side pane and columns; it only floats, never on the wrist).
 // The keyboard is as wide as the Files card and as tall as its keys need.
 // The photo card is as big as the Files card.
 constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : k == kCardPopup ? 1000 : k == kCardAlerts ? 1000 : k == kCardVoice ? 600 : k == kCardTalk ? 400 : kStatsWidth; }
-constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 880 : k == kCardAlerts ? 860 : k == kCardVoice ? 900 : k == kCardTalk ? 600 : kStatsHeight; }
+constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 880 : k == kCardAlerts ? 860 : k == kCardVoice ? 900 : k == kCardTalk ? 600 : k == kCardButtons ? 620 : kStatsHeight; }
 // Cards that only float in front of you (never on the wrist) and show even with the watch off.
 constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts || k == kCardVoice || k == kCardTalk; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
 // The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
-// 5 the Now playing card's button, 6 mic mute, 7 the soundboard card, 8 notifications, 9 Discord voice. The Now playing card uses the
+// 5 the Now playing card's button, 6 mic mute, 7 the soundboard card, 8 notifications, 9 Discord voice, 10 the Buttons card. The Now playing card uses the
 // same numbers for its own.
-enum { kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchVoice = 9, kWatchButtons = 10 };
+enum { kWatchStats = 3, kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchVoice = 9, kWatchMore = 10, kWatchButtons = 11 };
 // The voice card's (CardView::media): your mute and deafen in Discord, and Connect (when Discord isn't signed in).
 // kVoiceClose: its header's x, picked by the eyes (the pointer uses CardView::buttons[1]).
 enum { kVoiceMute = 0, kVoiceDeaf = 1, kVoiceConnect = 2, kVoiceTargets = 3, kVoiceClose = 3 };
@@ -143,10 +144,10 @@ enum { kListTabs = 0, kListClear = 3, kListUnmute = 4, kListPopup = 5, kListHide
 constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make way for the next
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
-constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f, 100.0f, 100.0f };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 20.0f, 20.0f, 20.0f, 20.0f }; // (the pop-up: 880 tall, so it starts at the top)
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f, 100.0f, 100.0f, 100.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 20.0f, 20.0f, 20.0f, 20.0f, 20.0f }; // (the pop-up: 880 tall, so it starts at the top)
 constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
-    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts", "fragmentsvr.voicecard", "fragmentsvr.talking" };
+    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts", "fragmentsvr.voicecard", "fragmentsvr.talking", "fragmentsvr.buttons" };
 constexpr double kTalkGray = 2.0, kTalkFade = 0.6; // the talking list: gray this long after someone stops, then fades out
 constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
@@ -231,6 +232,8 @@ struct WristSettings
         float pose[3][4] = {};
         float width = 0.30f;
     } cards[kCardCount];
+    // The watch's favorite buttons, and those taken off it (keys: dock.h). In neither: not decided yet.
+    std::vector<std::string> starred, unstarred;
     // Placed by grabbing it (see RunOverlay): the full pose relative to the controller,
     // used instead of along/up/side/tilt.
     bool custom = false;
@@ -484,6 +487,21 @@ struct Ui
         std::string id;
     };
     std::vector<AddonButton> addonButtons;
+    // What can be pressed on the Buttons card this frame (card pixels): its Favorites / Done pill (no key), then the
+    // tiles. An add-on's is kept by name: the add-on may be gone by the time it's pressed.
+    struct ButtonTile
+    {
+        ImVec4 rect{};
+        std::string key, addonFile, id;
+        int target = -1; // FragmentsVR's own: its kWatch* number
+    };
+    std::vector<ButtonTile> buttonTiles;
+    bool buttonsEdit = false;     // picking favorites
+    double buttonsFullAt = -100;  // media::SteadyNow() when one too many was starred
+    float buttonsScroll = 0, buttonsScrollMax = 0;
+    std::string dockHover;        // the dock button pointed at, since when (ImGui time), and whether it's still lifting
+    double dockHoverAt = -100;
+    bool dockMoving = false;
     int addonHover[2] = { -1, -1 }; // per hand
     float addonScroll[kPanelSlots] = {};    // each add-on panel's scroll offset, in px (when its lines don't all fit)
     float addonScrollMax[kPanelSlots] = {}; // how far it can scroll (0 = everything fits)
@@ -703,7 +721,7 @@ vr::HmdMatrix34_t Blend(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b, 
 void MirrorPose(float p[3][4]);
 vr::HmdMatrix34_t WristTransform(const WristSettings& w);
 vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w);
-vr::HmdMatrix34_t StatsOverlayTransform(const WristSettings& w, float watchTop);
+vr::HmdMatrix34_t CardOverlayTransform(const WristSettings& w, int card, float watchTop);
 
 // page_watch.cpp
 void DrawWatchPage(Ui& ui, float width);
@@ -720,7 +738,7 @@ void TakeAddonNotifications(addons::Host& host, alerts::Store& store);
 bool CreateDevice(ComPtr<ID3D11Device>* device, ComPtr<ID3D11DeviceContext>* context);
 bool InitVr(vr::EVRApplicationType type, int attempts);
 void LoadLogo(ID3D11Device* device, Ui& ui);
-extern ImTextureID g_iconSoundboard, g_iconControllers, g_iconAddons; // render.cpp: icons drawn from shapes, white, tinted when drawn
+extern ImTextureID g_iconSoundboard, g_iconSoundboardBig, g_iconControllers, g_iconAddons; // render.cpp: icons drawn from shapes, white, tinted when drawn
 // The media card's cover: a texture for `art` in ui.texArt (null clears it).
 void SetMediaArt(ID3D11Device* device, Ui& ui, const std::shared_ptr<const media::Art>& art);
 // A web picture (thumbs.h) as a texture, 0 until it has arrived.

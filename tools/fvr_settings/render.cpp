@@ -51,7 +51,7 @@ static ComPtr<ID3D11ShaderResourceView> MakeTexture(ID3D11Device* device, int w,
 // ---- Icons computed from shapes (signed distances on a 24-unit grid, like the mockups' SVGs),
 // rendered once into small white textures and drawn tinted. Unlike ImDrawList strokes they get
 // round joins, smooth knobs and real cut-outs (the soundboard icon's mask).
-ImTextureID g_iconSoundboard = 0, g_iconControllers = 0, g_iconAddons = 0;
+ImTextureID g_iconSoundboard = 0, g_iconSoundboardBig = 0, g_iconControllers = 0, g_iconAddons = 0;
 
 namespace {
 
@@ -120,7 +120,7 @@ void MakeIcons(ID3D11Device* device)
 {
     // Soundboard: the 2x2 pad grid at 55%, cut out 2.5 units around a speaker and two sound
     // waves drawn over the whole of it (soundboard mockup: mask stroke 5).
-    g_iconSoundboard = MakeIcon(device, 64, [](V2 p, float upp) {
+    auto soundboard = [](V2 p, float upp) {
         const V2 speaker[] = { { 5, 9.4f }, { 8, 9.4f }, { 12.2f, 5.8f }, { 12.2f, 18.2f }, { 8, 14.6f }, { 5, 14.6f } };
         const float dSpeaker = SdPoly(p, speaker, 6);
         const float dWaves = std::min(SdArc(p, { 12.5f, 12 }, 4.1f, -0.785f, 0.785f), SdArc(p, { 12.59f, 12 }, 8.0f, -0.775f, 0.775f));
@@ -133,7 +133,9 @@ void MakeIcons(ID3D11Device* device)
         const float gridA = 0.55f * Cover(grid, upp) * (1.0f - Cover(cut, upp));
         const float front = std::max(Cover(dSpeaker - 0.6f, upp), Cover(dWaves - 1.0f, upp));
         return std::max(front, gridA);
-    });
+    };
+    g_iconSoundboard = MakeIcon(device, 64, soundboard);
+    g_iconSoundboardBig = MakeIcon(device, 128, soundboard); // its tile on the Buttons card
     // Controllers: a Quest-style motion controller (no ring, like the Quest Pro's / Quest 3's),
     // solid: a rounded head with the thumbstick and two buttons cut out, on an angled handle.
     g_iconControllers = MakeIcon(device, 64, [](V2 p, float upp) {
@@ -348,6 +350,7 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
         ui.wheel = 0;
         DrawPanel(link, ui);
     }
+    ui.buttonTiles.clear();
     ui.addonButtons.clear(); // re-recorded as the wrist display and cards draw
     // FVR_DRAWSTATS=1: log what building the wrist display and cards costs (CPU time, vertices, draw calls).
     static const bool drawStats = std::getenv("FVR_DRAWSTATS") != nullptr;

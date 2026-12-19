@@ -8,6 +8,20 @@
                        "sha256":  "cd0081b4802f2f52cf5278163e2d6ffc6bc4b856fb4beedc237c40791fcdc307"
                    },
                    {
+                       "file":  "osc_resend.lua",
+                       "name":  "OSC resend",
+                       "version":  "1.0",
+                       "description":  "An OSC button on the watch: press it when face tracking stops, and your avatar\u0027s parameters are sent to the tracking app again. Can also do it by itself when you switch avatars.",
+                       "sha256":  "42d73a1b7542a686be131c7e6d8de48e845cf962d9a736df73d1de023303defd"
+                   },
+                   {
+                       "file":  "reactive_slashco.lua",
+                       "name":  "ReactiveSlashCo",
+                       "version":  "1.4",
+                       "description":  "Plays your own song in SlashCo, building up as your health drops: drums and bass when you\u0027re Scathed, the other instruments when Hurt, and the vocals when Critical, or when Scathed or worse during the escape. Pick a folder with the song\u0027s stems (Drums, Bass, Other, Vocals) in Settings. Only you hear it. Can also play your own song over a Balkan Boost or Rascal Rage.",
+                       "sha256":  "c348d44bee2c42d598e29b858b2bba4cf8f5d6c259f2c5e2be24395a7d376e9b"
+                   },
+                   {
                        "file":  "slashco.lua",
                        "name":  "SlashCo",
                        "version":  "2.2",

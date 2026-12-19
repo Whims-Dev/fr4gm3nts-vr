@@ -59,6 +59,8 @@ fvr_settings/discord_voice.cpp
     fvr_settings/soundboard.cpp
     fvr_settings/stems.cpp
     fvr_settings/appvolume.cpp
+    fvr_settings/osc_copy.cpp
+    fvr_settings/dock.cpp
     fvr_settings/photo.cpp
     fvr_settings/gifrec.cpp
     fvr_settings/caption.cpp

@@ -2,6 +2,7 @@
 #include "netutil.h"
 #include "stems.h"
 #include "appvolume.h"
+#include "osc_copy.h"
 #include "updater.h"
 
 #include <lua.hpp>
@@ -335,8 +336,11 @@ struct Api
                     if (lua_getfield(L, -1, key) == LUA_TSTRING || lua_isnumber(L, -1))
                         s = lua_tostring(L, -1);
                     lua_pop(L, 1);
-                    if (s.size() > limit)
+                    if (s.size() > limit) {
+                        while (limit > 0 && (static_cast<unsigned char>(s[limit]) & 0xC0) == 0x80)
+                            --limit; // whole characters
                         s.resize(limit);
+                    }
                     return s;
                 };
                 line.id = text("id", 64);       // style "button": what on_button(id) gets
@@ -456,14 +460,14 @@ struct Api
         lua_pushboolean(L, FindPanel(Self(L), PanelId(L, 1)) != nullptr);
         return 1;
     }
-    // watch.buttons(list): round buttons next to the watch's performance button, replacing this
-    // add-on's earlier ones. { id, icon, color, dim, active, enabled }; up to 3 across all add-ons.
+    // watch.buttons(list): buttons on the watch, replacing this add-on's earlier ones.
+    // { id, icon, name, info, color, dim, active, enabled }; up to 6 each.
     static int WatchButtons(lua_State* L)
     {
         luaL_checktype(L, 1, LUA_TTABLE);
         std::vector<WatchButton> list;
         const lua_Integer n = luaL_len(L, 1);
-        for (lua_Integer i = 1; i <= n && i <= 3; ++i) {
+        for (lua_Integer i = 1; i <= n && i <= 6; ++i) {
             lua_geti(L, 1, i);
             if (lua_type(L, -1) == LUA_TTABLE) {
                 WatchButton b;
@@ -472,8 +476,11 @@ struct Api
                     if (lua_getfield(L, -1, key) == LUA_TSTRING || lua_isnumber(L, -1))
                         s = lua_tostring(L, -1);
                     lua_pop(L, 1);
-                    if (s.size() > limit)
+                    if (s.size() > limit) {
+                        while (limit > 0 && (static_cast<unsigned char>(s[limit]) & 0xC0) == 0x80)
+                            --limit; // whole characters
                         s.resize(limit);
+                    }
                     return s;
                 };
                 auto flag = [&](const char* key, bool fallback) {
@@ -484,6 +491,8 @@ struct Api
                 };
                 b.id = text("id", 64);
                 b.icon = text("icon", 12);
+                b.name = text("name", 40);
+                b.info = text("info", 60);
                 lua_getfield(L, -1, "color");
                 b.color = ParseColor(L, -1);
                 lua_pop(L, 1);
@@ -673,6 +682,34 @@ struct Api
         if (Self(L)->ducked.erase(exe))
             g_host->Apps().Restore(exe, static_cast<float>(fade));
         return 0;
+    }
+    // osc.copy{ from = port, path = "/avatar", to = "192.168.1.20:9001" }: sends the values an app on this PC shares
+    // over OSCQuery to another OSCQuery app, once (osc_copy.h). on_osc_copied(sent, error) gets the result.
+    // The only way an add-on can reach the network; returns false while one is still running.
+    static int OscCopyFn(lua_State* L)
+    {
+        luaL_checktype(L, 1, LUA_TTABLE);
+        lua_getfield(L, 1, "from");
+        lua_getfield(L, 1, "path");
+        lua_getfield(L, 1, "to");
+        const lua_Integer from = luaL_checkinteger(L, 2);
+        const std::string path = luaL_optstring(L, 3, "/"), to = luaL_checkstring(L, 4);
+        if (from < 1 || from > 65535)
+            return luaL_error(L, "osc.copy: `from` must be a port (1 to 65535)");
+        if (path.empty() || path[0] != '/' || path.size() > 200 || path.find_first_of("?#% \\\r\n\t") != std::string::npos)
+            return luaL_error(L, "osc.copy: `path` must look like /avatar");
+        if (fvr_replaying(L) || TestNote(L, "osc copy " + path + " to " + to)) {
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        if (!g_host->m_oscCopy)
+            g_host->m_oscCopy = std::make_shared<OscCopy>();
+        std::string error;
+        const bool ok = g_host->m_oscCopy->Start(Self(L)->fileName, static_cast<uint16_t>(from), path, to, error);
+        if (!error.empty())
+            return luaL_error(L, "osc.copy: %s", error.c_str());
+        lua_pushboolean(L, ok);
+        return 1;
     }
     // In a test run things that reach outside are only logged, with the log's clock.
     static bool TestNote(lua_State*, const std::string& what)
@@ -1097,6 +1134,28 @@ AppVolume& Host::Apps()
     return *m_appVolume;
 }
 
+void Host::TakeOscCopy()
+{
+    OscCopy::Result r;
+    if (!m_oscCopy || !m_oscCopy->Take(r))
+        return;
+    Log("[" + r.owner + "] osc copy: " + (r.error.empty() ? std::to_string(r.sent) + " values sent" : r.error));
+    for (auto& a : m_addons) {
+        if (a->fileName != r.owner || !a->enabled || !a->L || a->catchUp != 0)
+            continue;
+        if (lua_getglobal(a->L, "on_osc_copied") == LUA_TFUNCTION) {
+            lua_pushinteger(a->L, r.sent);
+            if (r.error.empty())
+                lua_pushnil(a->L);
+            else
+                lua_pushlstring(a->L, r.error.data(), r.error.size());
+            Call(*a, "on_osc_copied", 2);
+        } else {
+            lua_pop(a->L, 1);
+        }
+    }
+}
+
 // Which file contents we installed (".addon-hashes": "name sha256" per line). An add-on whose current
 // contents still match what we installed is untouched by the user, so a newer bundled copy may replace it.
 static std::vector<std::pair<std::string, std::string>> ReadHashes(const fs::path& folder)
@@ -1436,6 +1495,9 @@ void Host::Load(Addon& a)
     const luaL_Reg songLib[] = { { "load", Api::SongLoad }, { "play", Api::SongPlay }, { "volume", Api::SongVolume }, { nullptr, nullptr } };
     luaL_newlib(L, songLib);
     lua_setglobal(L, "song");
+    const luaL_Reg oscLib[] = { { "copy", Api::OscCopyFn }, { nullptr, nullptr } };
+    luaL_newlib(L, oscLib);
+    lua_setglobal(L, "osc");
 
     lua_sethook(L, Watchdog, LUA_MASKCOUNT, 10000);
 
@@ -2130,6 +2192,7 @@ void Host::Update()
                 lua_pop(a->L, 1);
             }
         }
+    TakeOscCopy();
     if (now - m_lastTick >= 0.1) {
         const double dt = m_lastTick > 0 ? std::min(now - m_lastTick, 1.0) : 0.1;
         m_lastTick = now;

@@ -26,7 +26,8 @@ Steam overlay (including in-VR store purchases) work as usual.
   picture filter (off, sharpening, or sharpening + super sampling)
 - Headset battery in SteamVR and the panel
 - Wrist watch: the time, live stats and buttons on your wrist, with cards you can pull off and leave in the room
-  (performance, Now playing with lyrics, soundboard, files, notifications)
+  (performance, Now playing with lyrics, soundboard, files, notifications). Up to 7 favorite buttons sit in its
+  dock, and the dots open a card with all of them, add-ons' included
 - Voice changer (Gadgets page): built-in voices, or your own from layers and effects, heard by everything that uses the
   Steam mic. **Voice Lab** is an optional desktop app to make and try voices without VR
 - Soundboard: play sounds through your mic, from your own files or found on YouTube
