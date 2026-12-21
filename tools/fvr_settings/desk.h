@@ -230,6 +230,14 @@ private:
     double m_clickedAt = -100;
     POINT m_clickSpot{ -1, -1 };
     bool NearClick(POINT at) const;
+    // A right click that opened an administrator program's menu (the NVIDIA app's tray icon, 2026-12-20): Windows drops
+    // every move and click the panel sends while it's open, so the PC's cursor seems stuck. Watched for 1.2 s after each
+    // right click (CheckAdminMenu); the spot is remembered so the next right click there is refused with a word instead.
+    double m_rightAt = -100;
+    POINT m_rightSpot{ -1, -1 };
+    bool m_menuSaid = false;
+    std::vector<POINT> m_adminSpots;
+    void CheckAdminMenu(double now);
     int m_want = 0, m_wantWindow = -1; // a click waiting for its window to come to the front: 1 left, 2 right
     POINT m_wantAt{};
     double m_wantSince = 0, m_raisedAt = 0;

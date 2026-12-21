@@ -1158,6 +1158,52 @@ static bool AdminWindowAt(POINT at)
     return level == 0 ? mine < SECURITY_MANDATORY_HIGH_RID : level > mine; // (no token to read: an elevated one, seen from below)
 }
 
+// An administrator program's menu open on the PC: the foreground thread in menu mode, run at a higher level than the panel.
+static HWND AdminMenuOwner()
+{
+    GUITHREADINFO gi{ sizeof(gi) };
+    if (!GetGUIThreadInfo(0, &gi) || !(gi.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)))
+        return nullptr;
+    HWND owner = gi.hwndMenuOwner ? gi.hwndMenuOwner : gi.hwndActive;
+    if (!owner)
+        return nullptr;
+    static const DWORD mine = IntegrityOf(GetCurrentProcess());
+    DWORD pid = 0;
+    GetWindowThreadProcessId(owner, &pid);
+    HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    const DWORD level = process ? IntegrityOf(process) : 0;
+    if (process)
+        CloseHandle(process);
+    return (level == 0 ? mine < SECURITY_MANDATORY_HIGH_RID : level > mine) ? owner : nullptr;
+}
+
+void Desk::CheckAdminMenu(double now)
+{
+    if (dryRun || now - m_rightAt > 1.2)
+        return;
+    HWND owner = AdminMenuOwner();
+    if (!owner) {
+        if (m_menuSaid) { // it went (the tries below worked, or it was closed on the PC)
+            Log("windows: the administrator menu closed");
+            m_menuSaid = false;
+            m_rightAt = -100;
+        }
+        return;
+    }
+    if (m_menuSaid)
+        return;
+    m_menuSaid = true;
+    m_rightAt = now; // (watch it a little longer, to log whether it closed)
+    // Windows may let these two through (both are below WM_USER); nothing else from the panel reaches it.
+    PostMessageW(owner, WM_CANCELMODE, 0, 0);
+    PostMessageW(owner, WM_KEYDOWN, VK_ESCAPE, 0);
+    m_adminSpots.push_back(m_rightSpot);
+    if (m_adminSpots.size() > 8)
+        m_adminSpots.erase(m_adminSpots.begin());
+    Log("windows: a right click opened an administrator program's menu; the panel can't move the PC's mouse while it's open");
+    Say("It runs as administrator: close its menu with your PC's mouse");
+}
+
 void Desk::ReleaseMouse()
 {
     if (m_down >= 0) {
@@ -1251,9 +1297,15 @@ void Desk::Mouse(const Frame& f, Result& r)
                 m_down = w->id;
                 m_downAt = m_wantAt;
                 m_dragging = false;
+            } else if (std::any_of(m_adminSpots.begin(), m_adminSpots.end(), [&](POINT p) { return std::abs(p.x - m_wantAt.x) < 14 && std::abs(p.y - m_wantAt.y) < 14; })) {
+                Log("windows: not right clicking where an administrator menu opened before");
+                Say("Its menu runs as administrator: right click it with your PC's mouse");
             } else {
                 Button(swapped ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_RIGHTDOWN);
                 Button(swapped ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_RIGHTUP);
+                m_rightAt = now;
+                m_rightSpot = m_wantAt;
+                m_menuSaid = false;
             }
             m_want = 0;
         } else if (now - m_wantSince > 0.6) {
@@ -1265,6 +1317,7 @@ void Desk::Mouse(const Frame& f, Result& r)
             m_raisedAt = now;
         }
     }
+    CheckAdminMenu(now);
     const int h = m_mouseHand;
     if (m_down >= 0 && !m_trigWas[h])
         ReleaseMouse();
