@@ -57,10 +57,32 @@ static void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width
             ui.Changed("Reset " + r.label, { { r.key, before } });
         }
     }
-    if (!r.description.empty()) {
+    if (!r.description.empty()) { // the first sentence; the rest behind "More" (less to read at a glance)
+        const size_t stop = r.description.find(". ");
+        bool& open = ui.helpOpen[r.key];
+        const bool longer = stop != std::string::npos;
+        const std::string shown = longer && !open ? r.description.substr(0, stop + 1) : r.description;
+        const float helpSize = g_fonts.base * 0.88f;
         ImGui::PushTextWrapPos(left + textW);
-        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, r.description.c_str());
+        Text(g_fonts.regular, helpSize, col::Dim, shown.c_str());
         ImGui::PopTextWrapPos();
+        if (longer) {
+            ImGui::PushFont(g_fonts.regular, helpSize);
+            const float oneLine = ImGui::GetTextLineHeight(), w = ImGui::CalcTextSize(shown.c_str(), nullptr, false, textW).x;
+            const bool wrapped = ImGui::CalcTextSize(shown.c_str(), nullptr, false, textW).y > oneLine * 1.5f;
+            ImGui::PopFont();
+            const char* label = open ? "Less" : "More";
+            if (!wrapped && w + 60 * S() < textW) { // on the same line, after the text
+                ImGui::SameLine(0, 10 * S());
+            }
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            ImGui::PushFont(g_fonts.semibold, helpSize);
+            const ImVec2 ts = ImGui::CalcTextSize(label);
+            ImGui::PopFont();
+            if (ImGui::InvisibleButton("##more", ImVec2(ts.x + 8 * S(), ts.y)))
+                open = !open;
+            ImGui::GetWindowDrawList()->AddText(g_fonts.semibold, helpSize, at, U32(ImGui::IsItemHovered() ? col::Text : col::Accent2), label);
+        }
     }
     const float leftBottom = ImGui::GetCursorPosY();
     const float rowH = std::max(leftBottom - rowTop - ImGui::GetStyle().ItemSpacing.y, minRow);
@@ -218,6 +240,31 @@ struct Preset
     const char* blurb;
     std::vector<std::pair<const char*, float>> values;
 };
+// Display page: picture looks (the headset's colors, on top of the game's).
+static const std::vector<Preset>& DisplayPresets()
+{
+    static const std::vector<Preset> presets = {
+        { "Natural", "As the game made it",
+            { { "localDimming", 0.0f }, { "gamma", 1.0f }, { "brightness", 0.0f }, { "contrast", 1.0f }, { "saturation", 1.0f } } },
+        { "Dark games", "See into the shadows",
+            { { "localDimming", 2.0f }, { "gamma", 1.3f }, { "brightness", 0.05f }, { "contrast", 1.0f }, { "saturation", 1.0f } } },
+        { "Vivid", "Punchier color, deep blacks",
+            { { "localDimming", 1.0f }, { "gamma", 1.0f }, { "brightness", 0.0f }, { "contrast", 1.1f }, { "saturation", 1.25f } } },
+    };
+    return presets;
+}
+
+// Controllers page: how strong games' vibrations feel.
+static const std::vector<Preset>& HapticPresets()
+{
+    static const std::vector<Preset> presets = {
+        { "Light", "Exactly what games send", { { "hapticStrength", 1.0f }, { "hapticMinMs", 10.0f } } },
+        { "Normal", "Like other headsets", { { "hapticStrength", 1.5f }, { "hapticMinMs", 15.0f } } },
+        { "Strong", "Feel every click", { { "hapticStrength", 2.5f }, { "hapticMinMs", 25.0f } } },
+    };
+    return presets;
+}
+
 static const std::vector<Preset>& Presets()
 {
     static const std::vector<Preset> presets = {
@@ -337,18 +384,14 @@ static void DrawPresetIcon(ImDrawList* dl, int which, ImVec2 at, float size)
     }
 }
 
-static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
+// Big preset tiles (Picture, Display, Controllers): the one in use outlined pale with a periwinkle shadow and an ON tag.
+static void PresetTiles(DriverLink& link, Ui& ui, const std::vector<Preset>& presets, float inner, void (*icons)(ImDrawList*, int, ImVec2, float))
 {
-    BeginCard("quick", width);
-    const float inner = ImGui::GetContentRegionAvail().x;
-    CardLabel("QUICK SETUP");
-
-    // Presets: big tiles, the one in use outlined pale with a periwinkle shadow and an ON tag.
     const float gap = 16 * S(), shadow = 7 * S();
     const float bw = (inner - gap * 2 - shadow) / 3;
     const float tileH = g_fonts.base * 8.4f, rounding = 22 * S();
-    for (size_t i = 0; i < Presets().size(); ++i) {
-        const Preset& pr = Presets()[i];
+    for (size_t i = 0; i < presets.size(); ++i) {
+        const Preset& pr = presets[i];
         bool active = true;
         float presetMbps = 0;
         for (const auto& [key, v] : pr.values) {
@@ -373,14 +416,16 @@ static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
         dl->AddRect(p, q, active ? U32(col::Pale) : hovered ? U32(col::Dim, 0.5f) : U32(col::Line), rounding, 0, 2.0f * S());
         const float padX = 28 * S(), padY = 24 * S();
         const float icon = 46 * S();
-        DrawPresetIcon(dl, static_cast<int>(i), ImVec2(p.x + padX, p.y + padY), icon);
+        icons(dl, static_cast<int>(i), ImVec2(p.x + padX, p.y + padY), icon);
         const float nameSize = g_fonts.base * 1.45f, blurbSize = g_fonts.base * 0.95f;
         const float nameY = p.y + padY + icon + 14 * S();
         dl->AddText(g_fonts.bold, nameSize, ImVec2(p.x + padX, nameY), U32(col::Text), pr.name);
         char blurb[96];
-        const SettingRow* fov = FindSetting(link, "foveationDensity");
-        const SettingRow* fovSize = FindSetting(link, "foveationCenterSize");
-        if (active && ((fov && fov->pending) || (fovSize && fovSize->pending))) // (foveation only changes when SteamVR starts)
+        const bool waiting = std::any_of(pr.values.begin(), pr.values.end(), [&](const auto& kv) { // (e.g. foveation: only when SteamVR starts)
+            const SettingRow* r = FindSetting(link, kv.first);
+            return r && r->pending;
+        });
+        if (active && waiting)
             snprintf(blurb, sizeof(blurb), "Restart SteamVR to finish");
         else if (active && presetMbps > 0)
             snprintf(blurb, sizeof(blurb), "%s \xc2\xb7 %.0f Mbps", pr.blurb, presetMbps);
@@ -401,8 +446,150 @@ static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
             dl->AddText(g_fonts.bold, g_fonts.base * 0.8f, ImVec2(cx + check + 6 * S(), ta.y + 4 * S()), U32(col::Ink), "ON");
         }
         if (clicked && !active)
-            ApplyValues(link, ui, pr.values, std::string("Applied the ") + pr.name + " preset");
+            ApplyValues(link, ui, pr.values, std::string("Applied ") + pr.name);
     }
+
+}
+
+// Display presets' icons: a sun, a moon, a drop of color (two layers like DrawPresetIcon).
+static void DrawLookIcon(ImDrawList* dl, int which, ImVec2 at, float size)
+{
+    const float u = size / 64.0f;
+    for (int layer = 0; layer < 2; ++layer) {
+        const ImVec2 o(at.x + (layer == 0 ? 5 * u : 0), at.y + (layer == 0 ? 5 * u : 0));
+        const ImU32 c = U32(layer == 0 ? col::Accent2 : col::Accent);
+        auto P = [&](float x, float y) { return ImVec2(o.x + x * u, o.y + y * u); };
+        const float w = 5 * u;
+        if (which == 0) {
+            dl->AddCircleFilled(P(30, 30), 12 * u, c, 24);
+            for (int k = 0; k < 8; ++k) {
+                const float a = k * 0.785398f;
+                dl->AddLine(P(30 + std::cos(a) * 19, 30 + std::sin(a) * 19), P(30 + std::cos(a) * 27, 30 + std::sin(a) * 27), c, w);
+            }
+        } else if (which == 1) { // a crescent: an arc out and a deeper arc back
+            dl->PathArcTo(P(30, 30), 24 * u, 0.9f, 5.4f, 28);
+            dl->PathArcTo(P(40, 24), 18 * u, 4.2f, 1.9f, 20);
+            dl->PathFillConcave(c);
+        } else {
+            dl->PathLineTo(P(30, 4));
+            dl->PathBezierCubicCurveTo(P(40, 20), P(52, 30), P(52, 40));
+            dl->PathArcTo(P(30, 40), 22 * u, 0.0f, 3.14159f, 20);
+            dl->PathBezierCubicCurveTo(P(8, 30), P(20, 20), P(30, 4));
+            dl->PathFillConcave(c);
+        }
+    }
+}
+
+// Vibration presets' icons: one, two or three waves beside a dot.
+static void DrawBuzzIcon(ImDrawList* dl, int which, ImVec2 at, float size)
+{
+    const float u = size / 64.0f;
+    for (int layer = 0; layer < 2; ++layer) {
+        const ImVec2 o(at.x + (layer == 0 ? 5 * u : 0), at.y + (layer == 0 ? 5 * u : 0));
+        const ImU32 c = U32(layer == 0 ? col::Accent2 : col::Accent);
+        auto P = [&](float x, float y) { return ImVec2(o.x + x * u, o.y + y * u); };
+        dl->AddCircleFilled(P(14, 30), 8 * u, c, 20);
+        for (int k = 0; k <= which; ++k) {
+            dl->PathArcTo(P(14, 30), (20 + k * 12) * u, -0.8f, 0.8f, 12);
+            dl->PathStroke(c, ImDrawFlags_None, 5 * u);
+        }
+    }
+}
+
+// A card of preset tiles for the Display and Controllers pages.
+static void PresetCard(DriverLink& link, Ui& ui, float width, const char* id, const char* label, const std::vector<Preset>& presets,
+    void (*icons)(ImDrawList*, int, ImVec2, float))
+{
+    BeginCard(id, width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel(label);
+    PresetTiles(link, ui, presets, inner, icons);
+    EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+}
+
+// Audio page: "Set my mic level" listens for 5 s while you talk, then sets Microphone gain so your voice sits around
+// -20 dBFS (loud and clear in VRChat and Discord, with room before it clips). The meter reads after the gain, so the
+// change is the difference from where you are.
+static void MicCheckCard(DriverLink& link, Ui& ui, float width)
+{
+    constexpr double kListen = 5.0;
+    BeginCard("miccheck", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel("MIC CHECK");
+    SettingRow* gain = FindSetting(link, "micGainDb");
+    SettingRow* muted = FindSetting(link, "micMuted");
+    const bool streaming = link.StatB("streaming");
+    const double now = ImGui::GetTime();
+    if (ui.micCheckAt > 0) {
+        const float rms = link.Level("micRms");
+        if (rms > -55.0f) // (speaking, not the room)
+            ui.micCheckHeard.push_back(rms);
+        const float t = static_cast<float>((now - ui.micCheckAt) / kListen);
+        Text(g_fonts.semibold, g_fonts.base * 1.0f, col::Text, "Talk normally, like you would to a friend...");
+        ImGui::Dummy(ImVec2(0, 6 * S()));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float h = 10 * S();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + inner, p.y + h), U32(col::Track), h * 0.5f);
+        dl->AddRectFilled(p, ImVec2(p.x + inner * std::min(t, 1.0f), p.y + h), U32(col::Accent), h * 0.5f);
+        ImGui::Dummy(ImVec2(inner, h));
+        if (t >= 1 && gain) {
+            ui.micCheckAt = 0;
+            std::vector<float>& heard = ui.micCheckHeard;
+            if (heard.size() < 20) {
+                ui.micCheckResult = "Didn't hear you. Is the mic muted, or the headset's mic blocked?";
+            } else {
+                std::sort(heard.begin(), heard.end());
+                const float voice = heard[heard.size() * 7 / 10], loudest = heard.back();
+                float change = -20.0f - voice;
+                change = std::min(change, -6.0f - loudest); // (the loudest moment stays clear of clipping)
+                const float was = gain->value;
+                gain->value = std::clamp(std::round((was + change) * 2) / 2, gain->min, gain->max);
+                char line[160];
+                if (std::fabs(gain->value - was) < 0.75f) {
+                    snprintf(line, sizeof(line), "You sound just right. Microphone gain stays at %+.1f dB.", was);
+                } else {
+                    link.Set(*gain);
+                    ui.Changed("Set the mic level", { { gain->key, was } });
+                    snprintf(line, sizeof(line), "You were a little %s. Microphone gain: %+.1f dB -> %+.1f dB.", gain->value > was ? "quiet" : "loud", was, gain->value);
+                }
+                ui.micCheckResult = line;
+            }
+            heard.clear();
+        }
+    } else {
+        const bool canListen = streaming && gain && !(muted && muted->value > 0.5f);
+        ImGui::BeginDisabled(!canListen);
+        if (GhostButton("Set my mic level")) {
+            ui.micCheckAt = now;
+            ui.micCheckHeard.clear();
+            ui.micCheckResult.clear();
+        }
+        ImGui::EndDisabled();
+        const ImVec2 bMax = ImGui::GetItemRectMax(), bMin = ImGui::GetItemRectMin();
+        const float hintSize = g_fonts.base * 0.9f;
+        ImGui::GetWindowDrawList()->AddText(g_fonts.regular, hintSize,
+            ImVec2(bMax.x + 18 * S(), CenteredY(bMin.y, bMax.y - bMin.y, LineHeightOf(g_fonts.regular, hintSize))), U32(col::Dim),
+            !streaming ? "Connect your headset first." : muted && muted->value > 0.5f ? "Unmute first." : "Talk for 5 seconds; it sets how loud others hear you.");
+        if (!ui.micCheckResult.empty()) {
+            ImGui::Dummy(ImVec2(0, 6 * S()));
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner);
+            Text(g_fonts.regular, g_fonts.base * 0.9f, col::Good, ui.micCheckResult.c_str());
+            ImGui::PopTextWrapPos();
+        }
+    }
+    EndCard();
+    ImGui::Dummy(ImVec2(0, 4 * S()));
+}
+
+static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
+{
+    BeginCard("quick", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel("QUICK SETUP");
+
+    PresetTiles(link, ui, Presets(), inner, DrawPresetIcon);
 
     // The connection test, under the tiles.
     ImGui::Dummy(ImVec2(0, 14 * S()));
@@ -878,10 +1065,46 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
     if (std::strcmp(group, "Audio") == 0) {
         LevelsCard(link, ui, width);
         ImGui::Dummy(ImVec2(0, 4 * S()));
+        MicCheckCard(link, ui, width);
     }
+    if (std::strcmp(group, "Display") == 0)
+        PresetCard(link, ui, width, "looks", "QUICK LOOKS", DisplayPresets(), DrawLookIcon);
+    if (std::strcmp(group, "Controllers") == 0)
+        PresetCard(link, ui, width, "buzz", "VIBRATION", HapticPresets(), DrawBuzzIcon);
+    // Settings most people never touch wait under "More settings" at the bottom, so a page opens with only what
+    // matters (asked 2026-12-20: "not throwing so much information at the user").
+    static const char* const kMore[] = { "foveationDensity", "foveationCenterSize", "steamvrCompositor", "encoderPreset", "showPreviewWindow",
+        "followDistanceDeg", "showFovea", "brightness", "contrast", "compositorFilter", "readyForOtherHeadsets", "controllerOffsetX",
+        "controllerOffsetY", "controllerOffsetZ", "controllerPitch", "controllerYaw", "controllerRoll", "hapticMinMs", "vrchatOscPort" };
+    auto isMore = [](const SettingRow& r) { // (one waiting for a restart stays out, so the restart bar's reason is in sight)
+        return !r.pending && std::any_of(std::begin(kMore), std::end(kMore), [&](const char* k) { return r.key == k; });
+    };
+    int moreCount = 0, moreChanged = 0;
     for (SettingRow& r : link.settings) {
-        if (r.group == group)
-            DrawSettingCard(link, ui, r, width);
+        if (r.group != group)
+            continue;
+        if (isMore(r)) {
+            ++moreCount;
+            moreChanged += std::fabs(r.value - r.defaultValue) > std::max(1e-4f, (r.max - r.min) * 0.004f);
+            continue;
+        }
+        DrawSettingCard(link, ui, r, width);
+    }
+    if (moreCount) {
+        bool& open = ui.moreOpen[group];
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        char label[64];
+        if (moreChanged)
+            snprintf(label, sizeof(label), "%s settings (%d, %d changed)", open ? "Fewer" : "More", moreCount, moreChanged);
+        else
+            snprintf(label, sizeof(label), "%s settings (%d)", open ? "Fewer" : "More", moreCount);
+        if (GhostButton(label))
+            open = !open;
+        ImGui::Dummy(ImVec2(0, 4 * S()));
+        if (open)
+            for (SettingRow& r : link.settings)
+                if (r.group == group && isMore(r))
+                    DrawSettingCard(link, ui, r, width);
     }
     if (std::strcmp(group, "Audio") == 0) {
         ImGui::Dummy(ImVec2(0, 4 * S()));

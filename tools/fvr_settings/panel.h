@@ -329,6 +329,13 @@ struct Ui
     bool viewAuto = false;
     int selTracker = -1;
     std::map<std::string, float> dragStart; // a slider's value when the drag began
+    // Settings pages: rows whose whole description is shown (else its first sentence and "More"), and pages whose
+    // "More settings" fold is open.
+    std::map<std::string, bool> helpOpen, moreOpen;
+    // Audio page's mic check: listening since (0 = not), the levels heard, and what it found.
+    double micCheckAt = 0;
+    std::vector<float> micCheckHeard;
+    std::string micCheckResult;
     int tuneApplied = -1;                   // last connection-test run whose result was applied
     // Troubleshooting: each issue stays listed a while after it clears, so it doesn't flicker.
     std::map<std::string, std::pair<Issue, double>> issues; // key -> (issue, last seen)

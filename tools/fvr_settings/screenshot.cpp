@@ -75,6 +75,20 @@ static void FillDemo(DriverLink& link, int step)
             row("foveationDensity", "Picture", "Foveation: center detail", "x", "float", 1, 2, 1.4f, false, 1.3f,
                 "How much extra detail the center of each lens gets compared to the edges.", true),
         };
+        if (std::getenv("FVR_SHOT_ROWS")) // (more pages' rows: the presets, the More fold, short descriptions)
+            link.settings.insert(link.settings.end(), {
+                row("encoderPreset", "Picture", "Encoder quality (1 fastest - 7 best)", "", "int", 1, 7, 1, false, 1, "Higher looks a little better but takes the PC longer per frame (adds latency).", false),
+                row("localDimming", "Display", "Local dimming", "Auto/On/Off", "choice", 0, 2, 0, true, 0, "The headset's zone backlight: deeper blacks, but dark games can get much darker. Auto leaves it to the headset.", false),
+                row("gamma", "Display", "Gamma", "", "float", 0.5f, 2, 1.3f, true, 1, "Above 1 lifts dark areas without washing out bright ones. Good for dark games.", false),
+                row("brightness", "Display", "Brightness", "", "float", -0.3f, 0.3f, 0.05f, true, 0, "Raises or lowers everything evenly.", false),
+                row("contrast", "Display", "Contrast", "", "float", 0.5f, 1.5f, 1, true, 1, "Spreads darks and lights apart.", false),
+                row("saturation", "Display", "Saturation", "", "float", 0, 2, 1, true, 1, "Color strength. 0 is black and white, above 1 is more vivid.", false),
+                row("micGainDb", "Audio", "Microphone gain", "dB", "float", -20, 30, 0, true, 0, "How loud your voice is in VRChat, Discord and other apps. Raise it if people say you are quiet.", false),
+                row("micMuted", "Audio", "Mute microphone", "", "bool", 0, 1, 0, true, 0, "Nobody hears your voice. The mic button on the watch does the same.", false),
+                row("hapticStrength", "Controllers", "Vibration strength", "x", "float", 0, 3, 1.5f, true, 1.5f, "How hard games' vibrations feel. 1 is exactly what the game asks for.", false),
+                row("hapticMinMs", "Controllers", "Shortest vibration", "ms", "int", 0, 50, 15, true, 15, "Games often send pulses too short to feel. Each is stretched to at least this long.", false),
+                row("controllerPitch", "Controllers", "Tilt up/down", "deg", "float", -30, 30, 0, true, 0, "Tilt the controller models up or down.", false),
+            });
     }
     link.system.cpu = 23;
     link.system.ramUsedMb = 14600;
