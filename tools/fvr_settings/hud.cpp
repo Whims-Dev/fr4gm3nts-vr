@@ -2758,7 +2758,12 @@ static float DrawCardHeader(Ui& ui, int kind, ImDrawList* dl, ImVec2 p, float wi
         if (kind == kCardButtons && ui.buttonsEdit) { // while picking, how many
             const int n = dock::Starred(dock::Items(ui));
             const bool over = n >= dock::kSlots && media::SteadyNow() - ui.buttonsFullAt < 2.5; // (tried one more)
-            SqTag(dl, at, cy, over ? "Take one off first" : std::to_string(n) + " of " + std::to_string(dock::kSlots), over ? col::Warn : kSqYellow);
+            // Tried one more: the tag says so with a little shake (0.35 s), like a "no".
+            const float since = static_cast<float>(media::SteadyNow() - ui.buttonsFullAt);
+            const float shake = over && since < 0.35f ? std::sin(since * 55.0f) * 7.0f * (1 - since / 0.35f) : 0.0f;
+            if (over && since < 0.35f)
+                g_cardAppearing[kCardButtons] = true;
+            SqTag(dl, ImVec2(at.x + shake, at.y), cy, over ? "Take one off first" : std::to_string(n) + " of " + std::to_string(dock::kSlots), over ? col::Warn : kSqYellow);
         }
         if (kind == kCardPhoto && ui.photoView.list.size() > 1) // "3 of 12"
             SqTag(dl, at, cy, std::to_string(ui.photoView.index + 1) + " of " + std::to_string(ui.photoView.list.size()), kSqYellow);
@@ -2869,6 +2874,17 @@ static float DrawSoundBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, Ui::Ca
         const int first = dl->VtxBuffer.Size;
         const sb::SoundInfo& snd = ui.sounds[s];
         if (ui.soundEdit && snd.file == ui.soundAsk) { // removing: waiting for the second tap
+            static std::string askWas; // (it pops when it turns red: 0.2 s)
+            static double askAt = 0;
+            if (askWas != ui.soundAsk) {
+                askWas = ui.soundAsk;
+                askAt = media::SteadyNow();
+            }
+            const float pop = EaseOut(askAt, 0.2);
+            if (pop < 1)
+                g_cardAppearing[kCardSound] = true;
+            struct Pop { ImDrawList* dl; int first; ImVec2 c; float s; ~Pop() { for (int v = first; v < dl->VtxBuffer.Size; ++v) dl->VtxBuffer[v].pos = ImVec2(c.x + (dl->VtxBuffer[v].pos.x - c.x) * s, c.y + (dl->VtxBuffer[v].pos.y - c.y) * s); } };
+            const Pop scaled{ dl, first, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), 0.9f + 0.1f * pop + 0.06f * std::sin(3.14159f * pop) };
             SqBox(dl, a, b, kSqRed, true, hover);
             const float t1 = 23, t2 = 17;
             const ImVec2 s1 = g_fonts.bold->CalcTextSizeA(t1, FLT_MAX, 0, "Remove?");

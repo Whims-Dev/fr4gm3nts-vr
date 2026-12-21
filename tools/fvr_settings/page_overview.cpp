@@ -371,7 +371,9 @@ static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link,
     const float enc = link.StatF("encodeMs");
     if (enc >= 10.0f || link.StatF("framesSkipped") > 4) {
         snprintf(t, sizeof(t), "The encoder is at its limit (%.1f ms a frame)", enc);
-        snprintf(d, sizeof(d), "At 90 Hz each frame has 11 ms. Lower Encoder quality or Foveation center detail on the Picture page.");
+        const SettingRow* preset = FindSetting(link, "encoderPreset"); // (it starts at its lowest: only suggest it when it can go lower)
+        snprintf(d, sizeof(d), preset && preset->value > 1.5f ? "At 90 Hz each frame has 11 ms. Lower Encoder quality or Foveation center detail on the Picture page."
+                                                              : "At 90 Hz each frame has 11 ms. Lower Foveation center detail on the Picture page.");
         add("4encode", col::Warn);
     }
     if (link.StatF("sendErrors") > 0) {

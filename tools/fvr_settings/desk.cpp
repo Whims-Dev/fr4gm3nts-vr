@@ -1171,8 +1171,18 @@ void Desk::ReleaseMouse()
             Log("windows: the release was blocked (an administrator window under the cursor); let go where it was pressed");
         }
     }
+    if (m_down >= 0 && !m_dragging) { // a click, not a drag: a second one may follow (NearClick)
+        m_clickedAt = media::SteadyNow();
+        m_clickSpot = m_downAt;
+    }
     m_down = -1;
     m_dragging = false;
+}
+
+bool Desk::NearClick(POINT at) const
+{
+    const double window = (dryRun ? 500 : GetDoubleClickTime()) / 1000.0;
+    return media::SteadyNow() - m_clickedAt < window && std::hypot(static_cast<float>(at.x - m_clickSpot.x), static_cast<float>(at.y - m_clickSpot.y)) < 12;
 }
 
 void Desk::Mouse(const Frame& f, Result& r)
@@ -1213,7 +1223,7 @@ void Desk::Mouse(const Frame& f, Result& r)
                 m_mouseHand = h;
                 m_want = pulled ? 1 : 2;
                 m_wantWindow = w->id;
-                m_wantAt = at;
+                m_wantAt = NearClick(at) ? m_clickSpot : at; // (the second of a double click: exactly on the first)
                 m_wantSince = now;
                 r.buzz[h] = true;
             }
@@ -1265,7 +1275,7 @@ void Desk::Mouse(const Frame& f, Result& r)
         if (!ToScreen(*w, ImVec2(m_aim[hand].u, m_aim[hand].v), to))
             break;
         m_mouseHand = hand;
-        const POINT at = to; // (already steadied: Steady)
+        const POINT at = NearClick(to) ? m_clickSpot : to; // (already steadied: Steady; just clicked: held on the click)
         if (m_down >= 0 && !m_dragging) {
             if (std::hypot(static_cast<float>(at.x - m_downAt.x), static_cast<float>(at.y - m_downAt.y)) < 14)
                 break;
@@ -1523,11 +1533,14 @@ void Desk::PlaceOverlays(const Frame& f)
         if (w.overlay == vr::k_ulOverlayHandleInvalid || !vo)
             continue;
         const bool fading = w.hidden && w.shown && now - w.hiddenAt < kFadeOut; // just hidden: on its way out
-        const float alpha = ready ? f.alpha * std::min(1.0f, age / 0.15f) : fading ? f.alpha * (1 - FadeOutAt(now - w.hiddenAt)) : 0.0f;
+        const float swap = w.swappedAt > 0 ? std::clamp(static_cast<float>((now - w.swappedAt) / 0.25), 0.0f, 1.0f) : 1.0f;
+        const float swapE = 1 - (1 - swap) * (1 - swap); // (minimized or back: from faint and a little smaller)
+        const float alpha = ready ? f.alpha * std::min(1.0f, age / 0.15f) * (0.3f + 0.7f * swapE) : fading ? f.alpha * (1 - FadeOutAt(now - w.hiddenAt)) : 0.0f;
+        const bool swapping = swap < 1;
         if (fading)
             vo->SetOverlayWidthInMeters(w.overlay, w.width * (1 - 0.18f * FadeOutAt(now - w.hiddenAt)));
-        if (ready && (moving || !w.placed)) {
-            const float grow = age < 0.25f ? 0.82f + 0.18f * (1 - (1 - age / 0.25f) * (1 - age / 0.25f)) : 1.0f;
+        if (ready && (moving || !w.placed || swapping)) {
+            const float grow = (age < 0.25f ? 0.82f + 0.18f * (1 - (1 - age / 0.25f) * (1 - age / 0.25f)) : 1.0f) * (0.94f + 0.06f * swapE);
             vo->SetOverlayWidthInMeters(w.overlay, w.width * grow);
             if (m_held == w.id && m_scaler < 0 && f.hand[m_holder]) // rides the controller, so it never trails the hand
                 vo->SetOverlayTransformTrackedDeviceRelative(w.overlay, f.device[m_holder], &m_grab);
@@ -1552,7 +1565,14 @@ void Desk::PlaceOverlays(const Frame& f)
     m_barAlpha = want ? std::min(1.0f, m_barAlpha + dt / 0.12f) : std::max(0.0f, m_barAlpha - dt / 0.15f);
     const float shown = 1 - (1 - m_barAlpha) * (1 - m_barAlpha), width = m_barWidth * (0.94f + 0.06f * shown);
     if (want) {
-        m_barPose = BarPose(*w);
+        const vr::HmdMatrix34_t target = BarPose(*w);
+        if (m_barPosedFor != w->id && m_barPosedFor >= 0 && m_barAlpha > 0.05f) { // under another window: glide over
+            m_barGlideFrom = m_barPose;
+            m_barGlideAt = now;
+        }
+        m_barPosedFor = w->id;
+        const float g = std::clamp(static_cast<float>((now - m_barGlideAt) / 0.16), 0.0f, 1.0f), ge = 1 - (1 - g) * (1 - g) * (1 - g);
+        m_barPose = g < 1 ? Blend(m_barGlideFrom, target, ge, ge) : target;
         vo->SetOverlayWidthInMeters(m_barOverlay, width);
         if (m_held == w->id && m_scaler < 0 && f.hand[m_holder]) {
             const vr::HmdMatrix34_t rel = Mul(Inverse(f.pose[m_holder]), m_barPose);
@@ -1603,6 +1623,8 @@ Desk::Result Desk::Update(const Frame& f)
             if (const bool minimized = IsIconic(w.source.hwnd); minimized != w.source.minimized) {
                 w.source.minimized = minimized;
                 w.redraw = w.noteStale = true;
+                w.swappedAt = now;
+                w.placed = false; // (placed again: its width eases back, below)
                 if (minimized && m_down == w.id)
                     ReleaseMouse();
                 if (!minimized && !w.hidden)

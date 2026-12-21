@@ -248,6 +248,35 @@ void RunDeskTest(ID3D11Device* device, ID3D11DeviceContext* context, const std::
     };
     check(real ? middle(got) && has(got, "left up") : has(got, "button 2") && has(got, "button 4"), "click: " + got);
 
+    // A double click with a drifting hand (7 px between the presses): both land on the same spot (Desk::NearClick).
+    {
+        run(30);
+        list();
+        std::vector<std::string> presses; // where each press went
+        auto press = [&](float u) {
+            aim(w, u, 0.5f);
+            run(3);
+            f.trigger[1] = 1;
+            run(3);
+            f.trigger[1] = 0;
+            run(3);
+            const std::string all = list();
+            if (real) {
+                const size_t p = all.find("left down ");
+                presses.push_back(p == std::string::npos ? "" : all.substr(p, all.find(',', p) - p));
+            } else { // the last move before the press
+                const size_t b = all.find("button 2");
+                const size_t m = b == std::string::npos ? std::string::npos : all.rfind("move ", b);
+                presses.push_back(m == std::string::npos ? "" : all.substr(m, all.find(',', m) - m));
+            }
+        };
+        press(0.5f);
+        press(0.5f + 7.0f / std::max(1, w.w));
+        check(presses.size() == 2 && !presses[0].empty() && presses[0] == presses[1], "double click, the hand drifting: " + (presses.size() == 2 ? presses[0] + " / " + presses[1] : std::string("?")));
+        run(60); // (past the double-click time)
+        list();
+    }
+
     // Drag.
     f.trigger[1] = 1;
     run(5);

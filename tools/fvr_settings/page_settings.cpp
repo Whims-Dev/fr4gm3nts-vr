@@ -296,8 +296,11 @@ static std::vector<std::pair<std::string, ImVec4>> TuneExplanation(DriverLink& l
         lines.emplace_back("Tip: 2.4 GHz is slow and crowded. If your router has 5 or 6 GHz, connect the headset to that.", col::Warn);
     else if (linkMbps > 0 && rssi <= -67)
         lines.emplace_back("Tip: the signal is on the weak side. Being closer to the router helps most.", col::Warn);
-    if (enc >= 9.5f)
-        lines.emplace_back("Tip: lower Encoder quality, or set a lower Foveation center detail, to give the encoder room.", col::Warn);
+    if (enc >= 9.5f) { // (Encoder quality starts at its lowest: only suggest it when it can go lower)
+        const SettingRow* preset = FindSetting(link, "encoderPreset");
+        lines.emplace_back(preset && preset->value > 1.5f ? "Tip: lower Encoder quality, or set a lower Foveation center detail, to give the encoder room."
+                                                          : "Tip: set a lower Foveation center detail, or a lower bitrate, to give the encoder room.", col::Warn);
+    }
     return lines;
 }
 
@@ -375,7 +378,11 @@ static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
         const float nameY = p.y + padY + icon + 14 * S();
         dl->AddText(g_fonts.bold, nameSize, ImVec2(p.x + padX, nameY), U32(col::Text), pr.name);
         char blurb[96];
-        if (active && presetMbps > 0)
+        const SettingRow* fov = FindSetting(link, "foveationDensity");
+        const SettingRow* fovSize = FindSetting(link, "foveationCenterSize");
+        if (active && ((fov && fov->pending) || (fovSize && fovSize->pending))) // (foveation only changes when SteamVR starts)
+            snprintf(blurb, sizeof(blurb), "Restart SteamVR to finish");
+        else if (active && presetMbps > 0)
             snprintf(blurb, sizeof(blurb), "%s \xc2\xb7 %.0f Mbps", pr.blurb, presetMbps);
         else
             snprintf(blurb, sizeof(blurb), "%s", pr.blurb);

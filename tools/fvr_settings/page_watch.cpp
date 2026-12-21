@@ -192,19 +192,12 @@ static void WristCard(Ui& ui, float width)
     ImGui::PopTextWrapPos();
     ImGui::Dummy(ImVec2(0, 4 * S()));
     if (GhostButton("Reset position")) {
-        WristSettings fresh; // only the position resets
-        fresh.hand = w.hand;
-        fresh.size = w.size;
-        fresh.preview = w.preview;
-        fresh.watch = w.watch;
-        fresh.media = w.media;
-        fresh.batteries = w.batteries;
-        fresh.lyrics = w.lyrics;
-        fresh.lookToShow = w.lookToShow;
-        fresh.hills = w.hills;
-        fresh.watchSize = w.watchSize;
-        std::copy(std::begin(w.cards), std::end(w.cards), std::begin(fresh.cards));
-        w = fresh;
+        // Only the position resets. (It used to start from a blank WristSettings and copy a few fields back, so it also
+        // wiped the favorite buttons, the viewfinder and the windows' settings; 2026-12-20.)
+        const WristSettings d0;
+        w.along = d0.along, w.up = d0.up, w.side = d0.side, w.tilt = d0.tilt;
+        w.custom = false;
+        std::memcpy(w.pose, d0.pose, sizeof(w.pose));
     }
     ImGui::EndGroup();
     EndCard();
@@ -268,9 +261,15 @@ void DrawWatchPage(Ui& ui, float width)
                             w.hand == def.hand && w.size == def.size && w.preview == def.preview && !w.custom && w.along == def.along &&
                             w.up == def.up && w.side == def.side && w.tilt == def.tilt;
     if (PageTitleRow("Watch", "on your wrist", width, { { "Reset page", !atDefaults } }) == 0) {
-        WristSettings fresh; // everything on this page; open / floating cards stay as they are
-        std::copy(std::begin(w.cards), std::end(w.cards), std::begin(fresh.cards));
-        w = fresh;
+        // Everything on this page, and nothing else: favorites, viewfinder, windows and cards stay as they are. (It used to
+        // reset all of WristSettings but the cards; 2026-12-20.)
+        const WristSettings d0;
+        w.hand = d0.hand, w.size = d0.size, w.preview = d0.preview;
+        w.watch = d0.watch, w.media = d0.media, w.batteries = d0.batteries, w.lyrics = d0.lyrics;
+        w.lookToShow = d0.lookToShow, w.hills = d0.hills, w.watchSize = d0.watchSize;
+        w.along = d0.along, w.up = d0.up, w.side = d0.side, w.tilt = d0.tilt;
+        w.custom = false;
+        std::memcpy(w.pose, d0.pose, sizeof(w.pose));
         ++ui.wristVersion;
         if (ui.addons)
             SaveWrist(ui.addons->Folder(), w);

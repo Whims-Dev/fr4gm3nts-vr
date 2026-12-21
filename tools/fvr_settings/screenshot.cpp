@@ -812,6 +812,13 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
                     ui.wrist.deskFollow = !ui.wrist.deskFollow;
                 else if (what == "photo" && !ui.photoView.list.empty())
                     ui.photoView.index = (ui.photoView.index + (there ? 1 : -1) + static_cast<int>(ui.photoView.list.size())) % static_cast<int>(ui.photoView.list.size());
+                else if (what == "full" && there) { // tried one more favorite than fits
+                    ui.buttonsEdit = true;
+                    ui.buttonsFullAt = media::SteadyNow();
+                } else if (what == "ask" && !ui.sounds.empty()) { // a pad waiting for its second tap
+                    ui.soundEdit = true;
+                    ui.soundAsk = there ? ui.sounds[0].file : "";
+                }
                 else if (what == "buttonsedit")
                     ui.buttonsEdit = there;
                 else if (what == "star") { // the second button on the watch comes off (and goes back on)

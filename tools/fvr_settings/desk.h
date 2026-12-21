@@ -60,6 +60,7 @@ struct Window
     bool shown = false, placed = false, redraw = true;
     float alpha = -1;
     double openedAt = 0, movedAt = 0, frameAt = 0, hiddenAt = 0; // (hiddenAt: hidden then, it fades out: kFadeOut)
+    double swappedAt = 0; // minimized or brought back on the PC: the picture changes, so it fades up again (0.25 s)
     vr::HmdMatrix34_t from{};   // flying to its place from here (movedAt)
     ImVec2 dot[2]{};            // each hand's pointer on it (pixels); x < 0: none
     ImTextureID Picture() const { return view ? reinterpret_cast<ImTextureID>(view.Get()) : 0; }
@@ -223,6 +224,11 @@ private:
     struct Steady { bool on = false; int window = -1; float x = 0, y = 0, dx = 0, dy = 0; };
     Steady m_steady[2];
     void Steady(const Frame& f, int h);
+    // Just clicked: for Windows' double-click time the cursor stays on the click while the laser is within 12 px of it,
+    // and a second press there lands exactly on it (a double click needs the two within ~4 px; a hand drifts more).
+    double m_clickedAt = -100;
+    POINT m_clickSpot{ -1, -1 };
+    bool NearClick(POINT at) const;
     int m_want = 0, m_wantWindow = -1; // a click waiting for its window to come to the front: 1 left, 2 right
     POINT m_wantAt{};
     double m_wantSince = 0, m_raisedAt = 0;
@@ -239,6 +245,9 @@ private:
     float m_barAlpha = 0;      // it fades in and out (PlaceOverlays), where it last was if its window is gone
     double m_barFadedAt = 0;
     vr::HmdMatrix34_t m_barPose{};
+    int m_barPosedFor = -1;          // the window it was last placed under: pointing at another, it glides there (0.16 s)
+    vr::HmdMatrix34_t m_barGlideFrom{};
+    double m_barGlideAt = 0;
 
     // The list, made on its own thread (a picture of every window takes a moment).
     struct Shot { Source source; int w = 0, h = 0; std::vector<uint32_t> pixels; };
