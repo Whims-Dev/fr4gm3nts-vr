@@ -226,6 +226,7 @@ private:
     uint64_t youtubeSeen = 0;
     uint64_t soundsSeen = 0;
     const int audioPage = PageIndex("Audio");
+    const int soundboardPage = PageIndex("Soundboard");
     int micGlowStep = -1;
     Clock::time_point micLevelAt = Clock::now();
     // Lyrics (Watch page switch, off by default): its thread only starts once they're wanted.

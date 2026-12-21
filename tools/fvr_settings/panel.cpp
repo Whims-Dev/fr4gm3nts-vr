@@ -2,6 +2,7 @@
 
 #include "panel.h"
 #include "alerts.h"
+#include "text.h"
 
 namespace panel {
 
@@ -17,9 +18,7 @@ DWORD RunningGame(std::string* name)
         PROCESSENTRY32W e{ sizeof(e) };
         for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
             if (e.th32ProcessID == pid) {
-                char buf[MAX_PATH * 2];
-                WideCharToMultiByte(CP_UTF8, 0, e.szExeFile, -1, buf, sizeof(buf), nullptr, nullptr);
-                *name = buf;
+                *name = text::Utf8(e.szExeFile);
                 if (name->size() > 4 && _stricmp(name->c_str() + name->size() - 4, ".exe") == 0)
                     name->resize(name->size() - 4);
                 break;
@@ -186,6 +185,12 @@ void DrawPageIcon(ImDrawList* dl, const char* page, ImVec2 c, float size, ImU32 
         line({ P(3, 11.5f), P(12, 3.5f), P(21, 11.5f) });
         line({ P(5.5f, 9.5f), P(5.5f, 20), P(18.5f, 20), P(18.5f, 9.5f) });
         dl->AddRectFilled(P(10, 13.5f), P(14, 20), color, 1.2f * u);
+    } else if (n == "Soundboard") { // four pads, one lit
+        const float t = 1.8f * u, h = t * 0.5f; // (outlines drawn inside each pad's square)
+        dl->AddRect(P(3 + h / u, 3 + h / u), P(11 - h / u, 11 - h / u), color, 1.5f * u, 0, t);
+        dl->AddRectFilled(P(13, 3), P(21, 11), color, 1.5f * u);
+        dl->AddRect(P(3 + h / u, 13 + h / u), P(11 - h / u, 21 - h / u), color, 1.5f * u, 0, t);
+        dl->AddRect(P(13 + h / u, 13 + h / u), P(21 - h / u, 21 - h / u), color, 1.5f * u, 0, t);
     } else if (n == "Overview") { // gauge
         arc(12, 16, 8, kPi, 2 * kPi);
         line({ P(12, 16), P(16.5f, 11) });
@@ -363,9 +368,17 @@ void DrawPanel(DriverLink& link, Ui& ui)
             ImGui::SetCursorPos(ImVec2(x, tabY));
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::PushID(i);
-            if (ImGui::InvisibleButton("nav", size) && !selected) { // (back to the sub-page last open there)
-                const int last = ui.tabLast[i];
-                ui.page = last >= 0 ? last : PageOf(kTabs[i].pages[0]);
+            if (ImGui::InvisibleButton("nav", size)) {
+                if (ui.setupStep >= 0) { // a tab during the first-run setup: done with it (as Skip)
+                    ui.setupStep = -1;
+                    ui.wrist.setupDone = true;
+                    if (ui.addons)
+                        SaveWrist(ui.addons->Folder(), ui.wrist);
+                }
+                if (!selected) { // (back to the sub-page last open there)
+                    const int last = ui.tabLast[i];
+                    ui.page = last >= 0 ? last : PageOf(kTabs[i].pages[0]);
+                }
             }
             const bool hovered = ImGui::IsItemHovered();
             ImGui::PopID();
@@ -390,6 +403,13 @@ void DrawPanel(DriverLink& link, Ui& ui)
     const float contentX = 40 * k;
     const float contentW = D.x - contentX * 2;
 
+    // The first-run setup, once (page_setup.cpp): offered the first time the panel draws with its settings loaded.
+    if (!ui.setupChecked && ui.addons) {
+        ui.setupChecked = true;
+        if (!ui.wrist.setupDone)
+            ui.setupStep = 0;
+    }
+
     // ---- page content
     const float top = barH + 18 * k;
     ImGui::SetCursorPos(ImVec2(contentX, top));
@@ -398,6 +418,13 @@ void DrawPanel(DriverLink& link, Ui& ui)
         ImGui::SetScrollY(static_cast<float>(g_shotScroll));
     // Leaving the Notifications page marks what was on it read.
     g_pillRow.y = -1;
+    if (ui.setupStep >= 0) { // (instead of the page)
+        DrawSetup(link, ui, contentW);
+        ImGui::EndChild();
+        ImGui::End();
+        DrawBottomBars(link, ui, contentX, contentW);
+        return;
+    }
     { // The tab's pages as pills (when it has more than one), like the Gadgets page's sections.
         int count = 0;
         for (const char* pg : kTabs[tab].pages)
@@ -431,6 +458,8 @@ void DrawPanel(DriverLink& link, Ui& ui)
         DrawWatchPage(ui, contentW);
     } else if (std::strcmp(kPages[ui.page], "Gadgets") == 0) {
         DrawGadgetsPage(link, ui, contentW); // the Viewfinder works without the driver
+    } else if (std::strcmp(kPages[ui.page], "Soundboard") == 0) {
+        DrawSoundboardPage(ui, contentW); // (adding and leveling sounds works without the driver)
     } else if (std::strcmp(kPages[ui.page], "Play space") == 0) {
         DrawPlaySpacePage(ui, contentW);
     } else if (std::strcmp(kPages[ui.page], "Debug") == 0) {

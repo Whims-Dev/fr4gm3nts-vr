@@ -133,6 +133,11 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     io.DisplaySize = ImVec2(static_cast<float>(kPanelWidth), static_cast<float>(kPanelHeight));
     Ui ui;
     ui.page = page;
+    if (const char* fix = std::getenv("FVR_SHOT_FIX")) // Home's "Something wrong?" with this fix open
+        ui.fix = std::atoi(fix);
+    ui.setupChecked = true; // (the first-run setup only when asked: FVR_SHOT_SETUP=<screen>)
+    if (const char* setup = std::getenv("FVR_SHOT_SETUP"))
+        ui.setupStep = std::atoi(setup);
     if (const char* g = std::getenv("FVR_SHOT_GADGET")) // the Gadgets page's section (1: Voice changer)
         ui.gadget = std::atoi(g);
     ui.breakdown = breakdown;

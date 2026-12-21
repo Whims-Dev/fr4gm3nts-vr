@@ -384,7 +384,7 @@ static void PresetTiles(DriverLink& link, Ui& ui, const std::vector<Preset>& pre
 {
     const float gap = 16 * S(), shadow = 7 * S();
     const float bw = (inner - gap * 2 - shadow) / 3;
-    const float tileH = g_fonts.base * 8.4f, rounding = 22 * S();
+    const float tileH = g_fonts.base * 8.4f, rounding = 16 * S();
     for (size_t i = 0; i < presets.size(); ++i) {
         const Preset& pr = presets[i];
         bool active = true;
@@ -491,11 +491,23 @@ static void DrawBuzzIcon(ImDrawList* dl, int which, ImVec2 at, float size)
     }
 }
 
+// Applies a preset by its name, from any page's list (the Home page's fixes). False: no such preset.
+bool ApplyPresetNamed(DriverLink& link, Ui& ui, const char* name)
+{
+    for (const std::vector<Preset>* list : { &Presets(), &DisplayPresets(), &HapticPresets() })
+        for (const Preset& p : *list)
+            if (std::strcmp(p.name, name) == 0) {
+                ApplyValues(link, ui, p.values, std::string("Applied ") + p.name);
+                return true;
+            }
+    return false;
+}
+
 // A card of preset tiles for the Display and Controllers pages.
 static void PresetCard(DriverLink& link, Ui& ui, float width, const char* id, const char* label, const std::vector<Preset>& presets,
     void (*icons)(ImDrawList*, int, ImVec2, float), const std::function<void(float)>& below = nullptr)
 {
-    BeginCard(id, width);
+    BeginBox(id, width);
     const float inner = ImGui::GetContentRegionAvail().x;
     CardLabel(label);
     PresetTiles(link, ui, presets, inner, icons);
@@ -510,12 +522,9 @@ static void PresetCard(DriverLink& link, Ui& ui, float width, const char* id, co
 // Audio page: "Set my mic level" listens for 5 s while you talk, then sets Microphone gain so your voice sits around
 // -20 dBFS (loud and clear in VRChat and Discord, with room before it clips). The meter reads after the gain, so the
 // change is the difference from where you are.
-static void MicCheckCard(DriverLink& link, Ui& ui, float width)
+void MicCheckBody(DriverLink& link, Ui& ui, float inner)
 {
     constexpr double kListen = 5.0;
-    BeginCard("miccheck", width);
-    const float inner = ImGui::GetContentRegionAvail().x;
-    CardLabel("MIC CHECK");
     SettingRow* gain = FindSetting(link, "micGainDb");
     SettingRow* muted = FindSetting(link, "micMuted");
     const bool streaming = link.StatB("streaming");
@@ -578,16 +587,20 @@ static void MicCheckCard(DriverLink& link, Ui& ui, float width)
             ImGui::PopTextWrapPos();
         }
     }
+}
+
+static void MicCheckCard(DriverLink& link, Ui& ui, float width)
+{
+    BeginBox("miccheck", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel("MIC CHECK");
+    MicCheckBody(link, ui, inner);
     EndCard();
     ImGui::Dummy(ImVec2(0, 4 * S()));
 }
 
-static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
+void PictureChoice(DriverLink& link, Ui& ui, float inner)
 {
-    BeginCard("quick", width);
-    const float inner = ImGui::GetContentRegionAvail().x;
-    CardLabel("QUICK SETUP");
-
     PresetTiles(link, ui, Presets(), inner, DrawPresetIcon);
 
     // The connection test, under the tiles.
@@ -622,6 +635,14 @@ static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
             ImGui::PopTextWrapPos();
         }
     }
+}
+
+static void QuickSetupCard(DriverLink& link, Ui& ui, float width)
+{
+    BeginBox("quick", width);
+    const float inner = ImGui::GetContentRegionAvail().x;
+    CardLabel("QUICK SETUP");
+    PictureChoice(link, ui, inner);
     EndCard();
 }
 
@@ -1034,6 +1055,13 @@ files::Request SoundFilesRequest(Ui& ui)
     return r;
 }
 
+// The Sound tab's Soundboard page (it was the bottom of the Audio page: split off 2026-12-20 so each is short).
+void DrawSoundboardPage(Ui& ui, float width)
+{
+    PageTitleRow("Soundboard", "", width, {}); // (the card says what it is)
+    SoundboardCard(ui, width);
+}
+
 void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
 {
     // Title row: page name, how many settings differ from the defaults, and Reset page.
@@ -1126,10 +1154,6 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
             for (SettingRow& r : link.settings)
                 if (r.group == group && isMore(r))
                     DrawSettingCard(link, ui, r, width);
-    }
-    if (std::strcmp(group, "Audio") == 0) {
-        ImGui::Dummy(ImVec2(0, 4 * S()));
-        SoundboardCard(ui, width);
     }
     ImGui::Dummy(ImVec2(0, 10 * S()));
 }

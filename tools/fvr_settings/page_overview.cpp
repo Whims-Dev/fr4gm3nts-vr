@@ -183,7 +183,7 @@ static void HeroCard(DriverLink& link, float width)
 {
     const float h = 150 * S();
     const bool connected = link.StatB("connected"), streaming = link.StatB("streaming");
-    BeginCard("hero", width, h);
+    BeginBox("hero", width, h);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 wp = ImGui::GetWindowPos();
 
@@ -419,7 +419,7 @@ static void UpdateIssues(DriverLink& link, Ui& ui)
 static void TroubleshootCard(DriverLink& link, Ui& ui, float width)
 {
     const double now = ImGui::GetTime();
-    BeginCard("trouble", width);
+    BeginBox("trouble", width);
     const float inner = ImGui::GetContentRegionAvail().x;
     CardLabel("TROUBLESHOOTING");
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -663,7 +663,7 @@ static void UpdateCard(float width)
                       s.state == Updater::State::Ready || (s.state == Updater::State::Failed && newer);
     if (!show)
         return;
-    BeginCard("update", width);
+    BeginBox("update", width);
     const float inner = ImGui::GetContentRegionAvail().x;
     CardLabel("UPDATE AVAILABLE", col::Accent);
     char title[160];
@@ -1137,6 +1137,8 @@ void DrawOverview(DriverLink& link, Ui& ui, float width)
         TroubleshootCard(link, ui, width);
         ImGui::Dummy(ImVec2(0, 4 * S()));
     }
+    FixCard(link, ui, width); // start from the problem
+    ImGui::Dummy(ImVec2(0, 4 * S()));
 
     const bool streaming = link.StatB("streaming");
     const float fps = link.StatF("sendFps");

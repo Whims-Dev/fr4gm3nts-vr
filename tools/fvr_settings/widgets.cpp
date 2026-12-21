@@ -201,14 +201,22 @@ void Tag(const char* text, const ImVec4& color)
 // Transparent outlined button with a faint white fill on hover.
 bool GhostButton(const char* label, ImVec2 padding)
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.07f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.14f));
+    // The watch's square style (2026-12-20): a dark box, a pale outline, and a solid shadow down-right that turns
+    // periwinkle and steps out while pointed at.
+    const ImVec2 size(ImGui::CalcTextSize(label, nullptr, true).x + padding.x * S() * 2, ImGui::GetTextLineHeight() + padding.y * S() * 2);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool hot = ImGui::IsMouseHoveringRect(p, ImVec2(p.x + size.x, p.y + size.y)) && !(ImGui::GetItemFlags() & ImGuiItemFlags_Disabled);
+    const float off = (hot ? 5.0f : 3.5f) * S();
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x + off, p.y + off), ImVec2(p.x + size.x + off, p.y + size.y + off),
+        ImGui::GetColorU32(hot ? col::Accent2 : kSquareShadow), kSquareR * S());
+    ImGui::PushStyleColor(ImGuiCol_Button, kSquareFill);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kSquareHover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.29f, 0.26f, 0.42f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, col::Pale);
     ImGui::PushStyleColor(ImGuiCol_Text, col::Text);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.5f, 1.5f * S()));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(2.0f, 2.0f * S()));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x * S(), padding.y * S()));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 60.0f * S()); // pill
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, kSquareR * S());
     const bool clicked = PillButton(label);
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(5);
@@ -303,12 +311,12 @@ int PageTitleRow(const char* title, const char* sub, float width, std::initializ
 // The one main action on a page: pink pill, dark text, periwinkle offset shadow.
 bool PrimaryButton(const char* label, ImVec2 padding)
 {
-    const float off = 2.5f * S();
+    const float off = 3.5f * S();
     ImGui::PushFont(g_fonts.semibold, ImGui::GetFontSize());
     const ImVec2 size(ImGui::CalcTextSize(label).x + padding.x * S() * 2, ImGui::GetTextLineHeight() + padding.y * S() * 2);
     ImGui::PopFont();
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x + off, p.y + off), ImVec2(p.x + size.x + off, p.y + size.y + off), U32(col::Accent2), size.y * 0.5f);
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x + off, p.y + off), ImVec2(p.x + size.x + off, p.y + size.y + off), ImGui::GetColorU32(col::Accent2), kSquareR * S());
     ImGui::PushStyleColor(ImGuiCol_Button, col::Accent);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.36f, 0.58f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 0.45f, 0.65f, 1.0f));
@@ -316,7 +324,7 @@ bool PrimaryButton(const char* label, ImVec2 padding)
     ImGui::PushStyleColor(ImGuiCol_Text, col::Ink);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.5f, 1.5f * S()));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x * S(), padding.y * S()));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 60.0f * S());
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, kSquareR * S());
     ImGui::PushFont(g_fonts.semibold, ImGui::GetFontSize());
     const bool clicked = PillButton(label);
     ImGui::PopFont();
@@ -326,6 +334,8 @@ bool PrimaryButton(const char* label, ImVec2 padding)
 }
 
 // Begins a rounded, faintly outlined card; content goes inside, then EndCard().
+static std::vector<bool> g_cardBoxed; // per open card: a box (BeginBox) or a flat row (BeginCard)
+
 void BeginCard(const char* id, float width, float height)
 {
     // Flat rows, not boxes: a hairline above, no fill, no outline.
@@ -333,6 +343,7 @@ void BeginCard(const char* id, float width, float height)
         const ImVec2 p = ImGui::GetCursorScreenPos();
         ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + width, p.y), U32(col::Line), 1.0f);
     }
+    g_cardBoxed.push_back(false);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, col::Card);
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
@@ -341,11 +352,38 @@ void BeginCard(const char* id, float width, float height)
         ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | (height <= 0 ? ImGuiChildFlags_AutoResizeY : 0),
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse); // the wheel scrolls the page, not a card that overflows by a pixel
 }
+// A section's card in the watch's square style: a dark box, a soft outline and a solid shadow down-right (presets,
+// checks, the Home page's cards). The setting rows stay flat (BeginCard), so a page isn't a stack of boxes.
+void BeginBox(const char* id, float width, float height)
+{
+    g_cardBoxed.push_back(true);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0)); // (the box is drawn under it in EndCard)
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24 * S(), 20 * S()));
+    ImGui::BeginChild(id, ImVec2(width - 7 * S(), height),
+        ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | (height <= 0 ? ImGuiChildFlags_AutoResizeY : 0),
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+}
+
 void EndCard()
 {
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
+    const bool boxed = !g_cardBoxed.empty() && g_cardBoxed.back();
+    if (!g_cardBoxed.empty())
+        g_cardBoxed.pop_back();
+    if (boxed) { // under the card's own window, which draws after this one
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        const float r = 16 * S(), off = 6 * S();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(ImVec2(a.x + off, a.y + off), ImVec2(b.x + off, b.y + off), U32(kSquareShadow), r);
+        dl->AddRectFilled(a, b, U32(ImVec4(0.067f, 0.055f, 0.118f, 1.0f)), r);
+        dl->AddRect(a, b, U32(ImVec4(0.42f, 0.4f, 0.58f, 1.0f)), r, 0, 2.5f * S());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + 12 * S()); // (room for the shadow)
+        ImGui::Dummy(ImVec2(0, 0)); // (ImGui wants an item after moving the cursor)
+    }
 }
 
 // The small caps label at the top of a card. The first content always starts the same distance below it,
@@ -615,7 +653,7 @@ void LevelsCard(DriverLink& link, Ui& ui, float width)
     }
     ui.talkPeak = std::max(link.Level("micPeak"), ui.talkPeak - 2.0f * dt); // remembers your last few sentences
 
-    BeginCard("levels", width);
+    BeginBox("levels", width);
     const float inner = ImGui::GetContentRegionAvail().x;
     CardLabel("LIVE LEVELS");
     LevelMeter("Your mic (what others hear)", ui.meterRms[0], ui.meterPeak[0], ui.peakHold[0], inner);
@@ -684,10 +722,14 @@ bool SectionPill(const char* label, int icon, bool selected, bool lit, const cha
     const bool hovered = ImGui::IsItemHovered();
     ImGui::PopID();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (selected)
-        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(col::Pale), h * 0.5f);
-    else
-        dl->AddRect(p, ImVec2(p.x + w, p.y + h), U32(hovered ? col::Dim : col::Line), h * 0.5f, 0, 2 * S());
+    const float r = kSquareR * S();
+    if (selected) { // filled pale on a periwinkle shadow (the watch's filled boxes)
+        dl->AddRectFilled(ImVec2(p.x + 4 * S(), p.y + 4 * S()), ImVec2(p.x + w + 4 * S(), p.y + h + 4 * S()), U32(col::Accent2), r);
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(col::Pale), r);
+    } else {
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(hovered ? kSquareHover : kSquareFill), r);
+        dl->AddRect(p, ImVec2(p.x + w, p.y + h), U32(hovered ? col::Dim : col::Line), r, 0, 2 * S());
+    }
     const ImU32 ink = selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim);
     const ImVec2 c(p.x + padL + iconS * 0.5f, p.y + h * 0.5f);
     const float u = iconS / 24.0f, th = 2.2f * u;

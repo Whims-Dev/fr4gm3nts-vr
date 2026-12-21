@@ -249,6 +249,7 @@ struct WristSettings
     // used instead of along/up/side/tilt.
     bool custom = false;
     float pose[3][4] = {};
+    bool setupDone = false; // the first-run setup was finished or skipped (page_setup.cpp)
 };
 
 // One problem the troubleshooting card found: what's wrong, why, and what to do.
@@ -408,7 +409,10 @@ struct Ui
     keys::Keyboard keyboard; // the keyboard card (whoever needs text opens it; RunOverlay shows it)
     bool photoFilesWanted = false; // the Viewfinder card's "Open folder": RunOverlay opens the Files card on the photos
     int gadget = 0; // the Gadgets page's section: 0 Viewfinder, 1 Voice changer
-    int tabLast[5] = { -1, -1, -1, -1, -1 }; // each top tab's sub-page last open (kTabs; -1: its first)
+    int fix = -1;   // Home's "Something wrong?" fix that's open (page_fixes.cpp), -1 none
+    int setupStep = -1;       // the first-run setup's screen (page_setup.cpp), -1 not showing
+    bool setupChecked = false; // whether it was offered this run
+    int tabLast[6] = { -1, -1, -1, -1, -1, -1 }; // each top tab's sub-page last open (kTabs; -1: its first)
 
     // The voice changer's voices (voices.ini next to wrist.ini; the built-in ones aren't saved), the one
     // picked and whether it's on. VoiceSync sends it to the driver whenever it changes.
@@ -650,14 +654,16 @@ struct TabGroup
     const char* icon; // DrawPageIcon's
     const char* pages[3];
 };
-inline constexpr TabGroup kTabs[5] = {
+inline constexpr TabGroup kTabs[6] = {
     { "Home", "Home", { "Overview", "Notifications", "Debug" } },
     { "Picture", "Picture", { "Picture", "Display", nullptr } },
-    { "Sound", "Audio", { "Audio", nullptr, nullptr } },
+    { "Sound", "Audio", { "Audio", "Soundboard", nullptr } },
     { "Body", "Controllers", { "Controllers", "Play space", "Face & eyes" } },
-    { "Watch", "Watch", { "Watch", "Gadgets", "Add-ons" } },
+    { "Watch", "Watch", { "Watch", "Add-ons", nullptr } },
+    { "Gadgets", "Gadgets", { "Gadgets", nullptr, nullptr } }, // (its own: unrelated to the watch, user 2026-12-20)
 };
-inline constexpr const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Gadgets", "Notifications", "Add-ons", "Debug" };
+inline constexpr const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Gadgets", "Notifications", "Add-ons", "Debug",
+    "Soundboard" }; // (new pages go at the end: screenshots and --page use the numbers)
 inline int PageOf(const char* name) // kPages index (0 if none)
 {
     for (int i = 0; i < static_cast<int>(sizeof(kPages) / sizeof(kPages[0])); ++i)
@@ -744,8 +750,14 @@ void DrawScissorsIcon(ImDrawList* dl, ImVec2 c, float size, ImU32 color); // ope
 void Tag(const char* text, const ImVec4& color);
 bool GhostButton(const char* label, ImVec2 padding = ImVec2(18, 10));
 bool PrimaryButton(const char* label, ImVec2 padding = ImVec2(22, 12));
+// The watch's square style, used by the panel's buttons, pills and boxes too (2026-12-20).
+inline const ImVec4 kSquareFill(0.098f, 0.082f, 0.161f, 1.0f);   // a button's or pill's face
+inline const ImVec4 kSquareHover(0.165f, 0.137f, 0.251f, 1.0f);  // ...pointed at
+inline const ImVec4 kSquareShadow(0.169f, 0.153f, 0.282f, 1.0f); // the solid shadow down-right
+inline constexpr float kSquareR = 10;                             // corner radius (times S())
 void BeginCard(const char* id, float width, float height = 0);
 void EndCard();
+void BeginBox(const char* id, float width, float height = 0); // a section's card, boxed (square style); ends with EndCard
 void CardLabel(const char* text, const ImVec4& color = col::Accent);
 void StatCard(const char* id, const char* label, const char* value, const char* unit, const ImVec4& accent, float width,
     const std::vector<float>* history, const char* tag = nullptr, const ImVec4* tagColor = nullptr);
@@ -787,6 +799,12 @@ SettingRow* FindSetting(DriverLink& link, const char* key);
 void ApplyValues(DriverLink& link, Ui& ui, const std::vector<std::pair<const char*, float>>& values, std::string what);
 void ApplyTuneResult(DriverLink& link, Ui& ui);   // page_settings.cpp: applies a finished connection test once
 void TuneProgress(DriverLink& link, float width); // page_settings.cpp: the running test's step and progress bar
+bool ApplyPresetNamed(DriverLink& link, Ui& ui, const char* name); // page_settings.cpp: "Sharpest", "Dark games", "Strong"...
+void FixCard(DriverLink& link, Ui& ui, float width); // page_fixes.cpp: Home's "Something wrong?" guided fixes
+void PictureChoice(DriverLink& link, Ui& ui, float inner); // page_settings.cpp: the picture presets and the connection test
+void MicCheckBody(DriverLink& link, Ui& ui, float inner);  // page_settings.cpp: "Set my mic level" and its result
+void DrawSetup(DriverLink& link, Ui& ui, float width);     // page_setup.cpp: the first-run setup (ui.setupStep >= 0)
+void DrawSoundboardPage(Ui& ui, float width);             // page_settings.cpp: the Sound tab's Soundboard page
 // The Files card set up for the soundboard: add sounds from the PC, or remove them from
 // "Your sounds" (page_settings.cpp).
 files::Request SoundFilesRequest(Ui& ui);

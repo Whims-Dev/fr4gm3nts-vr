@@ -25,6 +25,8 @@ set(FVR_SETTINGS_SOURCES # see fvr_settings/panel.h for what each file holds
     fvr_settings/common.cpp
     fvr_settings/widgets.cpp
     fvr_settings/panel.cpp
+    fvr_settings/page_fixes.cpp
+    fvr_settings/page_setup.cpp
     fvr_settings/page_overview.cpp
     fvr_settings/page_settings.cpp
     fvr_settings/files.cpp

@@ -816,7 +816,7 @@ void Overlay::SoundsAndWatch()
         ui.soundState = std::move(s);
         if (moved) {
             ++cardRt[kCardSound].version;
-            soundsRedraw = visible && ui.page == audioPage;
+            soundsRedraw = visible && (ui.page == audioPage || ui.page == soundboardPage);
         }
     }
     {
