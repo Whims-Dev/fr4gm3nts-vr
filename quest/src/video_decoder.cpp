@@ -52,7 +52,11 @@ bool VideoDecoder::Start(uint32_t width, uint32_t height, std::function<void()> 
 {
     m_width = width;
     m_height = height;
-    m_requestKeyframe = std::move(requestKeyframe);
+    {
+        std::lock_guard l(m_mutex); // (Submit calls it from the network thread)
+        m_requestKeyframe = std::move(requestKeyframe);
+        m_needKeyframe = false;
+    }
 
     media_status_t st = AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
         AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 6, &m_reader); // 3 held + room to acquire
@@ -106,6 +110,7 @@ void VideoDecoder::Submit(ReceivedFrame&& frame)
         // building a backlog that would show up as lag.
         if (m_queue.size() > 6) {
             m_queue.clear();
+            m_needKeyframe = true; // (the next P-frames would decode without the frames they build on)
             if (!frame.keyframe) {
                 if (m_requestKeyframe)
                     m_requestKeyframe();
@@ -164,9 +169,15 @@ void VideoDecoder::ThreadMain()
         {
             std::lock_guard l(m_mutex);
             if (!m_queue.empty()) {
-                if (!m_codec && !m_queue.front().keyframe) {
-                    m_queue.pop_front(); // can't start mid-stream
+                if ((!m_codec || m_needKeyframe) && !m_queue.front().keyframe) {
+                    // Can't start (or go on after a gap) mid-stream. Ask: the PC sends keyframes only when asked,
+                    // and a keyframe lost before the decoder started would otherwise never come.
+                    m_queue.pop_front();
+                    if (m_requestKeyframe)
+                        m_requestKeyframe(); // (at most every 100 ms: NetClient)
                 } else {
+                    if (m_queue.front().keyframe)
+                        m_needKeyframe = false;
                     frame = std::move(m_queue.front());
                     m_queue.pop_front();
                     haveFrame = true;
@@ -209,7 +220,18 @@ void VideoDecoder::ThreadMain()
                 } else {
                     LOGW("decoder input buffer too small (%zu < %zu)", cap, frame.data.size());
                     AMediaCodec_queueInputBuffer(m_codec, static_cast<size_t>(idx), 0, 0, 0, 0);
+                    std::lock_guard l(m_mutex);
+                    m_needKeyframe = true; // (that frame is missing now)
                 }
+            } else if (idx <= AMEDIA_ERROR_BASE) {
+                // The codec is broken (reclaimed in the background, mediaserver restarted, a fatal stream error):
+                // it would fail at once forever. Start again at the next keyframe with a new one.
+                LOGW("decoder failed (%zd): starting it again at the next keyframe", idx);
+                ReleaseCodec();
+                std::lock_guard l(m_mutex);
+                m_queue.clear();
+                if (m_requestKeyframe)
+                    m_requestKeyframe();
             } else {
                 // Decoder full: put the frame back and try again after draining output.
                 std::lock_guard l(m_mutex);
@@ -242,6 +264,13 @@ void VideoDecoder::ThreadMain()
                 AMediaFormat* f = AMediaCodec_getOutputFormat(m_codec);
                 LOGI("decoder output format: %s", AMediaFormat_toString(f));
                 AMediaFormat_delete(f);
+            } else if (out <= AMEDIA_ERROR_BASE) { // (see the input side)
+                LOGW("decoder output failed (%zd): starting it again at the next keyframe", out);
+                ReleaseCodec();
+                std::lock_guard l(m_mutex);
+                m_queue.clear();
+                if (m_requestKeyframe)
+                    m_requestKeyframe();
             }
         }
 

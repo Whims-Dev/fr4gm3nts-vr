@@ -85,7 +85,7 @@ std::string UdpPortOwner(unsigned short port)
             DWORD len = MAX_PATH;
             if (QueryFullProcessImageNameW(h, 0, path, &len)) {
                 std::filesystem::path p(path);
-                name = p.stem().string();
+                name = text::Utf8(p.stem().wstring());
             }
             CloseHandle(h);
         }

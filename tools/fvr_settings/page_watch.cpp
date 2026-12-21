@@ -201,6 +201,8 @@ static void WristCard(Ui& ui, float width)
         fresh.batteries = w.batteries;
         fresh.lyrics = w.lyrics;
         fresh.lookToShow = w.lookToShow;
+        fresh.hills = w.hills;
+        fresh.watchSize = w.watchSize;
         std::copy(std::begin(w.cards), std::end(w.cards), std::begin(fresh.cards));
         w = fresh;
     }
@@ -214,11 +216,55 @@ static void WristCard(Ui& ui, float width)
         SaveWristSoon(ui);
 }
 
+// The sky behind the clock: two little pictures of it, at sunset.
+static void SkyRow(WristSettings& w, bool enabled)
+{
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float full = ImGui::GetContentRegionAvail().x, s = S();
+    const float picW = std::min(300 * s, full * 0.28f), picH = picW * 0.32f, gap = 20 * s, rowH = 14 * s + picH + 12 * s + g_fonts.base * 1.5f + 8 * s;
+    const float picsX = p.x + full - 2 * picW - gap;
+    dl->AddLine(p, ImVec2(p.x + full, p.y), U32(col::Line), 1.0f);
+    ImGui::BeginDisabled(!enabled);
+    const float alpha = enabled ? 1.0f : 0.45f;
+    dl->AddText(g_fonts.semibold, g_fonts.base, ImVec2(p.x, p.y + 14 * s), U32(col::Text, alpha), "Sky");
+    dl->AddText(g_fonts.regular, g_fonts.base * 0.85f, ImVec2(p.x, p.y + 14 * s + g_fonts.base * 1.5f), U32(col::Dim, alpha),
+        "What's behind the clock. It follows the real time of day, with sunrise, sunset and night.", nullptr, picsX - p.x - 40 * s);
+    for (int i = 0; i < 2; ++i) {
+        const bool on = w.hills == (i == 1);
+        const ImVec2 a(picsX + i * (picW + gap), p.y + 14 * s), b(a.x + picW, a.y + picH);
+        ImGui::SetCursorScreenPos(a);
+        if (ImGui::InvisibleButton(i ? "##sky_hills" : "##sky_city", ImVec2(picW, picH + 12 * s + g_fonts.base * 1.4f)))
+            w.hills = i == 1;
+        const bool hover = ImGui::IsItemHovered();
+        if (on)
+            dl->AddRectFilled(ImVec2(a.x + 4 * s, a.y + 4 * s), ImVec2(b.x + 4 * s, b.y + 4 * s), U32(col::Accent, alpha), 8 * s);
+        const float bandW = picH * 600.0f / 98.0f, middle = (a.x + b.x) * 0.5f; // the middle of the whole picture
+        dl->PushClipRect(a, b, true);
+        DrawSky(dl, ImVec2(middle - bandW * 0.48f, a.y), ImVec2(middle + bandW * 0.52f, b.y), 0, 18.6f, i == 1, middle);
+        dl->PopClipRect();
+        if (!enabled)
+            dl->AddRectFilled(a, b, U32(col::Bg, 0.55f));
+        dl->AddRect(a, b, U32(on ? col::Good : hover ? col::Text : col::Line, alpha), 6 * s, 0, (on ? 3.5f : 2.5f) * s);
+        const float ty = b.y + 12 * s + g_fonts.base * 0.6f, r = 9 * s;
+        const ImVec2 dot(a.x + r, ty);
+        dl->AddCircle(dot, r - 1.5f * s, U32(on ? col::Good : col::Dim, alpha), 24, (on ? 5.0f : 2.0f) * s);
+        const float tx = a.x + 2 * r + 10 * s;
+        dl->AddText(g_fonts.semibold, g_fonts.base, ImVec2(tx, CapsY(g_fonts.semibold, g_fonts.base, ty)), U32(on ? col::Text : col::Dim, alpha), i ? "Hills" : "City");
+        if (!i)
+            dl->AddText(g_fonts.regular, g_fonts.base * 0.85f,
+                ImVec2(tx + g_fonts.semibold->CalcTextSizeA(g_fonts.base, FLT_MAX, 0, "City").x + 10 * s, CapsY(g_fonts.regular, g_fonts.base * 0.85f, ty)), U32(col::Dim, alpha), "Default");
+    }
+    ImGui::EndDisabled();
+    ImGui::SetCursorScreenPos(p);
+    ImGui::Dummy(ImVec2(full, rowH));
+}
+
 void DrawWatchPage(Ui& ui, float width)
 {
     WristSettings& w = ui.wrist;
     const WristSettings def;
-    const bool atDefaults = w.watch == def.watch && w.media == def.media && w.batteries == def.batteries && w.lyrics == def.lyrics && w.lookToShow == def.lookToShow &&
+    const bool atDefaults = w.watch == def.watch && w.media == def.media && w.batteries == def.batteries && w.lyrics == def.lyrics && w.hills == def.hills && w.watchSize == def.watchSize && w.lookToShow == def.lookToShow &&
                             w.hand == def.hand && w.size == def.size && w.preview == def.preview && !w.custom && w.along == def.along &&
                             w.up == def.up && w.side == def.side && w.tilt == def.tilt;
     if (PageTitleRow("Watch", "on your wrist", width, { { "Reset page", !atDefaults } }) == 0) {
@@ -233,13 +279,14 @@ void DrawWatchPage(Ui& ui, float width)
     BeginCard("watch", width);
     CardLabel("SHOW");
     ToggleRow("watch", "Watch", "Time and date on your wrist. Add-ons show under it.", &w.watch, true, true);
+    SkyRow(w, w.watch);
     ToggleRow("media", "Media",
         "What's playing on the PC (Spotify, browsers, anything in Windows' media controls), with previous, play/pause and "
         "next, the cover and how far along the song is. Point your other controller at a button and pull the trigger; on the "
         "progress bar, that jumps to that spot.",
         &w.media, w.watch, false);
     ToggleRow("lyrics", "Lyrics",
-        "Timed lyrics under the song, line by line. They come from lrclib.net, an open lyrics site: when this is on, it is sent "
+        "Timed lyrics in the song box, line by line: pull the watch's bottom right corner to its largest size. They come from lrclib.net, an open lyrics site: when this is on, it is sent "
         "each song's title, artist, album and length.",
         &w.lyrics, w.watch && w.media, false);
     ToggleRow("batteries", "Batteries", "Headset, controllers and trackers that report their battery to SteamVR.", &w.batteries, w.watch, false);
@@ -247,7 +294,7 @@ void DrawWatchPage(Ui& ui, float width)
         "Fades in as you turn your wrist toward you. Always shown while the SteamVR menu is open, so you can move it.", &w.lookToShow, true,
         false);
     EndCard();
-    if (before.watch != w.watch || before.media != w.media || before.batteries != w.batteries || before.lyrics != w.lyrics || before.lookToShow != w.lookToShow) {
+    if (before.watch != w.watch || before.media != w.media || before.batteries != w.batteries || before.lyrics != w.lyrics || before.hills != w.hills || before.lookToShow != w.lookToShow) {
         ++ui.wristVersion;
         if (ui.addons)
             SaveWrist(ui.addons->Folder(), w);

@@ -1,6 +1,8 @@
 // --screenshot: renders a page (optionally with demo data) to PNG, for checking the design.
 
 #include "panel.h"
+#include "moves.h"
+#include "desk.h"
 #include "dock.h"
 
 #include <sstream>
@@ -260,6 +262,73 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     // The watch, with fixed sample content (--no-watch: without it; --no-media: nothing playing).
     ui.wrist.watch = !g_shotNoWatch;
     ui.watch.time = std::getenv("FVR_SHOT_CLOCK") ? std::getenv("FVR_SHOT_CLOCK") : "21:55"; // e.g. "12:11 PM"
+    {
+        int hour = 0, minute = 0; // the sky for that time (FVR_SHOT_HILLS=1: over the hills)
+        std::sscanf(ui.watch.time.c_str(), "%d:%d", &hour, &minute);
+        if (ui.watch.time.find('M') != std::string::npos)
+            hour = hour % 12 + (ui.watch.time.find('P') != std::string::npos ? 12 : 0);
+        ui.watch.hour = hour + minute / 60.0f;
+    }
+    if (const char* size = std::getenv("FVR_SHOT_SIZE")) // 0 small, 1 medium, 2 large; in between too
+        ui.watchLevel = static_cast<float>(std::atof(size));
+    if (const char* pull = std::getenv("FVR_SHOT_PULL")) { // a button being pulled off, that far (2: loose); out_pull.png
+        ui.pull.target = kWatchSound;
+        ui.pull.stretch = static_cast<float>(std::atof(pull));
+        ui.pull.phase = ui.pull.stretch > 1 ? 2 : 1;
+        ui.pull.stretch = ui.pull.phase == 2 ? 0.0f : ui.pull.stretch;
+        ui.pull.dir = ImVec2(0.8f, -0.6f);
+        ui.pull.flat = 1;
+        ui.pull.looseAt = media::SteadyNow() - 0.1;
+    }
+    // FVR_SHOT_DESK=<n>: the first n things in the picker's list in VR (real ones from this PC), the picker open; out_windows.png,
+    // out_desk0.png.. (the pictures), out_deskbar.png. FVR_SHOT_PAGE=1|2: the watch's Windows or Voice page.
+    static desk::Desk shotDesk;
+    if (std::getenv("FVR_SHOT_DESK") || std::getenv("FVR_SHOT_DESK_BUTTON")) {
+        shotDesk.Start(device.Get(), context.Get(), false);
+        ui.desk = &shotDesk;
+    }
+    if (const char* n = std::getenv("FVR_SHOT_DESK")) {
+        static std::vector<std::string> nowhere; // (never moves the real mouse)
+        shotDesk.dryRun = &nowhere;
+        shotDesk.WantList(true);
+        desk::Desk::Frame f;
+        f.headValid = true;
+        f.head = { { { 1, 0, 0, 0 }, { 0, 1, 0, 1.6f }, { 0, 0, 1, 0 } } };
+        for (int i = 0; i < 400 && shotDesk.List().empty(); ++i) {
+            shotDesk.Update(f);
+            Sleep(10);
+        }
+        for (int i = 0; i < std::min(std::atoi(n), static_cast<int>(shotDesk.List().size())); ++i)
+            shotDesk.Toggle(shotDesk.List()[i].source, true);
+        f.hand[1] = true; // pointing straight ahead, at the first one
+        f.tip[1] = f.pose[1] = f.head;
+        double spent = 0, worst = 0;
+        for (int i = 0; i < 200; ++i) {
+            const double t = media::SteadyNow();
+            shotDesk.Update(f);
+            const double ms = (media::SteadyNow() - t) * 1000;
+            if (i >= 40) // (starting takes longer)
+                spent += ms, worst = std::max(worst, ms);
+            Sleep(10);
+        }
+        Log("deskstats: %zu windows, %.3f ms a frame, %.2f ms at worst", shotDesk.Windows().size(), spent / 160, worst);
+        if (std::getenv("FVR_SHOT_DESK_NOTE") && !shotDesk.Windows().empty()) { // as if the last one was minimized
+            desk::Window& w = *shotDesk.Windows().back();
+            w.source.minimized = w.noteStale = true;
+        }
+        ui.extras = shotDesk.Draws();
+        for (const auto& w : shotDesk.Windows())
+            Log("desk: %d x %d, %.2f m wide, at %.2f %.2f %.2f", w->w, w->h, w->width, w->world.m[0][3], w->world.m[1][3], w->world.m[2][3]);
+        ui.wrist.cards[kCardWindows].floating = ui.wrist.cards[kCardWindows].open = true;
+        if (const char* hover = std::getenv("FVR_SHOT_DESK_HOVER"))
+            ui.cards[kCardWindows].mediaHover[1] = std::atoi(hover);
+    }
+    if (const char* open = std::getenv("FVR_SHOT_PAGE"))
+        ui.watchPage = std::atoi(open);
+    ui.watchStretching = std::getenv("FVR_SHOT_STRETCH") != nullptr;
+    ui.wrist.hills = std::getenv("FVR_SHOT_HILLS") != nullptr;
+    if (const char* t = std::getenv("FVR_CHAOS_T")) // (frames of an animation: the outlines boil 8 times a second)
+        g_inkFrame = static_cast<int>(std::atof(t) * 8) % kInkFrames;
     ui.watch.date = "29/11/2026\nSunday";
     ui.watch.session = "2h 14m";
     if (!g_shotNoMedia)
@@ -456,7 +525,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
     ui.wrist.cards[kCardPhoto].floating = true;
     // Notifications in VR: FVR_SHOT_POPUP=chip|card|leaving pops the newest up (FVR_SHOT_POPUP_T=<s>:
     // that far into the phase; FVR_SHOT_POPUP_HOVER=<n>: pointing at button n; FVR_SHOT_POPUP_MORE=<n>);
-    // FVR_SHOT_LIST=1 opens the list card (FVR_SHOT_LIST_TAB, FVR_SHOT_LIST_HOVER=<n>).
+    // FVR_SHOT_LIST=1 opens the list card (FVR_SHOT_LIST_TAB, FVR_SHOT_LIST_HOVER=<n>, FVR_SHOT_LIST_EYE=<x,y,n>).
     ui.wrist.cards[kCardPopup].floating = ui.wrist.cards[kCardAlerts].floating = true;
     if (const char* p = std::getenv("FVR_SHOT_POPUP"); p && !alertStore.List().empty()) {
         const std::string ph = p;
@@ -531,6 +600,9 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             ui.alertsTab = std::atoi(tab);
         if (const char* hover = std::getenv("FVR_SHOT_LIST_HOVER"))
             ui.cards[kCardAlerts].mediaHover[1] = std::atoi(hover);
+        if (const char* eye = std::getenv("FVR_SHOT_LIST_EYE")) // looked at: the eyes at x,y (px), on button n ("x,y,n"; 7: the x)
+            if (Ui::CardView& list = ui.cards[kCardAlerts]; std::sscanf(eye, "%f,%f,%d", &list.eye.x, &list.eye.y, &list.eyeHover) == 3)
+                list.eyeOn = true;
     }
     // The Buttons card: FVR_SHOT_BUTTONS=1 open, =edit picking favorites; FVR_SHOT_BUTTONS_HOVER=<n>: on its n-th target
     // (0: the pill); FVR_SHOT_BUTTONS_SCROLL=<px>; FVR_SHOT_BUTTONS_FULL=1: one too many was starred.
@@ -716,6 +788,74 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             rtvs[k] = cardTextures[k].rtv.Get();
         RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, rtvs);
     }
+    if (const char* t = std::getenv("FVR_SHOT_DESKTEST"))
+        RunDeskTest(device.Get(), context.Get(), out.parent_path() / (out.stem().string() + ".txt"), *t == '2');
+    if (std::getenv("FVR_SHOT_MOVES")) { // a made-up hand stretches the watch and pulls Sounds off and back: out_000_w.png / _p.png, and out.txt
+        WatchMoves moves;
+        moves.Start(device.Get(), ui);
+        std::ofstream log(out.parent_path() / (out.stem().string() + ".txt"));
+        float hx = 0.10f, hy = 0, u = 0, v = 0; // the hand (meters, the watch's middle is 0,0), and where its laser is on the watch
+        bool down = false;
+        ui.watchLevel = 1;
+        ui.wrist.watchSize = 1;
+        constexpr float dt = 1 / 90.0f, width = 0.13f;
+        double clock = 0;
+        for (int i = 0; i < 540; ++i, clock += dt) {
+            const float t = i * dt;
+            WatchMoves::Frame f;
+            f.dt = dt;
+            f.watch = f.hand[1] = f.aims[1] = true;
+            f.widthM = width * g_watchZoom;
+            f.wearerPose = f.overlay = f.tip[1] = f.head = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
+            f.headValid = true;
+            f.head.m[2][3] = 0.4f;
+            const float px = f.widthM / kHudWidth;
+            auto ease = [&](float a, float b) { const float k = std::clamp((t - a) / (b - a), 0.0f, 1.0f); return k * k * (3 - 2 * k); };
+            int grab = -1;
+            if (t < 2.4f) { // the corner: out to large, then in to small, then back to medium
+                const float way = ease(0.2f, 0.6f) * 0.05f - ease(0.9f, 1.4f) * 0.13f + ease(1.7f, 2.1f) * 0.08f;
+                static float x0 = 0, y0 = 0;
+                if (i == 9) {
+                    x0 = (ui.hudCards[0].z - 320) * px, y0 = (ui.hudCards[0].w - kHudAnchorY) * px;
+                    grab = kWatchCorner;
+                }
+                u = 320 + (x0 + way * 0.35f) / px, v = kHudAnchorY + (y0 + way) / px;
+                down = i >= 9 && t < 2.2f;
+            } else { // Sounds: pulled up and to the right, carried out, let go near the watch again
+                const ImVec4& b = ui.watchButtons[kWatchSound];
+                static float sx = 0, sy = 0;
+                if (i == 225) {
+                    sx = ((b.x + b.z) * 0.5f - 320) * px, sy = (kHudHeight * 0.5f - (b.y + b.w) * 0.5f) * px;
+                    grab = kWatchSound;
+                }
+                const float out_ = ease(2.6f, 3.5f), back = ease(4.2f, 4.9f);
+                hx = sx + 0.16f * (out_ - back), hy = sy + 0.12f * (out_ - back);
+                down = i >= 225 && t < 5.1f;
+            }
+            f.tip[1].m[0][3] = hx;
+            f.tip[1].m[1][3] = hy;
+            f.tip[1].m[2][3] = 0.06f;
+            f.trigger[1] = down ? 1.0f : 0.0f;
+            f.u[1] = u;
+            f.v[1] = v;
+            if (grab >= 0)
+                log << "# grab " << grab << " " << moves.Grab(ui, f, 1, grab) << "\n";
+            const WatchMoves::Result r = moves.Update(ui, f);
+            if (r.press >= 0 || r.open >= 0 || r.save || r.buzz[0] || r.buzz[1])
+                log << "# t " << t << " press " << r.press << " open " << r.open << " save " << r.save << " buzz " << r.buzz[0] << r.buzz[1] << " size " << ui.wrist.watchSize << "\n";
+            ID3D11RenderTargetView* none[kCardCount] = {};
+            RenderTo(context.Get(), nullptr, link, ui, hudTexture.rtv.Get(), false, none, moves.Target(ui));
+            if (i % 3)
+                continue;
+            char n[16];
+            snprintf(n, sizeof(n), "_%03d", i / 3);
+            SavePng(device.Get(), context.Get(), hudTexture.texture.Get(), out.parent_path() / (out.stem().string() + n + "_w.png"));
+            if (ui.pull.phase)
+                SavePng(device.Get(), context.Get(), moves.Texture().texture.Get(), out.parent_path() / (out.stem().string() + n + "_p.png"));
+            log << i / 3 << " " << g_watchZoom << " " << ui.watchLevel << " " << ui.pull.phase << " " << moves.At()[0] << " " << moves.At()[1] << " " << moves.Roll() << " " << hx << " " << hy << " "
+                << r.lean.m[0][1] << " " << r.lean.m[2][0] << " " << r.lean.m[2][1] << " " << ui.hudCards[0].z << " " << ui.hudCards[0].w << " " << u << " " << v << " " << down << "\n";
+        }
+    }
     bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);
     if (addonHost.HasHud() || ui.wrist.watch) { // the wrist display too, next to it
         std::filesystem::path hudOut = out;
@@ -726,8 +866,22 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
         if (!ui.wrist.cards[k].open)
             continue;
         std::filesystem::path cardOut = out;
-        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardPopup ? "_popup.png" : k == kCardAlerts ? "_list.png" : k == kCardVoice ? "_voice.png" : k == kCardTalk ? "_talk.png" : k == kCardButtons ? "_buttons.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
+        cardOut.replace_filename(out.stem().string() + (k == kCardStats ? "_stats.png" : k == kCardMedia ? "_media.png" : k == kCardSound ? "_sound.png" : k == kCardFiles ? "_files.png" : k == kCardKeyboard ? "_keys.png" : k == kCardPhoto ? "_photo.png" : k == kCardPopup ? "_popup.png" : k == kCardAlerts ? "_list.png" : k == kCardVoice ? "_voice.png" : k == kCardTalk ? "_talk.png" : k == kCardButtons ? "_buttons.png" : k == kCardWindows ? "_windows.png" : k == kCardAddon ? "_panel.png" : "_panel" + std::to_string(k - kCardAddon + 1) + ".png"));
         ok = SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), cardOut) && ok;
+    }
+    if (ui.desk) {
+        int i = 0;
+        for (const auto& w : ui.desk->Windows())
+            if (w->picture.texture)
+                SavePng(device.Get(), context.Get(), w->picture.texture.Get(), out.parent_path() / (out.stem().string() + "_desk" + std::to_string(i++) + ".png"));
+        for (const Extra& e : ui.extras) {
+            ComPtr<ID3D11Resource> target;
+            ComPtr<ID3D11Texture2D> texture;
+            e.rtv->GetResource(&target);
+            if (SUCCEEDED(target.As(&texture)))
+                SavePng(device.Get(), context.Get(), texture.Get(), out.parent_path() / (out.stem().string() + (e.id < 0 ? "_deskbar.png" : "_desknote.png")));
+        }
+        ui.desk->Stop();
     }
     link.Stop();
     ImGui_ImplDX11_Shutdown();

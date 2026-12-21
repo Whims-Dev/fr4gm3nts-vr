@@ -40,6 +40,8 @@ struct Member
     bool deafened = false;
     bool serverMuted = false, serverDeafened = false; // (the part of those the server did)
     bool me = false;
+    float volume = 100;    // how loud you have them, 0..200
+    bool Quiet() const { return muted || deafened; }
 };
 
 struct Voice
@@ -67,6 +69,8 @@ public:
     // What they do shows at once; what Discord says afterwards wins.
     void PressMute();
     void PressDeaf();
+    void SetVolume(const std::string& id, float volume); // a friend's, for you only (0..200)
+    void Leave();
     void AuthorizeAgain(); // after Denied: ask in Discord once more
 
 private:
@@ -78,7 +82,7 @@ private:
     std::atomic<uint64_t> m_version{ 1 };
     std::atomic<bool> m_run{ false };
     std::atomic<bool> m_authorizeAgain{ false };
-    std::deque<std::string> m_commands; // SET_VOICE_SETTINGS args waiting to go out
+    std::deque<std::pair<std::string, std::string>> m_commands; // waiting to go out: the command, its args
     std::thread m_thread;
 };
 

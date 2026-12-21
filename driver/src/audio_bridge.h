@@ -158,6 +158,7 @@ private:
     std::atomic<uint64_t> m_packetsSent{ 0 };
     std::atomic<uint64_t> m_micPackets{ 0 };
     std::atomic<uint64_t> m_micUnderruns{ 0 };
+    std::mutex m_formatMutex; // guards the two format names below
     std::string m_captureFormat;
     std::string m_micFormat;
     uint32_t m_sequence = 0;

@@ -1058,6 +1058,13 @@ void App::RenderFrame()
             eyeW = (static_cast<int32_t>(eyeW * fit) + 1) & ~1;
             eyeH = (static_cast<int32_t>(eyeH * fit) + 1) & ~1;
         }
+        // Nor bigger than the runtime can make at all (even with the cap off): the swapchain would fail.
+        const float maxW = static_cast<float>(m_viewConfig[0].maxImageRectWidth), maxH = static_cast<float>(m_viewConfig[0].maxImageRectHeight);
+        const float fitMax = std::min({ 1.0f, maxW > 0 ? maxW / eyeW : 1.0f, maxH > 0 ? maxH / eyeH : 1.0f });
+        if (fitMax < 1.0f) {
+            eyeW = static_cast<int32_t>(eyeW * fitMax) & ~1;
+            eyeH = static_cast<int32_t>(eyeH * fitMax) & ~1;
+        }
     }
     static const proto::EyeFoveation kNoFoveation{ 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f };
     if (m_swapchains[0].handle == XR_NULL_HANDLE || m_swapchains[0].width != eyeW || m_swapchains[0].height != eyeH)
@@ -1210,7 +1217,8 @@ void App::RenderFrame()
             const int32_t drawW = lite ? sc.width / 2 : sc.width, drawH = lite ? sc.height / 2 : sc.height;
             if (draw) {
                 uint32_t index = 0;
-                xrAcquireSwapchainImage(sc.handle, nullptr, &index);
+                if (sc.handle == XR_NULL_HANDLE || XR_FAILED(xrAcquireSwapchainImage(sc.handle, nullptr, &index)) || index >= sc.images.size())
+                    continue; // (no image to draw into: CreateSwapchains failed, and said so)
                 XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
                 wi.timeout = XR_INFINITE_DURATION;
                 xrWaitSwapchainImage(sc.handle, &wi);

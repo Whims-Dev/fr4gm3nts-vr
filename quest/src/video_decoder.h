@@ -84,6 +84,7 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::deque<ReceivedFrame> m_queue;
+    bool m_needKeyframe = false; // (under m_mutex) a frame went missing: drop P-frames until a keyframe
 
     // frameIndex -> tracking timestamp, for pictures in flight through the decoder.
     static constexpr int kMetaRing = 64;

@@ -75,6 +75,8 @@ struct Request
     Field* field = nullptr;
     std::function<void()> enter;   // Enter pressed
     std::function<void()> closed;  // the keyboard was closed
+    // Instead of a field: every key goes here, as a Windows key code or (code 0) a character, with the held modifiers.
+    std::function<void(int code, wchar_t character, bool shift, bool ctrl, bool alt, bool win)> raw;
 };
 
 // What the pointer can press, in the card's pixels (rebuilt every time it's drawn).
@@ -90,6 +92,7 @@ public:
     void Open(Request request);
     void Close();
     bool IsOpen() const { return m_open; }
+    bool Raw() const { return m_open && m_req.raw != nullptr; }
     Field* GetField() const { return m_req.field; }
     void Press(int target);
     bool Repeats(int target) const; // held down, it presses again (Backspace, Delete, arrows)

@@ -37,12 +37,11 @@ void Field::Replace(int from, int to, const std::string& s)
 {
     std::string add = s;
     const size_t room = maxLength > m_text.size() - (to - from) ? maxLength - (m_text.size() - (to - from)) : 0;
-    if (add.size() > room) { // (cut on a character boundary)
-        add.resize(room);
-        while (!add.empty() && IsCont(add.back()))
-            add.pop_back();
-        if (!add.empty() && (static_cast<unsigned char>(add.back()) & 0xC0) == 0xC0)
-            add.pop_back();
+    if (add.size() > room) { // (cut on a character boundary: back off only a character the cut would split)
+        size_t cut = room;
+        while (cut > 0 && IsCont(add[cut]))
+            --cut;
+        add.resize(cut);
     }
     m_text.replace(from, to - from, add);
     m_caret = m_anchor = from + static_cast<int>(add.size());
@@ -310,6 +309,56 @@ void Keyboard::Press(int target)
         return;
     const Target t = targets[target];
     Field* f = m_req.field;
+    if (m_req.raw) {
+        const std::function<void(int, wchar_t, bool, bool, bool, bool)> raw = m_req.raw;
+        if (t.row < 0) {
+            const Shortcut s = static_cast<Shortcut>(t.col);
+            if (s == Shortcut::Close) {
+                Close();
+                return;
+            }
+            raw(0, L"axcvzy"[t.col], false, true, false, false); // (in the row's order: select all, cut, copy, paste, undo, redo)
+            Bump();
+            return;
+        }
+        const Key& k = Layout()[t.row][t.col];
+        int code = 0;
+        switch (k.kind) {
+        case Kind::Shift: shift = !shift; Bump(); return;
+        case Kind::Ctrl: ctrl = !ctrl; Bump(); return;
+        case Kind::Alt: alt = !alt; Bump(); return;
+        case Kind::Win: win = !win; Bump(); return;
+        case Kind::Caps: caps = !caps; Bump(); return;
+        case Kind::Enter: code = VK_RETURN; break;
+        case Kind::Tab: code = VK_TAB; break;
+        case Kind::Space: code = VK_SPACE; break;
+        case Kind::Backspace: code = VK_BACK; break;
+        case Kind::Delete: code = VK_DELETE; break;
+        case Kind::Left: code = VK_LEFT; break;
+        case Kind::Right: code = VK_RIGHT; break;
+        case Kind::Up: code = VK_UP; break;
+        case Kind::Down: code = VK_DOWN; break;
+        case Kind::PageUp: code = VK_PRIOR; break;
+        case Kind::PageDown: code = VK_NEXT; break;
+        case Kind::End: code = VK_END; break;
+        case Kind::Char: break;
+        }
+        if (code) {
+            raw(code, 0, shift, ctrl, alt, win);
+        } else {
+            const char c = k.label[0];
+            const bool letter = c >= 'a' && c <= 'z';
+            if (ctrl || alt || win) // a shortcut: the key, with them held
+                raw(0, static_cast<wchar_t>(c), shift, ctrl, alt, win);
+            else if (letter)
+                raw(0, static_cast<wchar_t>(shift != caps ? c - 'a' + 'A' : c), false, false, false, false);
+            else
+                raw(0, static_cast<wchar_t>(shift && k.shifted[0] ? k.shifted[0] : c), false, false, false, false);
+        }
+        shift = ctrl = alt = win = false;
+        Bump();
+        return;
+    }
     if (t.row < 0) { // the shortcut row
         const Shortcut s = static_cast<Shortcut>(t.col);
         if (s == Shortcut::Close) {

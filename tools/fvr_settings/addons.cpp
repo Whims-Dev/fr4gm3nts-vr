@@ -4,6 +4,7 @@
 #include "appvolume.h"
 #include "osc_copy.h"
 #include "updater.h"
+#include "text.h"
 
 #include <lua.hpp>
 
@@ -27,6 +28,28 @@ namespace addons {
 namespace {
 
 Host* g_host = nullptr; // the one host; Lua callbacks reach it through here
+
+// A file name as text. The way it always was (the ANSI code page: names saved in settings and the disabled list
+// still match), but a name that code page can't spell (an emoji) comes as UTF-8 instead of throwing.
+std::string PathText(const fs::path& p)
+{
+    try {
+        return p.string();
+    } catch (const std::system_error&) {
+        return text::Utf8(p.wstring());
+    }
+}
+
+// A global, read without running any metamethod. The host reads add-ons' globals outside a protected call, where
+// an error ends the whole panel: an add-on's own __index on _G (the "strict mode" idiom) would throw there.
+int RawGlobal(lua_State* L, const char* name)
+{
+    lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+    lua_pushstring(L, name);
+    const int type = lua_rawget(L, -2);
+    lua_remove(L, -2);
+    return type;
+}
 
 double Now()
 {
@@ -461,7 +484,7 @@ struct Api
         return 1;
     }
     // watch.buttons(list): buttons on the watch, replacing this add-on's earlier ones.
-    // { id, icon, name, info, color, dim, active, enabled }; up to 6 each.
+    // { id, icon, name, info, color, dim, active, enabled, more }; up to 6 each.
     static int WatchButtons(lua_State* L)
     {
         luaL_checktype(L, 1, LUA_TTABLE);
@@ -499,6 +522,7 @@ struct Api
                 b.dim = flag("dim", false);
                 b.active = flag("active", false);
                 b.enabled = flag("enabled", true);
+                b.more = flag("more", false);
                 list.push_back(std::move(b));
             }
             lua_pop(L, 1);
@@ -1098,10 +1122,14 @@ struct Api
     }
     static bool fvr_replaying(lua_State* L)
     {
-        lua_getglobal(L, "fvr");
-        lua_getfield(L, -1, "replaying");
-        const bool r = lua_toboolean(L, -1) != 0;
-        lua_pop(L, 2);
+        bool r = false;
+        if (RawGlobal(L, "fvr") == LUA_TTABLE) {
+            lua_pushstring(L, "replaying");
+            lua_rawget(L, -2);
+            r = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
         return r;
     }
     static int HudClear(lua_State* L)
@@ -1143,7 +1171,7 @@ void Host::TakeOscCopy()
     for (auto& a : m_addons) {
         if (a->fileName != r.owner || !a->enabled || !a->L || a->catchUp != 0)
             continue;
-        if (lua_getglobal(a->L, "on_osc_copied") == LUA_TFUNCTION) {
+        if (RawGlobal(a->L, "on_osc_copied") == LUA_TFUNCTION) {
             lua_pushinteger(a->L, r.sent);
             if (r.error.empty())
                 lua_pushnil(a->L);
@@ -1225,7 +1253,7 @@ void Host::Start(const fs::path& bundled)
     std::string installed = ReadFile(marker);
     bool markerChanged = false;
     for (const auto& e : fs::directory_iterator(bundled, ec)) {
-        const std::string name = e.path().filename().string();
+        const std::string name = PathText(e.path().filename());
         if (name != "README.md") // add-ons come from the store; only the guide for writing your own goes here
             continue;
         if (installed.find(name + "\n") != std::string::npos)
@@ -1251,7 +1279,7 @@ void Host::Start(const fs::path& bundled)
         bool hashesChanged = false;
         auto find = [&](const std::string& n) { return std::find_if(hashes.begin(), hashes.end(), [&](const auto& e) { return e.first == n; }); };
         for (const auto& e : fs::directory_iterator(bundled, ec)) {
-            const std::string name = e.path().filename().string();
+            const std::string name = PathText(e.path().filename());
             if (e.path().extension() != ".lua" && name != "README.md")
                 continue;
             const fs::path mine = m_folder / name;
@@ -1340,7 +1368,7 @@ void Host::SetSetting(Addon& a, const std::string& id, const std::string& value)
         m_savedSettings[a.fileName][id] = value;
         SaveSettings();
         Log("add-ons: " + a.fileName + " setting " + id + " changed");
-        if (a.L && a.error.empty() && lua_getglobal(a.L, "on_setting") == LUA_TFUNCTION) {
+        if (a.L && a.error.empty() && RawGlobal(a.L, "on_setting") == LUA_TFUNCTION) {
             lua_pushstring(a.L, id.c_str());
             Api::PushSetting(a.L, s, value);
             Call(a, "on_setting", 2);
@@ -1356,7 +1384,7 @@ void Host::PressSetting(Addon& a, const std::string& id, const std::string& valu
 {
     if (!a.L || !a.enabled || !a.error.empty())
         return;
-    if (lua_getglobal(a.L, "on_setting") == LUA_TFUNCTION) {
+    if (RawGlobal(a.L, "on_setting") == LUA_TFUNCTION) {
         lua_pushstring(a.L, id.c_str());
         Api::PushValue(a.L, value);
         Call(a, "on_setting", 2);
@@ -1399,8 +1427,8 @@ void Host::Scan()
         if (it == m_addons.end()) {
             auto a = std::make_unique<Addon>();
             a->file = f;
-            a->fileName = f.filename().string();
-            a->name = f.stem().string();
+            a->fileName = PathText(f.filename());
+            a->name = PathText(f.stem());
             a->enabled = std::find(m_disabled.begin(), m_disabled.end(), a->fileName) == m_disabled.end();
             a->modified = FileTime(f);
             Addon* raw = a.get();
@@ -1511,7 +1539,7 @@ void Host::Load(Addon& a)
     if (!Call(a, "loading", 0))
         return;
 
-    if (lua_getglobal(L, "addon") == LUA_TTABLE) {
+    if (RawGlobal(L, "addon") == LUA_TTABLE) {
         auto field = [&](const char* key, std::string* out) {
             if (lua_getfield(L, -1, key) == LUA_TSTRING)
                 *out = lua_tostring(L, -1);
@@ -1546,7 +1574,7 @@ void Host::Load(Addon& a)
     }
     lua_pop(L, 1);
 
-    if (lua_getglobal(L, "on_load") == LUA_TFUNCTION) {
+    if (RawGlobal(L, "on_load") == LUA_TFUNCTION) {
         if (!Call(a, "on_load", 0))
             return;
     } else {
@@ -1556,7 +1584,7 @@ void Host::Load(Addon& a)
     // VRChat add-on's events, so they'd wait for lines that never come: say so on the card.
     a.note.clear();
     for (const char* legacy : { "on_vrchat_log", "on_world" }) {
-        if (lua_getglobal(L, legacy) == LUA_TFUNCTION)
+        if (RawGlobal(L, legacy) == LUA_TFUNCTION)
             a.note = std::string("Written for an older FragmentsVR (it defines ") + legacy + "): that is no longer called. Update it from the store, or see the README to move it to events.on(\"vrchat.log\", ...).";
         lua_pop(L, 1);
     }
@@ -1581,6 +1609,11 @@ void Host::Load(Addon& a)
 
 void Host::Unload(Addon& a)
 {
+    if (a.callDepth > 0) { // its state is still running further up the stack: closed when that call returns
+        a.unloadPending = true;
+        return;
+    }
+    a.unloadPending = false;
     a.stems.reset(); // (its music stops with it)
     a.song.reset();
     a.stemsTest.clear();
@@ -1630,7 +1663,7 @@ void Host::PressButton(Addon& a, const std::string& id)
 {
     if (!a.L || !a.enabled)
         return;
-    if (lua_getglobal(a.L, "on_button") == LUA_TFUNCTION) {
+    if (RawGlobal(a.L, "on_button") == LUA_TFUNCTION) {
         lua_pushlstring(a.L, id.data(), id.size());
         Call(a, "on_button", 1);
     } else {
@@ -1650,7 +1683,7 @@ void Host::ClosePanel(Addon& a, const std::string& panelId)
         }
     if (!a.L || !a.enabled)
         return;
-    if (lua_getglobal(a.L, "on_panel_closed") == LUA_TFUNCTION) {
+    if (RawGlobal(a.L, "on_panel_closed") == LUA_TFUNCTION) {
         lua_pushlstring(a.L, id.data(), id.size());
         Call(a, "on_panel_closed", 1);
     } else {
@@ -1672,25 +1705,40 @@ Host::SlotPanel Host::PanelAt(int slot)
 // the add-on is paused (unloaded) with the message shown on its card until it reloads.
 bool Host::Call(Addon& a, const char* what, int args)
 {
-    a.callStart = Now();
+    if (a.unloadPending) { // (stopping: an error further down; nothing more runs)
+        lua_pop(a.L, args + 1);
+        return false;
+    }
+    const double outer = a.callStart; // (called back from inside one of its own calls: that one's clock goes on)
+    a.callStart = outer > 0 ? outer : Now();
+    ++a.callDepth;
     const int r = lua_pcall(a.L, args, 0, 0);
-    a.callStart = 0;
-    if (r == LUA_OK)
-        return true;
-    const char* msg = lua_tostring(a.L, -1);
-    a.error = std::string(msg ? msg : "error") + " (in " + what + ")";
-    Log("add-ons: " + a.fileName + ": " + a.error);
-    Unload(a);
-    return false;
+    --a.callDepth;
+    a.callStart = outer;
+    if (r != LUA_OK) {
+        const char* msg = lua_tostring(a.L, -1);
+        a.error = std::string(msg ? msg : "error") + " (in " + what + ")";
+        Log("add-ons: " + a.fileName + ": " + a.error);
+        lua_pop(a.L, 1);
+        Unload(a); // (waits for its outermost call, if this was inside one)
+        return false;
+    }
+    if (a.unloadPending && a.callDepth == 0) {
+        Unload(a);
+        return false;
+    }
+    return !a.unloadPending;
 }
 
 void Host::SetReplaying(Addon& a, bool on)
 {
     if (!a.L)
         return;
-    lua_getglobal(a.L, "fvr");
-    lua_pushboolean(a.L, on ? 1 : 0);
-    lua_setfield(a.L, -2, "replaying");
+    if (RawGlobal(a.L, "fvr") == LUA_TTABLE) { // (an add-on may have replaced or wrapped it: never throw here)
+        lua_pushstring(a.L, "replaying");
+        lua_pushboolean(a.L, on ? 1 : 0);
+        lua_rawset(a.L, -3);
+    }
     lua_pop(a.L, 1);
 }
 
@@ -1699,7 +1747,7 @@ void Host::DeliverLine(Addon& a, const std::string& id, const std::string& line)
 {
     if (!a.L)
         return;
-    if (lua_getglobal(a.L, "on_log_line") != LUA_TFUNCTION) {
+    if (RawGlobal(a.L, "on_log_line") != LUA_TFUNCTION) {
         lua_pop(a.L, 1);
         return;
     }
@@ -1844,7 +1892,7 @@ void Host::Emit(Addon& from, Event ev)
 
 void Host::DeliverEvent(Addon& a, const StoredEvent& ev, bool replaying)
 {
-    if (!a.L || ev.topic >= m_names.size())
+    if (!a.L || a.unloadPending || ev.topic >= m_names.size())
         return;
     const std::string topic = m_names[ev.topic]; // (a copy: a handler that emits a new name can move m_names)
     const auto it = a.handlers.find(topic);
@@ -1852,7 +1900,7 @@ void Host::DeliverEvent(Addon& a, const StoredEvent& ev, bool replaying)
         return;
     const std::vector<int> refs = it->second; // (a handler could change the list)
     for (int ref : refs) {
-        if (!a.L)
+        if (!a.L || a.unloadPending)
             return; // an error stopped it
         lua_rawgeti(a.L, LUA_REGISTRYINDEX, ref);
         PushFields(a.L, ev);
@@ -2047,7 +2095,7 @@ bool Host::ReadSource(Addon& a, size_t index, uint64_t maxBytes)
     if (a.catchUp == 1 && !a.sources[index].file.empty())
         newest = a.sources[index].file;
     else for (const auto& e : fs::directory_iterator(dir, ec)) {
-        if (!Api::WildMatch(pattern, e.path().filename().string()))
+        if (!Api::WildMatch(pattern, PathText(e.path().filename())))
             continue;
         const auto t = e.last_write_time(ec);
         if (newest.empty() || t > newestTime) {
@@ -2065,11 +2113,11 @@ bool Host::ReadSource(Addon& a, size_t index, uint64_t maxBytes)
     if (newest != src->file) {
         const bool first = src->file.empty();
         src->file = newest;
-        src->fileName = newest.filename().string();
+        src->fileName = PathText(newest.filename());
         src->partial.clear();
         src->offset = 0;
         Log("add-ons: " + a.fileName + " is reading " + src->fileName);
-        if (a.L && lua_getglobal(a.L, "on_log_file") == LUA_TFUNCTION) {
+        if (a.L && RawGlobal(a.L, "on_log_file") == LUA_TFUNCTION) {
             lua_pushlstring(a.L, id.data(), id.size());
             lua_pushlstring(a.L, src->fileName.data(), src->fileName.size());
             if (!Call(a, "on_log_file", 2))
@@ -2185,7 +2233,7 @@ void Host::Update()
         for (auto& a : m_addons) {
             if (a.get() != addon || !a->L || !a->enabled)
                 continue;
-            if (lua_getglobal(a->L, "on_panel_closed") == LUA_TFUNCTION) {
+            if (RawGlobal(a->L, "on_panel_closed") == LUA_TFUNCTION) {
                 lua_pushlstring(a->L, id.data(), id.size());
                 Call(*a, "on_panel_closed", 1);
             } else {
@@ -2199,7 +2247,7 @@ void Host::Update()
         for (auto& a : m_addons) {
             if (!a->enabled || !a->L || a->catchUp != 0) // (not before it has caught up)
                 continue;
-            if (lua_getglobal(a->L, "on_update") == LUA_TFUNCTION) {
+            if (RawGlobal(a->L, "on_update") == LUA_TFUNCTION) {
                 lua_pushnumber(a->L, dt);
                 Call(*a, "on_update", 1);
             } else {
@@ -2262,7 +2310,7 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double unt
     LogLine last;
     const auto lines = ParseLines(ReadFile(vrchatLog), &last, nullptr);
     if (lines.empty()) {
-        Log("no lines in " + vrchatLog.string());
+        Log("no lines in " + PathText(vrchatLog));
         return;
     }
     m_testClock = lines.front().time;
@@ -2295,7 +2343,7 @@ void Host::TestRun(const fs::path& folder, const fs::path& vrchatLog, double unt
     auto tick = [&](double t) {
         m_testClock = t;
         for (auto& a : m_addons) {
-            if (a->L && lua_getglobal(a->L, "on_update") == LUA_TFUNCTION) {
+            if (a->L && RawGlobal(a->L, "on_update") == LUA_TFUNCTION) {
                 lua_pushnumber(a->L, 10.0);
                 Call(*a, "on_update", 1);
             } else if (a->L) {

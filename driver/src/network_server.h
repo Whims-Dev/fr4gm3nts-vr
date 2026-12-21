@@ -127,6 +127,7 @@ private:
     // Control client (owned by the control thread; sends are serialized).
     SOCKET m_client = INVALID_SOCKET;
     std::mutex m_controlSendMutex;
+    std::atomic<bool> m_sendFailed{ false }; // a control send failed or timed out: drop the connection
     std::vector<uint8_t> m_rxBuffer;
     std::atomic<bool> m_hasClient{ false };
 

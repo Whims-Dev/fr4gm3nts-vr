@@ -446,6 +446,10 @@ void Renderer::DrawEye(GLuint target, int width, int height, int eye, bool haveV
         glClearColor(clearColor[0], clearColor[1], clearColor[2], 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
     } else {
+        // Every pixel is drawn over: say so, or the tiled GPU first loads the old picture (a whole eye's worth of
+        // memory reads per eye, every frame).
+        const GLenum color = GL_COLOR_ATTACHMENT0;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &color);
         const bool rgb = m_useRgbPass && m_rgbReady;
         const EyeProgram& p = rgb ? m_fromRgb : m_direct;
         glUseProgram(p.program);

@@ -887,6 +887,8 @@ void Board::AudioWorker()
     Output mic, me;
     auto idleSince = std::chrono::steady_clock::now();
     auto lastMicLook = idleSince - std::chrono::seconds(10);
+    // A device that wouldn't open is tried again every 2 s, not every turn (each try lists every audio device).
+    auto micTried = lastMicLook, meTried = lastMicLook;
     const UINT32 target = kRate * 50 / 1000; // keep ~50 ms queued
     std::vector<float> micMix, meMix, part;
     Limiter micLimiter, meLimiter;
@@ -916,12 +918,15 @@ void Board::AudioWorker()
             continue;
         }
         idleSince = now;
-        if (wantMic && !mic.Ok()) {
+        if (wantMic && !mic.Ok() && now - micTried > std::chrono::seconds(2)) {
+            micTried = now;
             mic.Open(FindRender(L"Steam Streaming Microphone").Get(), kRate);
             m_micFound = mic.Ok();
         }
-        if (wantMe && !me.Ok())
+        if (wantMe && !me.Ok() && now - meTried > std::chrono::seconds(2)) {
+            meTried = now;
             me.Open(FindRender(nullptr).Get(), kRate);
+        }
 
         // The mic sets the pace when it's open; else your own output.
         Output* master = mic.Ok() ? &mic : (me.Ok() ? &me : nullptr);

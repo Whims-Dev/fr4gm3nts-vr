@@ -10,6 +10,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
     for (int k = kCardAddon; k <= kCardMedia; ++k)
         w.cards[k].floating = true; // add-on panels and Now playing open in front of you unless sent to the wrist
     std::ifstream f(folder / "wrist.ini");
+    bool sized = false;
     for (std::string line; std::getline(f, line);) {
         const size_t eq = line.find('=');
         if (eq == std::string::npos)
@@ -26,6 +27,10 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
         else if (k == "media") w.media = v > 0.5f;
         else if (k == "batteries") w.batteries = v > 0.5f;
         else if (k == "lyrics") w.lyrics = v > 0.5f;
+        else if (k == "windows_follow") w.deskFollow = v > 0.5f;
+        else if (k == "windows_touch") w.deskTouch = v > 0.5f;
+        else if (k == "sky") w.hills = line.compare(eq + 1, 5, "hills") == 0;
+        else if (k == "watch_size") w.watchSize = std::clamp(static_cast<int>(v + 0.5f), 0, 2), sized = true;
         else if (k == "look_to_show") w.lookToShow = v > 0.5f;
         else if (k == "photo") w.photo = v > 0.5f;
         else if (k == "photo_hold") w.photoHold = std::clamp(v, 0.3f, 1.5f);
@@ -66,6 +71,8 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
                            &m[5], &m[6], &m[7], &m[8], &m[9], &m[10], &m[11]) == 12;
         }
     }
+    if (!sized && w.lyrics) // (from before it had sizes: the lyrics showed on it)
+        w.watchSize = 2;
     // Now playing has no place on the wrist (the watch shows the same player): one saved there
     // starts closed, and opens in front of you.
     if (!w.cards[kCardMedia].floating) {
@@ -79,7 +86,7 @@ WristSettings LoadWrist(const std::filesystem::path& folder)
     w.cards[kCardKeyboard].open = false;
     w.cards[kCardPhoto].floating = true;
     w.cards[kCardPhoto].open = false;
-    for (const int k : { kCardPopup, kCardAlerts, kCardVoice, kCardTalk }) { // notifications: only float, start closed
+    for (const int k : { kCardPopup, kCardAlerts, kCardVoice, kCardTalk, kCardWindows }) { // notifications: only float, start closed
         w.cards[k].floating = true;
         w.cards[k].open = false;
     }
@@ -93,7 +100,7 @@ void SaveWrist(const std::filesystem::path& folder, const WristSettings& w)
     f << "# FragmentsVR wrist display (set on the Watch page)\n"
       << "hand=" << w.hand << "\nsize=" << w.size << "\nalong=" << w.along << "\nup=" << w.up << "\nside=" << w.side
       << "\ntilt=" << w.tilt << "\nwatch=" << w.watch << "\nmedia=" << w.media << "\nbatteries=" << w.batteries << "\nlyrics=" << w.lyrics
-      << "\nlook_to_show=" << w.lookToShow << "\nphoto=" << w.photo << "\nphoto_hold=" << w.photoHold << "\nphoto_sound=" << w.photoSound
+      << "\nwindows_follow=" << w.deskFollow << "\nwindows_touch=" << w.deskTouch << "\nsky=" << (w.hills ? "hills" : "city") << "\nwatch_size=" << w.watchSize << "\nlook_to_show=" << w.lookToShow << "\nphoto=" << w.photo << "\nphoto_hold=" << w.photoHold << "\nphoto_sound=" << w.photoSound
       << "\nphoto_clipboard=" << w.photoClipboard << "\nphoto_show=" << w.photoShow << "\ngifs=" << w.gifs << "\ngif_seconds=" << w.gifSeconds
       << "\ngif_fps=" << w.gifFps << "\ngif_size=" << w.gifSize << "\ngif_small=" << w.gifSmall << "\n";
     for (const auto& [name, list] : { std::pair{ "starred", &w.starred }, std::pair{ "unstarred", &w.unstarred } }) {
@@ -223,7 +230,7 @@ vr::HmdMatrix34_t WristTransform(const WristSettings& w)
 // sits where WristTransform says.
 vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w)
 {
-    const float metersPerPixel = w.size / 100.0f / kHudWidth;
+    const float metersPerPixel = WatchWidth(w) / kHudWidth;
     const float up = (kHudHeight * 0.5f - kHudAnchorY) * metersPerPixel; // the anchor, above the middle
     const vr::HmdMatrix34_t shift = { { { 1, 0, 0, 0 }, { 0, 1, 0, -up }, { 0, 0, 1, 0 } } };
     return Mul(WristTransform(w), shift);
@@ -234,7 +241,7 @@ vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w)
 // `watchTop` pixels down the wrist display's texture.
 vr::HmdMatrix34_t CardOverlayTransform(const WristSettings& w, int card, float watchTop)
 {
-    const float metersPerPixel = w.size / 100.0f / kHudWidth; // the same for both textures (same pixel width)
+    const float metersPerPixel = WatchWidth(w) / kHudWidth; // the same for both textures (same pixel width)
     const float centerPx = watchTop - 12 + 26 - CardH(card) * 0.5f; // in the wrist display's pixels
     const float up = (kHudHeight * 0.5f - centerPx) * metersPerPixel;
     const vr::HmdMatrix34_t shift = { { { 1, 0, 0, 0 }, { 0, 1, 0, up }, { 0, 0, 1, 0.001f } } }; // (a hair in front)

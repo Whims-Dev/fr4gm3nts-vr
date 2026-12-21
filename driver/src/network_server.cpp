@@ -197,7 +197,7 @@ void NetworkServer::MaybeSendAppUpdate(uint32_t appVersionCode, uint32_t pending
     const double start = VsyncClock::Now();
     std::vector<uint8_t> msg;
     bool ok = true;
-    for (size_t off = 0; off < apk.size() && ok; off += proto::kAppUpdateChunk) {
+    for (size_t off = 0; off < apk.size() && ok && m_running; off += proto::kAppUpdateChunk) { // (SteamVR quitting: stop)
         const size_t n = std::min<size_t>(proto::kAppUpdateChunk, apk.size() - off);
         proto::AppUpdateChunk c{ m_appVersionCode, static_cast<uint32_t>(apk.size()), static_cast<uint32_t>(off),
             required ? static_cast<uint32_t>(proto::AppUpdateRequired) : 0u };
@@ -275,13 +275,17 @@ void NetworkServer::ControlThread()
         const int ready = select(0, &readable, nullptr, nullptr, &tv);
         if (!m_running)
             break;
+        if (m_sendFailed && m_client != INVALID_SOCKET) {
+            DropClient("couldn't send to it");
+            continue;
+        }
         if (ready <= 0)
             continue;
 
         if (FD_ISSET(m_listenSocket, &readable))
             AcceptClient();
-        if (m_client != INVALID_SOCKET && FD_ISSET(m_client, &readable) && !ReadFromClient())
-            DropClient("connection closed");
+        if (m_client != INVALID_SOCKET && FD_ISSET(m_client, &readable) && !ReadFromClient() && m_client != INVALID_SOCKET)
+            DropClient("connection closed"); // (unless a message already dropped it)
     }
     if (m_client != INVALID_SOCKET)
         DropClient("server stopping");
@@ -300,8 +304,16 @@ void NetworkServer::AcceptClient()
 
     BOOL noDelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+    // A headset that stopped reading (frozen, asleep, Wi-Fi going) must not block whoever sends: SteamVR's own
+    // thread sends the games' vibrations. A send that times out drops the connection (half a message was sent).
+    const DWORD sendTimeoutMs = 2000;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sendTimeoutMs), sizeof(sendTimeoutMs));
 
-    m_client = s;
+    {
+        std::lock_guard l(m_controlSendMutex); // (other threads send on it)
+        m_client = s;
+        m_sendFailed = false;
+    }
     m_rxBuffer.clear();
     {
         std::lock_guard l(m_peerMutex);
@@ -316,7 +328,10 @@ void NetworkServer::AcceptClient()
 
 void NetworkServer::DropClient(const char* reason)
 {
-    CloseSocket(m_client);
+    {
+        std::lock_guard l(m_controlSendMutex); // (other threads send on it)
+        CloseSocket(m_client);
+    }
     m_hasClient = false;
     std::string name;
     uint32_t ip;
@@ -351,7 +366,7 @@ bool NetworkServer::ReadFromClient()
     m_rxBuffer.insert(m_rxBuffer.end(), buf, buf + n);
 
     size_t offset = 0;
-    while (m_rxBuffer.size() - offset >= sizeof(proto::ControlHeader)) {
+    while (m_client != INVALID_SOCKET && m_rxBuffer.size() - offset >= sizeof(proto::ControlHeader)) { // (a message can drop it)
         proto::ControlHeader h;
         std::memcpy(&h, m_rxBuffer.data() + offset, sizeof(h));
         if (h.size > 64 * 1024)
@@ -509,8 +524,11 @@ bool NetworkServer::SendControl(proto::ControlType type, const void* payload, ui
     std::memcpy(msg.data(), &h, sizeof(h));
     if (size)
         std::memcpy(msg.data() + sizeof(h), payload, size);
-    return send(m_client, reinterpret_cast<const char*>(msg.data()), static_cast<int>(msg.size()), 0) ==
-           static_cast<int>(msg.size());
+    const bool sent = send(m_client, reinterpret_cast<const char*>(msg.data()), static_cast<int>(msg.size()), 0) ==
+                      static_cast<int>(msg.size());
+    if (!sent)
+        m_sendFailed = true; // the control thread drops the connection: the headset can't make sense of the rest
+    return sent;
 }
 
 // ---------------------------------------------------------------- stream

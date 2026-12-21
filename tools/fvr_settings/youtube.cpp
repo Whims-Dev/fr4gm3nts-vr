@@ -57,6 +57,10 @@ int RunTool(const std::vector<std::wstring>& args, const std::function<void(cons
     std::wstring cmd = Quote(ToolExe().wstring());
     for (const std::wstring& a : args)
         cmd += L" " + Quote(a);
+    // One job at a time from making its pipe to closing our copy of the write end: a yt-dlp another job starts
+    // in between would inherit this pipe too, and its reader would wait for that one to finish as well.
+    static std::mutex startLock;
+    std::unique_lock starting(startLock);
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE readEnd = nullptr, writeEnd = nullptr;
     if (!CreatePipe(&readEnd, &writeEnd, &sa, 0))
@@ -71,6 +75,7 @@ int RunTool(const std::vector<std::wstring>& args, const std::function<void(cons
     const std::wstring dir = ToolFolder().wstring();
     const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi);
     CloseHandle(writeEnd);
+    starting.unlock();
     if (!started) {
         CloseHandle(readEnd);
         return -1;

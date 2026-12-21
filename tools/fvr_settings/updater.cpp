@@ -170,7 +170,7 @@ void Updater::Tick()
     const double now = (GetTickCount64() - m_start) / 1000.0;
     if (now >= m_nextAuto) {
         m_nextAuto = now + 12 * 3600.0;
-        if (!m_busy)
+        if (!m_busy && Get().state != State::Ready) // (a check would throw away the installer already downloaded)
             CheckNow();
     }
 }
@@ -368,7 +368,7 @@ void Updater::DownloadThread()
     }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_installerPath = final.string();
+        m_installerPath = text::Utf8(final.wstring()); // (UTF-8: read back with text::Wide)
         m_snap.progress = 1;
         m_snap.state = State::Ready;
     }

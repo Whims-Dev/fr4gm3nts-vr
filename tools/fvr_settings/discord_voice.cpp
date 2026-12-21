@@ -150,6 +150,7 @@ Member FromVoiceState(const JsonObject& vs)
         m.avatarUrl = "https://cdn.discordapp.com/embed/avatars/" + std::to_string((std::stoull(m.id) >> 22) % 6) + ".png";
     m.muted = Bool(state, L"mute") || Bool(state, L"self_mute") || Bool(state, L"suppress") || Bool(vs, L"mute");
     m.deafened = Bool(state, L"deaf") || Bool(state, L"self_deaf");
+    m.volume = static_cast<float>(vs && vs.HasKey(L"volume") ? vs.GetNamedNumber(L"volume", 100) : 100);
     m.serverMuted = Bool(state, L"mute") || Bool(state, L"suppress");
     m.serverDeafened = Bool(state, L"deaf");
     return m;
@@ -294,8 +295,8 @@ void Client::PressMute()
     std::lock_guard l(m_mutex);
     const bool on = !(m_voice.selfMute || m_voice.selfDeaf);
     if (m_voice.selfDeaf) // (one at a time: Discord's own undeafen may change the mute as well)
-        m_commands.push_back("{\"deaf\":false}");
-    m_commands.push_back(std::string("{\"mute\":") + (on ? "true" : "false") + "}");
+        m_commands.emplace_back("SET_VOICE_SETTINGS", "{\"deaf\":false}");
+    m_commands.emplace_back("SET_VOICE_SETTINGS", std::string("{\"mute\":") + (on ? "true" : "false") + "}");
     m_voice.selfMute = on;
     m_voice.selfDeaf = false;
     ++m_version;
@@ -305,8 +306,30 @@ void Client::PressDeaf()
 {
     std::lock_guard l(m_mutex);
     m_voice.selfDeaf = !m_voice.selfDeaf;
-    m_commands.push_back(std::string("{\"deaf\":") + (m_voice.selfDeaf ? "true" : "false") + "}");
+    m_commands.emplace_back("SET_VOICE_SETTINGS", std::string("{\"deaf\":") + (m_voice.selfDeaf ? "true" : "false") + "}");
     ++m_version;
+}
+
+void Client::SetVolume(const std::string& id, float volume)
+{
+    if (id.empty() || id.find_first_not_of("0123456789") != std::string::npos)
+        return;
+    std::lock_guard l(m_mutex);
+    for (Member& m : m_voice.members)
+        if (m.id == id)
+            m.volume = std::clamp(volume, 0.0f, 200.0f);
+    const std::string args = "{\"user_id\":\"" + id + "\",\"volume\":" + std::to_string(static_cast<int>(std::clamp(volume, 0.0f, 200.0f) + 0.5f)) + "}";
+    if (!m_commands.empty() && m_commands.back().first == "SET_USER_VOICE_SETTINGS" && m_commands.back().second.find("\"" + id + "\"") != std::string::npos)
+        m_commands.back().second = args; // (dragging: only the newest)
+    else
+        m_commands.emplace_back("SET_USER_VOICE_SETTINGS", args);
+    ++m_version;
+}
+
+void Client::Leave()
+{
+    std::lock_guard l(m_mutex);
+    m_commands.emplace_back("SELECT_VOICE_CHANNEL", "{\"channel_id\":null}");
 }
 
 void Client::AuthorizeAgain()
@@ -499,13 +522,13 @@ void Client::Run()
         int lastOwn = -1; // your mute / deafen, as last logged
         while (m_run) {
             {
-                std::deque<std::string> out;
+                std::deque<std::pair<std::string, std::string>> out;
                 {
                     std::lock_guard l(m_mutex);
                     out.swap(m_commands);
                 }
-                for (const std::string& args : out)
-                    send("SET_VOICE_SETTINGS", args);
+                for (const auto& [command, args] : out)
+                    send(command.c_str(), args);
             }
             uint32_t op = 0;
             std::string json;

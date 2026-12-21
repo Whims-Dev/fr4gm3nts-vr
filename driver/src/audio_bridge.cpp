@@ -379,7 +379,10 @@ void AudioBridge::CaptureThread()
             FindSteamDevices(true);
             continue;
         }
-        m_captureFormat = FormatName(fmt);
+        {
+            std::lock_guard l(m_formatMutex); // (StatusLine reads it on another thread)
+            m_captureFormat = FormatName(fmt);
+        }
         Log("audio: capturing game sound from %s (%s, %s)", m_gameRenderId.empty() ? "the PC's default output" : "Steam Streaming Speakers",
             m_captureFormat.c_str(), evented ? "event-driven" : "polled");
         pending.clear();
@@ -476,6 +479,8 @@ void AudioBridge::OnMicPacket(const proto::AudioPacketHeader& h, const int16_t* 
         m_micPrimed = false;
     }
     const size_t cap = m_micRing.size();
+    if (cap == 0) // (not started yet: the headset can connect a moment before the bridge is)
+        return;
     for (uint32_t i = 0; i < h.frames; ++i) {
         if (m_micFill == cap) { // full: drop the oldest
             m_micRead = (m_micRead + 1) % cap;
@@ -546,7 +551,10 @@ void AudioBridge::MicThread()
             continue;
         }
         const SampleFormat fmt = Describe(mix);
-        m_micFormat = FormatName(fmt);
+        {
+            std::lock_guard l(m_formatMutex);
+            m_micFormat = FormatName(fmt);
+        }
         HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, mix, nullptr);
         CoTaskMemFree(mix);
@@ -949,10 +957,16 @@ std::string AudioBridge::StatsLines()
 
 std::string AudioBridge::StatusLine()
 {
+    std::string game, mic;
+    {
+        std::lock_guard l(m_formatMutex); // (the audio threads set them as their streams reopen)
+        game = m_captureFormat;
+        mic = m_micFormat;
+    }
     char line[256];
     snprintf(line, sizeof(line), "audio: game %s, %llu packets sent; mic %s, %llu packets in, %llu underruns",
-        m_captureFormat.empty() ? "off" : m_captureFormat.c_str(), static_cast<unsigned long long>(m_packetsSent.load()),
-        m_micFormat.empty() ? "off" : m_micFormat.c_str(), static_cast<unsigned long long>(m_micPackets.load()),
+        game.empty() ? "off" : game.c_str(), static_cast<unsigned long long>(m_packetsSent.load()),
+        mic.empty() ? "off" : mic.c_str(), static_cast<unsigned long long>(m_micPackets.load()),
         static_cast<unsigned long long>(m_micUnderruns.load()));
     return line;
 }

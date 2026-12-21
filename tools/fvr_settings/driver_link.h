@@ -45,10 +45,16 @@ public:
     void SetWanted(bool wanted) { m_wanted = wanted; }
     void SetLevelsWanted(bool wanted) { m_levelsWanted = wanted; } // audio meters (Audio page open)
 
-    // Copies the latest data into the UI fields. True if anything changed.
+    // Copies the latest data into the UI fields. True if anything but the audio levels changed; those (20 a second
+    // while wanted: meters, the watch's mic glow) set levelsChanged instead, so they don't redraw the whole panel.
     bool Sync()
     {
         std::lock_guard l(m_mutex);
+        levelsChanged = m_levelsVersion != m_syncedLevelsVersion;
+        if (levelsChanged) {
+            m_syncedLevelsVersion = m_levelsVersion;
+            levels = m_levels;
+        }
         if (m_version == m_syncedVersion)
             return false;
         m_syncedVersion = m_version;
@@ -57,7 +63,6 @@ public:
         stats = m_stats;
         statsVersion = m_statsVersion;
         system = m_system;
-        levels = m_levels;
         if (!m_lastError.empty())
             lastError = m_lastError;
         std::vector<SettingRow> rows = m_settings;
@@ -110,6 +115,7 @@ public:
     std::vector<SettingRow> settings;
     std::map<std::string, std::string> stats;
     std::map<std::string, std::string> levels;
+    bool levelsChanged = false; // the last Sync brought new levels
     SystemSnapshot system; // CPU / RAM / GPU / VRAM, refreshed every 2 s
     std::string lastError;
     bool connected = false;
@@ -248,7 +254,7 @@ private:
                 Request("levels", &text);
                 std::lock_guard l(m_mutex);
                 m_levels = ParseStats(text);
-                ++m_version;
+                ++m_levelsVersion;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
@@ -271,6 +277,7 @@ private:
     bool m_connected = false;
     uint64_t m_version = 0;
     uint64_t m_syncedVersion = 0;
+    uint64_t m_levelsVersion = 0, m_syncedLevelsVersion = 0;
 };
 
 } // namespace panel

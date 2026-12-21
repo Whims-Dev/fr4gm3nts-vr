@@ -25,6 +25,7 @@ std::vector<Item> Items(const Ui& ui)
     };
     own("alerts", kWatchAlerts, ui.alerts != nullptr);
     own("mic", kWatchMic, ui.micAvailable);
+    own("windows", kWatchWindows, ui.desk != nullptr);
     own("sounds", kWatchSound, ui.board != nullptr);
     own("stats", kWatchStats, true);
     if (ui.addons)
@@ -42,13 +43,13 @@ std::vector<Item> Items(const Ui& ui)
         }
     for (const bool addon : { false, true }) // the undecided ones while there's room, our own first
         for (Item& i : items)
-            if ((i.target < 0) == addon && !i.starred && !Has(ui.wrist.starred, i.key) && !Has(ui.wrist.unstarred, i.key) && used < kSlots) {
+            if ((i.target < 0) == addon && !i.starred && !(i.button && i.button->more) && !Has(ui.wrist.starred, i.key) && !Has(ui.wrist.unstarred, i.key) && used < kSlots) {
                 i.starred = true;
                 ++used;
             }
-    // Discord's is on the watch only in a call, and not while the talking list is in view (its chip does this). Its slot stays its own.
+    // Discord's is on the watch only in a call.
     for (Item& i : items)
-        i.docked = i.starred && (i.target != kWatchVoice || (ui.voice.kind == discord::Voice::InCall && !ui.voiceInView));
+        i.docked = i.starred && (i.target != kWatchVoice || ui.voice.kind == discord::Voice::InCall);
     return items;
 }
 

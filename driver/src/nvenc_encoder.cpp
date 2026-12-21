@@ -298,15 +298,20 @@ bool NvencEncoder::Encode(ID3D11Texture2D* texture, uint64_t frameId, bool force
     if (forceKeyframe)
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
 
+    if (m_doneEvent)
+        ResetEvent(m_doneEvent); // (a frame that finished late must not answer for this one)
     st = m_api->nvEncEncodePicture(m_encoder, &pic);
     bool ok = (st == NV_ENC_SUCCESS);
     static unsigned long long encodeFails = 0;
     if (!ok && LogThisTime(encodeFails))
         Log("NVENC: encode failed (%d): %s (%llu times)", st, LastError(), encodeFails);
 
+    // A slow frame is still waited for (up to 5 s): unmapping its input or reusing the one bitstream while NVENC
+    // still works on them corrupts the next frames.
     if (ok && m_doneEvent && WaitForSingleObject(m_doneEvent, 500) != WAIT_OBJECT_0) {
-        Log("NVENC: frame didn't finish encoding in 500 ms");
-        ok = false;
+        const bool late = WaitForSingleObject(m_doneEvent, 4500) == WAIT_OBJECT_0;
+        Log("NVENC: frame didn't finish encoding in 500 ms (%s)", late ? "it did later" : "gave up after 5 s");
+        ok = late;
     }
     if (ok) {
         NV_ENC_LOCK_BITSTREAM lock{};

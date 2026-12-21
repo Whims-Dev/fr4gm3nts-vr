@@ -81,6 +81,7 @@ struct State
 
 std::thread g_thread;
 std::atomic<HWND> g_hwnd{ nullptr };
+std::atomic<bool> g_quit{ false }; // Stop was called (maybe before the window existed to be told)
 State g_state;
 
 void DoFix(Kind kind)
@@ -186,6 +187,8 @@ void Thread()
     g_state.hwnd = CreateWindowExW(0, wc.lpszClassName, L"FragmentsVR", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
     g_state.icon = IconFromPng(ExeDir() / "fvr_settings_icon.png");
     g_hwnd = g_state.hwnd;
+    if (g_quit) // Stop came before the window did: it couldn't post the close
+        PostMessageW(g_state.hwnd, WM_CLOSE, 0, 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
         DispatchMessageW(&msg);
@@ -198,8 +201,10 @@ void Thread()
 
 void Start()
 {
-    if (!g_thread.joinable())
+    if (!g_thread.joinable()) {
+        g_quit = false;
         g_thread = std::thread(Thread);
+    }
 }
 
 void Update(Kind kind)
@@ -210,6 +215,7 @@ void Update(Kind kind)
 
 void Stop()
 {
+    g_quit = true;
     if (HWND hwnd = g_hwnd.exchange(nullptr))
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
     if (g_thread.joinable())

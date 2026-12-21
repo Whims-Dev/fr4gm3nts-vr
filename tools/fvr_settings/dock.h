@@ -17,7 +17,8 @@ struct Item
     bool docked = false;  // ... and on the watch right now (Discord's only while you're in a call)
 };
 
-// Every button there is now, in the dock's order. One nobody has starred or unstarred yet is a favorite while there's room.
+// Every button there is now, in the dock's order. One nobody has starred or unstarred yet is a favorite while there's room
+// (not an add-on's with `more`: that one waits behind the dots).
 std::vector<Item> Items(const Ui& ui);
 int Starred(const std::vector<Item>& items);
 // Stars or unstars one; false when kSlots are starred already.

@@ -757,11 +757,13 @@ void DeviceProvider::Cleanup()
     // Unhook in dependency order: encoder output -> network -> preview -> headset -> GPU.
     if (m_sink)
         m_sink->SetFrameCallback(nullptr);
+    // Audio stops first (its capture thread sends through the network), then the network (its threads hand the
+    // headset's mic to the audio bridge, which stays safe to call once stopped), then both go.
+    if (m_audio)
+        m_audio->Stop();
     if (m_network)
         m_network->Stop();
     m_network.reset();
-    if (m_audio)
-        m_audio->Stop();
     m_audio.reset();
     if (m_osc)
         m_osc->Stop();

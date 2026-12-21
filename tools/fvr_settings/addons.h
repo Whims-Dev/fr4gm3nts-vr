@@ -54,13 +54,14 @@ struct WatchButton
     bool dim = false;   // grayed out (still pressable)
     bool active = false; // lit up
     bool enabled = true; // false: grayed out and not pressable
+    bool more = false;   // starts on the Buttons card only (behind the dots), not as a favorite; the user can still star it
     std::string name;    // on the Buttons card and when pointed at ("" = the add-on's name)
     std::string info;    // the live line under it on the Buttons card
 
     bool operator==(const WatchButton& o) const
     {
-        return id == o.id && icon == o.icon && color == o.color && dim == o.dim && active == o.active && enabled == o.enabled && name == o.name &&
-               info == o.info;
+        return id == o.id && icon == o.icon && color == o.color && dim == o.dim && active == o.active && enabled == o.enabled && more == o.more &&
+               name == o.name && info == o.info;
     }
 };
 
@@ -179,6 +180,8 @@ struct Addon
     int64_t modified = 0;                   // file time, for reloading on change
     lua_State* L = nullptr;
     double callStart = 0;                   // for stopping scripts that hang
+    int callDepth = 0;                      // its calls in progress (events can call back into it from inside one)
+    bool unloadPending = false;             // to unload once its outermost call returns (its state is still running)
     // Plugin setup: an add-on can provide a namespace ("vrchat": it publishes "vrchat.*" events) and
     // require others. `waiting` is set while it's stopped because something it needs isn't running.
     std::vector<std::string> provides, requires_;

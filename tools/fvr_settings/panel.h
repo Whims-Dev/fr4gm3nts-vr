@@ -105,25 +105,30 @@ constexpr int kPanelSlots = addons::Host::kPanelSlots;
 // kCardSound is the soundboard, kCardFiles the Files card, kCardKeyboard the keyboard, kCardPhoto a
 // photo opened from the Files card's picture grid (added last: wrist.ini keys are card<index>_...).
 enum { kCardStats = 0, kCardAddon = 1, kCardMedia = 1 + kPanelSlots, kCardSound = 2 + kPanelSlots, kCardFiles = 3 + kPanelSlots, kCardKeyboard = 4 + kPanelSlots,
-    kCardPhoto = 5 + kPanelSlots, kCardPopup = 6 + kPanelSlots, kCardAlerts = 7 + kPanelSlots, kCardVoice = 8 + kPanelSlots, kCardTalk = 9 + kPanelSlots, kCardButtons = 10 + kPanelSlots, kCardCount = 11 + kPanelSlots };
+    kCardPhoto = 5 + kPanelSlots, kCardPopup = 6 + kPanelSlots, kCardAlerts = 7 + kPanelSlots, kCardVoice = 8 + kPanelSlots, kCardTalk = 9 + kPanelSlots, kCardButtons = 10 + kPanelSlots, kCardWindows = 11 + kPanelSlots,
+    kCardCount = 12 + kPanelSlots };
 // kCardPopup: a notification popping up in front of you (a chip that opens into a card);
 // kCardAlerts: the notification list (the watch's bell). kCardVoice: the Discord voice channel (discord_voice.h; the
 // watch's headset button, there while you're in a voice channel). kCardTalk: who's talking in Discord, a list down
 // the left of your view (head-locked; Ui::talk), when the "in view" setting is on.
 // kCardButtons: every watch button as a tile (the dots at the end of the watch's dock; dock.h). Only on the wrist.
+// kCardWindows: what's open on the PC, to bring into VR (desk.h).
 // Each card's texture size: all kStatsWidth x kStatsHeight, but the Files card, twice that each way
 // (an Explorer with a side pane and columns; it only floats, never on the wrist).
 // The keyboard is as wide as the Files card and as tall as its keys need.
 // The photo card is as big as the Files card.
-constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : k == kCardPopup ? 1000 : k == kCardAlerts ? 1000 : k == kCardVoice ? 600 : k == kCardTalk ? 400 : kStatsWidth; }
-constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 880 : k == kCardAlerts ? 860 : k == kCardVoice ? 900 : k == kCardTalk ? 600 : k == kCardButtons ? 620 : kStatsHeight; }
+constexpr int CardW(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto ? 2 * kStatsWidth : k == kCardPopup ? 1000 : k == kCardAlerts ? 1000 : k == kCardVoice ? 600 : k == kCardTalk ? 400 : k == kCardWindows ? 1280 : kStatsWidth; }
+constexpr int CardH(int k) { return k == kCardFiles || k == kCardPhoto ? 2 * kStatsHeight : k == kCardKeyboard ? 530 : k == kCardPopup ? 880 : k == kCardAlerts ? 860 : k == kCardVoice ? 900 : k == kCardTalk ? 600 : k == kCardButtons ? 620 : k == kCardWindows ? 830 : kStatsHeight; }
 // Cards that only float in front of you (never on the wrist) and show even with the watch off.
-constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts || k == kCardVoice || k == kCardTalk; }
+constexpr bool IsFreeCard(int k) { return k == kCardFiles || k == kCardKeyboard || k == kCardPhoto || k == kCardPopup || k == kCardAlerts || k == kCardVoice || k == kCardTalk || k == kCardWindows; }
 constexpr bool IsAddonCard(int k) { return k >= kCardAddon && k < kCardAddon + kPanelSlots; }
 // The watch's pointer targets (Ui::watchButtons): 0-2 media buttons, 3 performance card, 4 progress bar,
 // 5 the Now playing card's button, 6 mic mute, 7 the soundboard card, 8 notifications, 9 Discord voice, 10 the Buttons card. The Now playing card uses the
 // same numbers for its own.
-enum { kWatchStats = 3, kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchVoice = 9, kWatchMore = 10, kWatchButtons = 11 };
+enum { kWatchStats = 3, kWatchSeek = 4, kWatchMediaCard = 5, kWatchMic = 6, kWatchSound = 7, kWatchAlerts = 8, kWatchVoice = 9, kWatchMore = 10, kWatchCorner = 11, kWatchWindows = 12, kWatchPage = 13, kWatchButtons = 24 };
+// What's on the page open on the watch (kWatchPage + one of these): a window or a friend's volume first, then its buttons.
+enum { kPageBring = 6, kPageHide = 7, kPageAdd = 8, kPageDeafen = 9, kPageLeave = 10 };
+constexpr int kPageFriends = 5;
 // The voice card's (CardView::media): your mute and deafen in Discord, and Connect (when Discord isn't signed in).
 // kVoiceClose: its header's x, picked by the eyes (the pointer uses CardView::buttons[1]).
 enum { kVoiceMute = 0, kVoiceDeaf = 1, kVoiceConnect = 2, kVoiceTargets = 3, kVoiceClose = 3 };
@@ -139,20 +144,21 @@ enum { kPhotoPrev = 0, kPhotoNext = 1, kPhotoDelete = 2, kPhotoCopy = 3, kPhotoC
 // The pop-up's (CardView::media): close, mute the app for an hour, open the list.
 enum { kPopupClose = 0, kPopupMute = 1, kPopupList = 2, kPopupTargets = 3 };
 // The notification list card's: the All / Windows / Apps tabs, Clear all, Unmute (the first muted
-// app), the Pop up switch, the Hide message text switch.
-enum { kListTabs = 0, kListClear = 3, kListUnmute = 4, kListPopup = 5, kListHide = 6, kListTargets = 7 };
+// app), the Pop up switch, the Hide message text switch. kListClose: its header's x, picked by the eyes.
+enum { kListTabs = 0, kListClear = 3, kListUnmute = 4, kListPopup = 5, kListHide = 6, kListTargets = 7, kListClose = 7 };
 constexpr double kLyricSlideSeconds = 0.4; // a lyric line sliding up to make way for the next
 // Where each card's window sits in ImGui's display (they only need distinct spots: each is
 // drawn into its own texture).
-constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f, 100.0f, 100.0f, 100.0f };
-constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 20.0f, 20.0f, 20.0f, 20.0f, 20.0f }; // (the pop-up: 880 tall, so it starts at the top)
+constexpr float kCardX[kCardCount] = { kStatsX, kStatsX, 0.0f, 0.0f, kStatsX, 0.0f, 60.0f, 60.0f, 60.0f, 200.0f, 100.0f, 100.0f, 100.0f, 100.0f, 60.0f };
+constexpr float kCardY[kCardCount] = { 0.0f, 450.0f, 0.0f, 450.0f, 225.0f, 225.0f, 50.0f, 300.0f, 80.0f, 20.0f, 20.0f, 20.0f, 20.0f, 20.0f, 30.0f }; // (the pop-up: 880 tall, so it starts at the top)
 constexpr const char* kCardKeys[kCardCount] = { kStatsKey, "fragmentsvr.addonpanel", "fragmentsvr.addonpanel2", "fragmentsvr.addonpanel3",
-    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts", "fragmentsvr.voicecard", "fragmentsvr.talking", "fragmentsvr.buttons" };
+    "fragmentsvr.mediacard", "fragmentsvr.soundcard", "fragmentsvr.filescard", "fragmentsvr.keyboard", "fragmentsvr.photocard", "fragmentsvr.popup", "fragmentsvr.alerts", "fragmentsvr.voicecard", "fragmentsvr.talking", "fragmentsvr.buttons", "fragmentsvr.windows" };
 constexpr double kTalkGray = 2.0, kTalkFade = 0.6; // the talking list: gray this long after someone stops, then fades out
 constexpr float kFloatRange = 4.0f; // meters: popped-out cards can be pointed at from this far
 constexpr float kPointerRange = 0.45f; // meters: aiming at the wrist display from closer than this shows the pointer
 constexpr float kHudX = 0.0f; // inside the display (ImGui skips windows outside it); never in the panel's image
 constexpr char kHudKey[] = "fragmentsvr.hud";
+constexpr int kPullWidth = 512, kPullHeight = 300; // a button pulled off the watch, in its own overlay (moves.h)
 
 // ---------------------------------------------------------------- look
 
@@ -213,6 +219,10 @@ struct WristSettings
     bool batteries = true;
     bool lyrics = false;    // timed lyrics under the song, from lrclib.net (sends it the song: off until asked)
     bool lookToShow = true; // fade in only while you look at it
+    bool hills = false; // the sky behind the clock: over hills, or the city
+    int watchSize = 1;  // 0 the clock and the song, 1 everything, 2 with the lyrics in the song box (stretched by its corner)
+    bool deskFollow = true; // your PC's windows in VR glide after you (off: they stay in the room)
+    bool deskTouch = true;  // new ones start in Touch (click, scroll and type), not Look
     // The frame gesture (photo.cpp), on the Watch page's Viewfinder card.
     bool photo = false; // off until turned on (it could go off by accident in games where you hold both grips)
     float photoHold = 0.6f; // seconds of holding still
@@ -246,6 +256,16 @@ struct Issue
     std::string title, detail;
     ImVec4 color;
     int action = 0; // 0 none, 1 run the connection test, 2 turn on auto bitrate, 3 show VRAM, 4 show GPU
+};
+
+namespace desk { class Desk; }
+
+// Something small drawn with ImGui into its own texture. id: what (desk.h: -1 the bar, else a minimized window).
+struct Extra
+{
+    ImDrawList* list = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    int w = 0, h = 0, id = -1;
 };
 
 struct Ui
@@ -348,6 +368,7 @@ struct Ui
     struct WatchState
     {
         std::string time, date;
+        float hour = 12; // 0..24, for the sky
         std::string session; // time in VR so far ("1h 23m"), empty when unknown
         media::NowPlaying media;
         std::shared_ptr<const lyrics::Result> lyrics; // for media's song, when the Lyrics switch is on and they're found
@@ -502,6 +523,42 @@ struct Ui
     std::string dockHover;        // the dock button pointed at, since when (ImGui time), and whether it's still lifting
     double dockHoverAt = -100;
     bool dockMoving = false;
+    // Its size, 0..2 (WristSettings::watchSize; in between, and a little past the ends, while it's stretched or settles),
+    // where its card ends at each size (pixels; DrawHudWindow), and whether a hand is stretching it.
+    float watchLevel = 1;
+    float watchEnds[3] = {};
+    bool watchStretching = false;
+    // A button being pulled off the watch (moves.h): which, what it's doing (0 nothing, 1 holding on, 2 loose in a hand,
+    // 3 flying back), how far it's stretched (0..1), which way (and how much of that is along the watch), and whether
+    // letting go gives it back. `glow`: the button whose card is being held near the watch (it would go back too).
+    struct PullView
+    {
+        int target = -1, phase = 0;
+        ImVec2 size{ 126, 60 };
+        float stretch = 0, flat = 0;
+        ImVec2 dir{ 1, 0 };
+        double looseAt = 0;
+        bool near_ = false;
+        ImDrawList* list = nullptr;
+    } pull;
+    int pullGlow = -1;
+    // Your PC's windows in VR (desk.h), what the picker's pointer can press, and how far it's scrolled.
+    desk::Desk* desk = nullptr;
+    struct DeskTarget
+    {
+        enum Kind { Tile, BringAll, Follow, HideAll, AwayAll };
+        ImVec4 rect;
+        int kind, index;
+    };
+    std::vector<DeskTarget> deskTargets;
+    float deskScroll = 0, deskScrollMax = 0;
+    std::vector<Extra> extras; // small textures of their own to draw this frame (the bar under a window)
+    // The page open on the watch in place of the song and the batteries.
+    enum { PageNone, PageWindows, PageVoice };
+    int watchPage = PageNone;
+    std::string voiceDrag;       // whose volume is being dragged, and where it is
+    float voiceDragVolume = 100;
+    double leaveAskUntil = 0;    // Leave call was pressed once
     int addonHover[2] = { -1, -1 }; // per hand
     float addonScroll[kPanelSlots] = {};    // each add-on panel's scroll offset, in px (when its lines don't all fit)
     float addonScrollMax[kPanelSlots] = {}; // how far it can scroll (0 = everything fits)
@@ -710,6 +767,13 @@ void DrawPanel(DriverLink& link, Ui& ui);
 float DrawHudContent(const HudGroups& groups, ImDrawList* dl, ImVec2 p, float width, float scale);
 void DrawBellIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 color); // a bell about `s` tall, centered on c
 void DrawHudWindow(Ui& ui);
+void DrawPullWindow(Ui& ui); // a button pulled off the watch
+void DrawExtraWindows(Ui& ui); // Ui::extras
+// sky.cpp: the sky behind the watch's clock at `hour` (0..24, local), filling a..b with rounded top corners; the sun and
+// the moon stand at bodyX. SkyInks: text colors that read on it.
+struct SkyInk { ImVec4 clock, date, session; };
+SkyInk SkyInks(float hour);
+void DrawSky(ImDrawList* dl, ImVec2 a, ImVec2 b, float radius, float hour, bool hills, float bodyX, float fade = 0); // fade: how far the land sinks in below b.y
 void DrawCardWindow(Ui& ui, int kind);
 
 // wrist.cpp
@@ -720,6 +784,9 @@ vr::HmdMatrix34_t Inverse(const vr::HmdMatrix34_t& a);
 vr::HmdMatrix34_t Blend(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b, float turn, float move);
 void MirrorPose(float p[3][4]);
 vr::HmdMatrix34_t WristTransform(const WristSettings& w);
+// The watch's scale at its size (moves.h: small, medium, large), and its overlay's width in meters. The cards on the wrist share it.
+inline float g_watchZoom = 1;
+inline float WatchWidth(const WristSettings& w) { return w.size / 100.0f * g_watchZoom; }
 vr::HmdMatrix34_t HudOverlayTransform(const WristSettings& w);
 vr::HmdMatrix34_t CardOverlayTransform(const WristSettings& w, int card, float watchTop);
 
@@ -749,8 +816,9 @@ ImTextureID ThumbTexture(const std::string& url, const media::Picture** picture 
 // has run once (then DrawTiled draws nothing rather than a stretched streak).
 void UseWrapSampler(const ImDrawList* list, const ImDrawCmd* cmd);
 bool TilingReady();
+// (pullRtv: the button being pulled off the watch)
 void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui,
-    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* const* cardRtvs = nullptr);
+    ID3D11RenderTargetView* hudRtv = nullptr, bool drawPanel = true, ID3D11RenderTargetView* const* cardRtvs = nullptr, ID3D11RenderTargetView* pullRtv = nullptr);
 
 // overlay.cpp
 int RunOverlay();

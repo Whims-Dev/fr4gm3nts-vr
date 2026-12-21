@@ -206,6 +206,14 @@ void DirectModeCompositor::CreateSwapTextureSet(uint32_t pid, const SwapTextureS
 
     SwapSet set;
     set.pid = pid;
+    // One of the three failing: the ones made so far go again (no set holds them) and the game gets no handles.
+    auto undo = [&] {
+        for (int j = 0; j < 3; ++j) {
+            if (set.handles[j])
+                m_textures.erase(set.handles[j]);
+            out->rSharedTextureHandles[j] = 0;
+        }
+    };
     for (int i = 0; i < 3; ++i) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = desc->nWidth;
@@ -223,6 +231,7 @@ void DirectModeCompositor::CreateSwapTextureSet(uint32_t pid, const SwapTextureS
         if (FAILED(hr)) {
             Log("direct mode: swap texture %ux%u format %d failed (0x%08lx)", td.Width, td.Height, format,
                 static_cast<unsigned long>(hr));
+            undo();
             return;
         }
         if (td.SampleDesc.Count == 1) {
@@ -237,8 +246,10 @@ void DirectModeCompositor::CreateSwapTextureSet(uint32_t pid, const SwapTextureS
         ComPtr<IDXGIResource> res;
         HANDLE shared = nullptr;
         tex.texture.As(&res);
-        if (!res || FAILED(res->GetSharedHandle(&shared)))
+        if (!res || FAILED(res->GetSharedHandle(&shared))) {
+            undo();
             return;
+        }
         const auto handle = reinterpret_cast<vr::SharedTextureHandle_t>(shared);
         set.handles[i] = handle;
         out->rSharedTextureHandles[i] = handle;

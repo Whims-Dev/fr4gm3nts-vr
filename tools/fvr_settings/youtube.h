@@ -87,7 +87,7 @@ private:
     struct Stream { bool asked = false, failed = false; std::string url; };
     std::map<std::string, Stream> m_streams;
     std::mutex m_updateMutex;
-    bool m_updated = false;
+    std::atomic<bool> m_updated{ false }; // (set by the yt-dlp download's thread too)
 };
 
 fs::path ToolFolder(); // %LOCALAPPDATA%\FragmentsVR\yt-dlp

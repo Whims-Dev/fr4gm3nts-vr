@@ -22,6 +22,9 @@ namespace fvr {
 
 namespace {
 
+// No real frame comes near this (a 4K keyframe at the top bitrate is a few MB).
+constexpr uint32_t kMaxFrameBytes = 32u << 20;
+
 std::string IpString(uint32_t ipNetworkOrder)
 {
     char buf[INET_ADDRSTRLEN]{};
@@ -594,7 +597,11 @@ void NetClient::HandleVideoPacket(const uint8_t* data, int size)
     if (static_cast<int64_t>(h.frameIndex) <= m_newestDone || h.packetCount == 0 || h.packetIndex >= h.packetCount)
         return; // late fragment of a frame already finished or abandoned
 
+    if (h.frameSize == 0 || h.frameSize > kMaxFrameBytes)
+        return; // (no real frame is that big: don't reserve gigabytes for a stray packet)
     Partial& part = m_partials[h.frameIndex];
+    if (part.count != 0 && (h.packetCount != part.count || h.frameSize != part.frameSize))
+        return; // a packet that doesn't belong to this frame (its slots were sized from the first one)
     if (part.count == 0) {
         part.count = h.packetCount;
         part.flags = h.flags;

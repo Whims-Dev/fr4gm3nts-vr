@@ -1,4 +1,4 @@
--- OSC resend: a watch button that sends your avatar's parameters to face tracking apps again.
+-- OSC resend: a button (behind the watch's dots) that sends your avatar's parameters to face tracking apps again.
 --
 -- VRChat sometimes logs "OSC sending failed too often, disabling for this session!" and stops telling apps like
 -- BoltOn which parameters your avatar has, until it restarts. VRChat still shares them over OSCQuery, so they can be
@@ -8,7 +8,7 @@ addon = {
     name = "OSC resend",
     description = "An OSC button on the watch: press it when face tracking stops, and your avatar's parameters are "
         .. "sent to the tracking app again. Can also do it by itself when you switch avatars.",
-    version = "1.0",
+    version = "1.1",
     requires = "vrchat",
 }
 
@@ -104,7 +104,8 @@ function on_update()
     end
     local running = port ~= nil and fvr.process_running("VRChat.exe")
     local info = not running and "VRChat is closed" or busy and "Sending" or last or off and "VRChat's is off" or "Ready"
-    watch.buttons{ { id = "osc", icon = "OSC", name = "OSC", info = info, color = "#FF7A59", active = busy, dim = not running } }
+    -- (more: behind the dots, as it resends by itself; star it to have it on the watch)
+    watch.buttons{ { id = "osc", icon = "OSC", name = "OSC", info = info, color = "#FF7A59", active = busy, dim = not running, more = true } }
     if said and now - said_at < SHOW then
         hud.set{ { text = said, style = "badge", size = 0.8, color = said_bad and "#FF7A6B" or "#6BE38A" } }
     elseif said then

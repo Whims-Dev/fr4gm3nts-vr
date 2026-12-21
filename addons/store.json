@@ -10,9 +10,9 @@
                    {
                        "file":  "osc_resend.lua",
                        "name":  "OSC resend",
-                       "version":  "1.0",
+                       "version":  "1.1",
                        "description":  "An OSC button on the watch: press it when face tracking stops, and your avatar\u0027s parameters are sent to the tracking app again. Can also do it by itself when you switch avatars.",
-                       "sha256":  "42d73a1b7542a686be131c7e6d8de48e845cf962d9a736df73d1de023303defd"
+                       "sha256":  "8e8858fa4029beb20c4b5bc3333ab606a52d90381994172ef0632883de5f9b71"
                    },
                    {
                        "file":  "reactive_slashco.lua",

@@ -327,7 +327,7 @@ static void ScrollUnderPointer(float wheel)
 // One ImGui frame: the panel (into `rtv`, if given) and the wrist display (into `hudRtv`, if
 // given). `drawPanel` false skips the panel's UI when only the wrist display needs drawing.
 void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverLink& link, Ui& ui,
-    ID3D11RenderTargetView* hudRtv, bool drawPanel, ID3D11RenderTargetView* const* cardRtvs)
+    ID3D11RenderTargetView* hudRtv, bool drawPanel, ID3D11RenderTargetView* const* cardRtvs, ID3D11RenderTargetView* pullRtv)
 {
     if (!g_thumbDevice)
         context->GetDevice(g_thumbDevice.GetAddressOf());
@@ -362,6 +362,8 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
     DrawHudWindow(ui);
     for (int k = 0; k < kCardCount; ++k)
         DrawCardWindow(ui, k);
+    DrawPullWindow(ui);
+    DrawExtraWindows(ui);
     if (drawStats) {
         QueryPerformanceCounter(&t1);
         int vtx = 0, idx = 0, cmds = 0;
@@ -388,7 +390,7 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
         panelData.OwnerViewport = all->OwnerViewport;
         panelData.Textures = all->Textures;
         for (ImDrawList* list : all->CmdLists)
-            if (list != ui.hudList && std::none_of(std::begin(ui.cards), std::end(ui.cards), [&](const Ui::CardView& c) { return c.list == list; }))
+            if (list != ui.hudList && list != ui.pull.list && std::none_of(ui.extras.begin(), ui.extras.end(), [&](const Extra& e) { return e.list == list; }) && std::none_of(std::begin(ui.cards), std::end(ui.cards), [&](const Ui::CardView& c) { return c.list == list; }))
                 panelData.AddDrawList(list);
         const float clear[4] = { col::Bg.x, col::Bg.y, col::Bg.z, 1.0f };
         context->OMSetRenderTargets(1, &rtv, nullptr);
@@ -427,6 +429,37 @@ void RenderTo(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, DriverL
         context->OMSetRenderTargets(1, &target, nullptr);
         context->ClearRenderTargetView(target, clear);
         ImGui_ImplDX11_RenderDrawData(&cardData);
+    }
+    if (pullRtv) {
+        ImDrawData pullData;
+        pullData.Valid = true;
+        pullData.DisplayPos = ImVec2(0, 0);
+        pullData.DisplaySize = ImVec2(static_cast<float>(kPullWidth), static_cast<float>(kPullHeight));
+        pullData.FramebufferScale = ImVec2(1, 1);
+        pullData.OwnerViewport = all->OwnerViewport;
+        pullData.Textures = all->Textures;
+        if (ui.pull.list)
+            pullData.AddDrawList(ui.pull.list);
+        const float clear[4] = { 0, 0, 0, 0 };
+        context->OMSetRenderTargets(1, &pullRtv, nullptr);
+        context->ClearRenderTargetView(pullRtv, clear);
+        ImGui_ImplDX11_RenderDrawData(&pullData);
+    }
+    for (const Extra& e : ui.extras) {
+        if (!e.list || !e.rtv)
+            continue;
+        ImDrawData data;
+        data.Valid = true;
+        data.DisplayPos = ImVec2(0, 0);
+        data.DisplaySize = ImVec2(static_cast<float>(e.w), static_cast<float>(e.h));
+        data.FramebufferScale = ImVec2(1, 1);
+        data.OwnerViewport = all->OwnerViewport;
+        data.Textures = all->Textures;
+        data.AddDrawList(e.list);
+        const float clear[4] = { 0, 0, 0, 0 };
+        context->OMSetRenderTargets(1, &e.rtv, nullptr);
+        context->ClearRenderTargetView(e.rtv, clear);
+        ImGui_ImplDX11_RenderDrawData(&data);
     }
     // Submit now. Without this the commands can sit in our queue while we idle, and
     // SteamVR (another process) sees each update up to a second late.
