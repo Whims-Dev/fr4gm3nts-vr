@@ -849,6 +849,7 @@ inline bool CardPopping(int k) { return g_cardPopAt[k] > 0 && media::SteadyNow()
 // Sending it back (the same button): it flies to its spot above the watch (kReturnTime, still
 // drawn in its floating layout), then lands there with an explosion, a flash and sparks (kLandTime more).
 inline constexpr double kReturnTime = 0.45, kLandTime = 0.28;
+inline constexpr double kTakenTime = 0.18; // a card let go by the watch shrinks into its button (overlay.cpp)
 inline double g_cardReturnAt[kCardCount] = {};
 inline bool CardReturning(int k) { return g_cardReturnAt[k] > 0 && media::SteadyNow() - g_cardReturnAt[k] < kReturnTime; }
 // Closing a card: an old TV switching off (it folds to a bright line, the line to a dot, the dot

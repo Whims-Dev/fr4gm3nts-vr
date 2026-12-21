@@ -1751,7 +1751,16 @@ void Overlay::ShowAndDraw()
                 }
                 cardAlpha(rt, hudAlpha);
             }
+        } else if (rt.shown && rt.takenAt > 0 && media::SteadyNow() - rt.takenAt < kTakenTime) {
+            // Taken back by the watch: it shrinks toward its middle and fades, where the button flying home starts from
+            // (2026-12-20; it used to vanish in one frame). Its last picture stays: nothing is redrawn.
+            const float s = static_cast<float>((media::SteadyNow() - rt.takenAt) / kTakenTime), e = 1 - (1 - s) * (1 - s);
+            vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, rt.takenWidth * (1 - 0.78f * e));
+            vr::VROverlay()->SetOverlayTransformAbsolute(rt.overlay, vr::TrackingUniverseStanding, &rt.takenFrom);
+            cardAlpha(rt, 1 - e);
+            rt.placedFloating = true; // (placed afresh next time it opens)
         } else if (rt.shown) {
+            rt.takenAt = 0;
             rt.shown = false;
             vr::VROverlay()->HideOverlay(rt.overlay);
             rt.shownVersion = 0;

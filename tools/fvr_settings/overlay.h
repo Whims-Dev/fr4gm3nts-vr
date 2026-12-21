@@ -125,6 +125,9 @@ struct CardRuntime
     vr::HmdMatrix34_t popFrom{}; // popping off the watch: where it started (it ends at its pose)
     vr::HmdMatrix34_t returnFrom{}; // flying back to the watch: where it started, and its width
     float returnWidth = 0;
+    double takenAt = 0;            // let go by the watch: it shrinks into its button and fades (kTakenTime) as the button flies home
+    vr::HmdMatrix34_t takenFrom{}; // ... from where it floated
+    float takenWidth = 0;
     float placedTop = -1;     // attached: the watch card top it was placed for
     vr::TrackedDeviceIndex_t placedHand = vr::k_unTrackedDeviceIndexInvalid; // ... and the controller it rides
     uint64_t placedFor = 0;   // ... and the wrist settings version

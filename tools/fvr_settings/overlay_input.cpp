@@ -1674,6 +1674,9 @@ void Overlay::Pointers()
                 Log("watch: took card %d back", k);
                 vr::HmdMatrix34_t from;
                 std::memcpy(from.m, c.pose, sizeof(c.pose));
+                rt.takenAt = media::SteadyNow(); // (the card shrinks away where it is; overlay.cpp)
+                rt.takenFrom = from;
+                rt.takenWidth = c.width;
                 rt.holder = -1;
                 c.open = false; // (no turn-off: its button flies on from here)
                 g_cardCloseAt[k] = 0;
