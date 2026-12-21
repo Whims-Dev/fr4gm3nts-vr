@@ -216,7 +216,13 @@ private:
     int m_down = -1;              // the window a button is held down in
     bool m_dragging = false;
     POINT m_downAt{}, m_mouseAt{ -1, -1 };
-    float m_smooth[2] = { -1, -1 };
+    // The laser's spot on a window, steadied (a One Euro filter, per hand): held still it barely moves, so a shaky
+    // controller doesn't shake the mouse; moved fast it follows closely. Measured in how far the hand turns, so it's the
+    // same on a big window far away as on a small one close by. A half-squeezed trigger steadies it more (squeezing
+    // tips the controller just before a click). Steady() in desk.cpp.
+    struct Steady { bool on = false; int window = -1; float x = 0, y = 0, dx = 0, dy = 0; };
+    Steady m_steady[2];
+    void Steady(const Frame& f, int h);
     int m_want = 0, m_wantWindow = -1; // a click waiting for its window to come to the front: 1 left, 2 right
     POINT m_wantAt{};
     double m_wantSince = 0, m_raisedAt = 0;

@@ -791,6 +791,37 @@ Desk::Aim Desk::AimOf(const Frame& f, int h) const
     return best;
 }
 
+// One Euro filter (Casiez et al. 2012) on the laser's spot, in the window's pixels. The cutoff rises with how fast the
+// hand turns (rad/s), so stillness is smoothed hard and real moves aren't held back. A jump (another window, or over
+// ~4 degrees in one frame) starts afresh.
+void Desk::Steady(const Frame& f, int h)
+{
+    Aim& a = m_aim[h];
+    struct Steady& s = m_steady[h];
+    const Window* w = a.kind == 1 ? Find(a.window) : nullptr;
+    if (!w || w->w <= 0) {
+        s.on = false;
+        return;
+    }
+    const float radPerPx = (w->width / w->w) / std::max(a.t, 0.1f); // how far the hand turns to move one pixel
+    if (!s.on || s.window != a.window || std::hypot(a.u - s.x, a.v - s.y) * radPerPx > 0.07f) {
+        s = { true, a.window, a.u, a.v, 0, 0 };
+        return;
+    }
+    const float dt = std::clamp(f.dt, 0.001f, 0.1f);
+    auto alpha = [&](float cutoff) { const float tau = 1.0f / (6.2831853f * cutoff); return 1.0f / (1.0f + tau / dt); };
+    const float ad = alpha(1.0f); // (the speed itself, smoothed)
+    s.dx += ad * ((a.u - s.x) / dt - s.dx);
+    s.dy += ad * ((a.v - s.y) / dt - s.dy);
+    const float speed = std::hypot(s.dx, s.dy) * radPerPx;
+    const bool squeezing = f.trigger[h] > 0.08f && !m_trigWas[h]; // (about to click: hold it steadier)
+    const float k = alpha((squeezing ? 0.35f : 1.2f) + 12.0f * speed);
+    s.x += k * (a.u - s.x);
+    s.y += k * (a.v - s.y);
+    a.u = s.x;
+    a.v = s.y;
+}
+
 // A point in the room from coordinates relative to m.
 static void ToWorld(const vr::HmdMatrix34_t& m, const float p[3], float out[3])
 {
@@ -859,8 +890,10 @@ void Desk::TwoHands(const Frame& f, Window& w)
 void Desk::Hands(const Frame& f, Result& r)
 {
     const double now = media::SteadyNow();
-    for (int h = 0; h < 2; ++h)
+    for (int h = 0; h < 2; ++h) {
         m_aim[h] = AimOf(f, h);
+        Steady(f, h);
+    }
 
     // Carrying one: the grip. The stick pushes it away or pulls it in; the other hand's grip too, and it grows and shrinks.
     for (int h = 0; h < 2; ++h) {
@@ -1182,8 +1215,6 @@ void Desk::Mouse(const Frame& f, Result& r)
                 m_wantWindow = w->id;
                 m_wantAt = at;
                 m_wantSince = now;
-                m_smooth[0] = static_cast<float>(at.x);
-                m_smooth[1] = static_cast<float>(at.y);
                 r.buzz[h] = true;
             }
         }
@@ -1234,11 +1265,7 @@ void Desk::Mouse(const Frame& f, Result& r)
         if (!ToScreen(*w, ImVec2(m_aim[hand].u, m_aim[hand].v), to))
             break;
         m_mouseHand = hand;
-        const float dx = to.x - m_smooth[0], dy = to.y - m_smooth[1], far_ = std::sqrt(dx * dx + dy * dy);
-        const float k = m_smooth[0] < 0 || far_ > 400 ? 1.0f : std::clamp(far_ / 28, 0.12f, 1.0f); // (steady while it barely moves)
-        m_smooth[0] += dx * k;
-        m_smooth[1] += dy * k;
-        const POINT at{ static_cast<LONG>(std::lround(m_smooth[0])), static_cast<LONG>(std::lround(m_smooth[1])) };
+        const POINT at = to; // (already steadied: Steady)
         if (m_down >= 0 && !m_dragging) {
             if (std::hypot(static_cast<float>(at.x - m_downAt.x), static_cast<float>(at.y - m_downAt.y)) < 14)
                 break;

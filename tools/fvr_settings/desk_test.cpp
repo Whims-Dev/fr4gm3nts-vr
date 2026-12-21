@@ -182,6 +182,54 @@ void RunDeskTest(ID3D11Device* device, ID3D11DeviceContext* context, const std::
     check(r.owns[1] && (hold & 2) && d.BarFor() == w.id, "the laser is on it, the trigger is held back from the game, the bar shows");
     list();
 
+    // A shaky hand held on one spot: the mouse wanders far less than the laser does (Desk::Steady).
+    {
+        uint32_t seed = 12345;
+        auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.0f - 0.5f; };
+        LONG lo = LONG_MAX, hi = LONG_MIN;
+        for (int i = 0; i < 90; ++i) {
+            aim(w, 0.5f + rnd() * 0.012f, 0.5f);
+            run(1);
+            POINT c{};
+            if (real) {
+                GetCursorPos(&c);
+            } else { // (the last move that would have been sent)
+                for (const std::string& g : sent)
+                    sscanf_s(g.c_str(), "move %ld %ld", &c.x, &c.y);
+            }
+            if (i >= 30 && (real || !sent.empty())) // (once it's settled)
+                lo = std::min(lo, c.x), hi = std::max(hi, c.x);
+        }
+        const float raw = 0.012f * (real ? frame.right - frame.left : GetSystemMetrics(SM_CXSCREEN));
+        check(hi - lo <= raw * 0.4f, "a shaky hand: the mouse wanders " + std::to_string(hi - lo) + " px, the laser " + std::to_string(static_cast<int>(raw)) + " px");
+        // ... and a real move isn't held back: swept across a third of it in 20 frames, it's there 5 frames after stopping.
+        auto mouseX = [&] {
+            POINT c{};
+            if (real)
+                GetCursorPos(&c);
+            else
+                for (const std::string& g : sent)
+                    sscanf_s(g.c_str(), "move %ld %ld", &c.x, &c.y);
+            return c.x;
+        };
+        aim(w, 0.35f, 0.5f);
+        run(40);
+        const LONG start = mouseX();
+        for (int i = 1; i <= 20; ++i) {
+            aim(w, 0.35f + 0.3f * i / 20, 0.5f);
+            run(1);
+        }
+        run(5);
+        const LONG early = mouseX();
+        run(60);
+        const LONG end = mouseX();
+        const float left = end != start ? static_cast<float>(end - early) / (end - start) : 0.0f;
+        check(std::fabs(left) < 0.03f, "a quick move: " + std::to_string(static_cast<int>(left * 100)) + " % of it still to go 5 frames after stopping");
+        aim(w, 0.5f, 0.5f);
+        run(40);
+        list();
+    }
+
     // Click, with a shaky hand: it stays one click.
     f.trigger[1] = 1;
     for (int i = 0; i < 12; ++i) {
