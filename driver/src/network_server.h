@@ -156,13 +156,19 @@ private:
 
     std::atomic<uint32_t> m_frameIndex{ 0 };
 
-    // Stats since the last StatusLine() call.
+    // Counted since the last measurement (TakeRates), which StatsLines (the panel) and StatusLine (fvrctl) share: each
+    // used to reset them, so when both asked at once each saw about half.
     std::atomic<uint64_t> m_framesSent{ 0 };
     std::atomic<uint64_t> m_bytesSent{ 0 };
     std::atomic<uint64_t> m_packetsSent{ 0 };
     std::atomic<uint64_t> m_sendErrors{ 0 };
     std::atomic<uint64_t> m_trackingReceived{ 0 };
+    struct Rates { double fps = 0, mbps = 0, packetsPerSec = 0, trackingHz = 0; uint64_t errors = 0; };
+    Rates TakeRates(); // a new measurement, or the last one if it's under 0.25 s old
+    std::mutex m_statsMutex; // (guards the three below)
     double m_statsStart = 0.0;
+    Rates m_lastRates;
+    bool m_haveRates = false;
 };
 
 } // namespace fvr

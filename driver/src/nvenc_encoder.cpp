@@ -131,7 +131,7 @@ bool NvencEncoder::Init(ID3D11Device* device, const EncoderSettings& settings)
     // Two frames' worth of VBV. One frame (the strictest) starves slowly-changing dark
     // areas: the encoder skips their blocks, stale colour lingers and smears outward.
     // Two frames gives it room for those small changes at ~one frame of extra burst.
-    rc.vbvBufferSize = 2 * settings.bitrateBps / settings.fps;
+    rc.vbvBufferSize = static_cast<uint32_t>(2ull * settings.bitrateBps / settings.fps); // (64-bit: twice 3 Gbps would wrap)
     rc.vbvInitialDelay = rc.vbvBufferSize;
     rc.zeroReorderDelay = 1;
     rc.enableAQ = 1; // spend bits where the eye notices (flat areas, text)
@@ -342,7 +342,7 @@ void NvencEncoder::SetBitrate(uint32_t bitsPerSecond)
     NV_ENC_RC_PARAMS& rc = m_params->config.rcParams;
     rc.averageBitRate = bitsPerSecond;
     rc.maxBitRate = bitsPerSecond;
-    rc.vbvBufferSize = 2 * bitsPerSecond / m_settings.fps;
+    rc.vbvBufferSize = static_cast<uint32_t>(2ull * bitsPerSecond / m_settings.fps);
     rc.vbvInitialDelay = rc.vbvBufferSize;
 
     NV_ENC_RECONFIGURE_PARAMS re{};

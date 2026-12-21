@@ -132,6 +132,7 @@ private:
     Voice StartVoice(const std::filesystem::path& p, const std::string& key, double total, bool toMic, bool toMe, float gain, double startSec = 0) const;
     Voice StartSound(const Entry& e, bool toMic, bool toMe) const; // a board sound (trimmed if it is)
     void Bump() { ++m_version; m_mixWake.notify_all(); } // (wakes the idle mixer for a new sound)
+    void RemoveLocked(int index, std::vector<Voice>& dead); // RemoveSound / RemoveFile, m_mutex held
     void RunJobs();
 
     static constexpr int kRate = 48000;

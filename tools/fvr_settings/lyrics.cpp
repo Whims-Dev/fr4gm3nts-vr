@@ -169,7 +169,6 @@ size_t SungBytes(const Result& r, int index, double seconds)
         return sung;
     }
     // No word timings: the whole line at once (an estimate was tried; too far off to be useful).
-    (void)seconds;
     return s.size();
 }
 

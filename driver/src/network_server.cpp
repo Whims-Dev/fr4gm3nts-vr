@@ -809,15 +809,29 @@ std::string NetworkServer::SendInfo() const
            ", frames dropped (network behind) " + std::to_string(m_framesDropped.load());
 }
 
+NetworkServer::Rates NetworkServer::TakeRates()
+{
+    std::lock_guard l(m_statsMutex);
+    const double now = VsyncClock::Now();
+    if (m_haveRates && now - m_statsStart < 0.25) // (asked twice at once: both get the same numbers)
+        return m_lastRates;
+    const double elapsed = std::max(now - m_statsStart, 0.001);
+    m_statsStart = now;
+    Rates r;
+    r.fps = m_framesSent.exchange(0) / elapsed;
+    r.mbps = m_bytesSent.exchange(0) * 8.0 / elapsed / 1e6;
+    r.packetsPerSec = m_packetsSent.exchange(0) / elapsed;
+    r.trackingHz = m_trackingReceived.exchange(0) / elapsed;
+    r.errors = m_sendErrors.exchange(0);
+    m_lastRates = r;
+    m_haveRates = true;
+    return r;
+}
+
 std::string NetworkServer::StatsLines()
 {
     const double now = VsyncClock::Now();
-    const double elapsed = std::max(now - m_statsStart, 0.001);
-    m_statsStart = now;
-    const uint64_t frames = m_framesSent.exchange(0);
-    const uint64_t bytes = m_bytesSent.exchange(0);
-    const uint64_t errors = m_sendErrors.exchange(0);
-    const uint64_t tracking = m_trackingReceived.exchange(0);
+    const Rates rates = TakeRates();
     std::string name;
     uint32_t ip;
     bool streaming;
@@ -841,8 +855,8 @@ std::string NetworkServer::StatsLines()
     snprintf(b, sizeof(b),
         "connected=%d\nstreaming=%d\nheadset=%s\nheadsetIp=%s\nsendFps=%.1f\nmbps=%.1f\ntrackingHz=%.0f\nsendErrors=%llu\n"
         "headsetBattery=%.0f\nheadsetCharging=%d\nwifiLinkMbps=%.0f\nwifiMhz=%.0f\nwifiRssi=%.0f\n",
-        ip != 0 ? 1 : 0, streaming ? 1 : 0, name.c_str(), ip ? IpToString(ip).c_str() : "", frames / elapsed,
-        bytes * 8.0 / elapsed / 1e6, tracking / elapsed, static_cast<unsigned long long>(errors),
+        ip != 0 ? 1 : 0, streaming ? 1 : 0, name.c_str(), ip ? IpToString(ip).c_str() : "", rates.fps,
+        rates.mbps, rates.trackingHz, static_cast<unsigned long long>(rates.errors),
         ip != 0 && status.headsetBattery >= 0 ? status.headsetBattery * 100.0f : -1.0f, status.headsetCharging ? 1 : 0,
         ip != 0 ? status.wifiLinkMbps : 0.0f, ip != 0 ? status.wifiFrequencyMhz : 0.0f, ip != 0 ? status.wifiRssiDbm : 0.0f);
     // The headset's own load (HeadsetPerf, ~1/s): left out when it stopped coming (older app,
@@ -873,14 +887,7 @@ std::string NetworkServer::QuestAppLines() const
 
 std::string NetworkServer::StatusLine()
 {
-    const double now = VsyncClock::Now();
-    const double elapsed = std::max(now - m_statsStart, 0.001);
-    m_statsStart = now;
-    const uint64_t frames = m_framesSent.exchange(0);
-    const uint64_t bytes = m_bytesSent.exchange(0);
-    const uint64_t packets = m_packetsSent.exchange(0);
-    const uint64_t errors = m_sendErrors.exchange(0);
-    const uint64_t tracking = m_trackingReceived.exchange(0);
+    const Rates rates = TakeRates();
 
     std::string name;
     uint32_t ip;
@@ -898,8 +905,7 @@ std::string NetworkServer::StatusLine()
     snprintf(line, sizeof(line),
         "network: '%s' at %s, %s, sent %.1f fps / %.1f Mbps / %.0f pkt/s (%llu errors), tracking %.0f Hz",
         name.empty() ? "?" : name.c_str(), IpToString(ip).c_str(), streaming ? "streaming" : "waiting for tracking",
-        frames / elapsed, bytes * 8.0 / elapsed / 1e6, packets / elapsed, static_cast<unsigned long long>(errors),
-        tracking / elapsed);
+        rates.fps, rates.mbps, rates.packetsPerSec, static_cast<unsigned long long>(rates.errors), rates.trackingHz);
     return std::string(line) + "; " + SendInfo();
 }
 

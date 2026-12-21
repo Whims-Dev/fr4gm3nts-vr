@@ -136,9 +136,10 @@ enum { kVoiceMute = 0, kVoiceDeaf = 1, kVoiceConnect = 2, kVoiceTargets = 3, kVo
 // the "Hear it too" switch, the Edit / Done pill (removing sounds) and the playing sound's
 // progress bar (drag along it to move through the sound). With more than one page, pad 7 is split:
 // its right half (target 7) turns to the next page, its left half (kSoundPageBack) to the one before.
+// kSoundAdd is the "+" in its header (add sounds: the Files card), left of the pop-out / back-to-watch button.
 // kCardTargets sizes CardView::media for both cards.
 enum { kSoundPads = 8, kSoundStop = 8, kSoundVolume = 9, kSoundHear = 10, kSoundEdit = 11, kSoundSeek = 12, kSoundPause = 13, kSoundPageBack = 14,
-    kCardTargets = 15 };
+    kSoundAdd = 15, kCardTargets = 16 };
 // The photo card's (CardView::media): previous, next, delete, copy.
 enum { kPhotoPrev = 0, kPhotoNext = 1, kPhotoDelete = 2, kPhotoCopy = 3, kPhotoCaption = 4, kPhotoCancel = 5, kPhotoCrop = 6, kPhotoCropArea = 7, kPhotoTargets = 8 }; // (Caption, Crop: start one, then make it; CropArea: the frame is dragged there)
 // The pop-up's (CardView::media): close, mute the app for an hour, open the list.
@@ -470,6 +471,7 @@ struct Ui
     // The watch's buttons this frame, in wrist-display pixels (previous, play/pause, next,
     // stats, the song's progress bar); zero-size when not shown. watchHover/watchPress: which one
     // the pointer is on.
+    ImVec4 watchFace{}; // the watch's outline, in watchButtons' pixels (a held button's stretch stays inside it: moves.cpp)
     ImVec4 watchButtons[kWatchButtons] = {}; // ... 3 the performance card, 4 the progress bar (seek)
     perf::Stats perf;                   // the performance card's numbers
     // Each watch card this frame: its draw list (see DrawCardWindow), its rectangle and its
@@ -523,6 +525,8 @@ struct Ui
     std::string dockHover;        // the dock button pointed at, since when (ImGui time), and whether it's still lifting
     double dockHoverAt = -100;
     bool dockMoving = false;
+    int tileBack = -1;     // a watch button pulled off and let go in the room: it grows back into its slot (from tileBackAt)
+    double tileBackAt = 0;
     // Its size, 0..2 (WristSettings::watchSize; in between, and a little past the ends, while it's stretched or settles),
     // where its card ends at each size (pixels; DrawHudWindow), and whether a hand is stretching it.
     float watchLevel = 1;
@@ -549,6 +553,7 @@ struct Ui
         enum Kind { Tile, BringAll, Follow, HideAll, AwayAll };
         ImVec4 rect;
         int kind, index;
+        uint64_t key = 0; // a tile's window (desk::Source::Key): the list is refreshed every few seconds
     };
     std::vector<DeskTarget> deskTargets;
     float deskScroll = 0, deskScrollMax = 0;

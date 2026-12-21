@@ -293,10 +293,9 @@ void Board::AddFile(const fs::path& p)
     m_jobs.push_back({ Job::Add, p });
 }
 
-void Board::RemoveSound(int index)
+// (m_mutex held; the voices stopped go into `dead`, to end after it's let go)
+void Board::RemoveLocked(int index, std::vector<Voice>& dead)
 {
-    std::vector<Voice> dead;
-    std::lock_guard l(m_mutex);
     if (index < 0 || index >= static_cast<int>(m_entries.size()))
         return;
     const std::string file = m_entries[index].info.file;
@@ -305,17 +304,23 @@ void Board::RemoveSound(int index)
     Bump();
 }
 
+void Board::RemoveSound(int index)
+{
+    std::vector<Voice> dead;
+    std::lock_guard l(m_mutex);
+    RemoveLocked(index, dead);
+}
+
 void Board::RemoveFile(const fs::path& p)
 {
     const std::string name = Utf8(p.filename().wstring());
+    std::vector<Voice> dead;
+    std::lock_guard l(m_mutex); // found and removed under one lock: a rescan in between could have moved the list
     int index = -1;
-    {
-        std::lock_guard l(m_mutex);
-        for (int i = 0; i < static_cast<int>(m_entries.size()); ++i)
-            if (_stricmp(m_entries[i].info.file.c_str(), name.c_str()) == 0)
-                index = i;
-    }
-    RemoveSound(index);
+    for (int i = 0; i < static_cast<int>(m_entries.size()); ++i)
+        if (_stricmp(m_entries[i].info.file.c_str(), name.c_str()) == 0)
+            index = i;
+    RemoveLocked(index, dead);
 }
 
 bool Board::HasFile(const fs::path& p) const

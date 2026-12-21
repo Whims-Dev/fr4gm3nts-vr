@@ -385,7 +385,9 @@ void RunDeskTest(ID3D11Device* device, ID3D11DeviceContext* context, const std::
 
     d.HideAll();
     run(3);
-    check(d.Shown() == 0 && !d.Busy() && w.Picture(), "Hide all: hidden, its last picture kept");
+    const bool fading = d.Busy(); // (it fades out over kFadeOut, 0.22 s)
+    run(30);
+    check(d.Shown() == 0 && fading && !d.Busy() && w.Picture(), "Hide all: hidden after fading out, its last picture kept");
     d.PutAllAway();
     check(d.Windows().empty() && IsWindow(a.hwnd), "Put all away: gone from VR, still open on the PC");
     d.Stop();

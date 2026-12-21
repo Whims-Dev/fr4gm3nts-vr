@@ -40,6 +40,7 @@ public:
     // area of `size` per axis at `density`, centered each frame where `source` says.
     void SetFoveation(float size, float density, FoveaSource source);
     uint16_t SnapCenter(uint16_t quantized, bool xAxis) const; // lines the headset's pixels up with the video's
+    uint16_t SnapSearch(uint16_t quantized, bool xAxis) const; // (SnapCenter's search, without its memory)
 
     // IVRDriverDirectModeComponent
     void CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* desc, SwapTextureSet_t* out) override;
@@ -113,6 +114,11 @@ private:
     float m_fovSize = 0.5f;
     float m_fovDensity = 1.0f; // 1 = foveation off
     FoveaSource m_foveaSource;
+    // SnapCenter's last answers (it tries 181 places, and runs 4 times a frame while SteamVR's frame is held; with the eyes
+    // still, or no eye tracking, it's the same answer every frame). Keyed by everything it depends on.
+    struct SnapMemo { uint16_t q = 0, out = 0; bool x = false, valid = false; float size = 0, density = 0; };
+    mutable SnapMemo m_snapMemo[4];
+    mutable int m_snapNext = 0;
     // This frame's packing; identity until SetFoveation is called.
     proto::EyeFoveation m_foveation[2] = { { 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f },
         { 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f, 0.25f, 0.75f } };

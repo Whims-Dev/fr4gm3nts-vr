@@ -628,8 +628,6 @@ void VoiceSection(DriverLink& link, Ui& ui, float width)
             voicefx::Layer& l = p.layers[i];
             const float rowH = 56 * S();
             {
-                const ImVec2 lp = ImGui::GetCursorScreenPos();
-                (void)lp;
                 const ImVec2 wp = ImGui::GetWindowPos();
                 const float sy = wp.y + y - ImGui::GetScrollY();
                 dl->AddLine(ImVec2(o.x, sy), ImVec2(o.x + inner, sy), U32(col::Line), 1.0f);

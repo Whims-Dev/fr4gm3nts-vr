@@ -1435,8 +1435,8 @@ void Host::Scan()
             m_addons.push_back(std::move(a));
             if (raw->enabled)
                 Load(*raw);
-        } else if (FileTime(f) != (*it)->modified) {
-            (*it)->modified = FileTime(f);
+        } else if (const int64_t t = FileTime(f); t != (*it)->modified) { // (read once)
+            (*it)->modified = t;
             if ((*it)->enabled) {
                 Log("add-ons: " + (*it)->fileName + " changed, reloading");
                 Unload(**it);

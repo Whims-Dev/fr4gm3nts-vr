@@ -381,7 +381,14 @@ void Browser::Press(int target)
 {
     if (target < 0 || target >= static_cast<int>(targets.size()))
         return;
-    const Target t = targets[target];
+    Target t = targets[target];
+    if (t.kind == Spot::Row && !t.path.empty() && (t.index < 0 || t.index >= static_cast<int>(m_items.size()) || m_items[t.index].path != t.path)) {
+        // the list was rebuilt since it was drawn: the same file, wherever it is now (or nothing, if it's gone)
+        const auto it = std::find_if(m_items.begin(), m_items.end(), [&](const Item& i) { return i.path == t.path; });
+        if (it == m_items.end())
+            return;
+        t.index = static_cast<int>(it - m_items.begin());
+    }
     if (m_menuOpen && t.kind != Spot::Menu) {
         CloseMenu();
         return;

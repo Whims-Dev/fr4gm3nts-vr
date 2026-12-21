@@ -401,8 +401,14 @@ static std::vector<std::pair<std::string, Issue>> DetectIssues(DriverLink& link,
 static void UpdateIssues(DriverLink& link, Ui& ui)
 {
     const double now = ImGui::GetTime();
-    for (auto& [key, issue] : DetectIssues(link, ui))
-        ui.issues[key] = { issue, now };
+    // 4 times a second is plenty: the driver's numbers come twice a second, and an issue counts as current for 3 s. (Not
+    // tied to link.statsVersion: when the driver stops sending, its issues must stay current.)
+    static double checkedAt = -1;
+    if (now - checkedAt >= 0.25 || now < checkedAt) {
+        checkedAt = now;
+        for (auto& [key, issue] : DetectIssues(link, ui))
+            ui.issues[key] = { issue, now };
+    }
     const bool testing = static_cast<int>(link.StatF("tuneState")) == 1; // (an issue whose test is running stays, to show its progress)
     for (auto it = ui.issues.begin(); it != ui.issues.end();)
         it = now - it->second.second > 10.0 && !(testing && it->second.first.action == 1) ? ui.issues.erase(it) : std::next(it); // cleared 10 s ago

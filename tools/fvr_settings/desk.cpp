@@ -264,9 +264,13 @@ void Desk::Stop()
         m_thread.join();
     }
     ReleaseMouse();
+    m_started = false; // (first: nothing fades out on the way down)
     while (!m_windows.empty())
         Remove(m_windows.size() - 1);
-    m_started = false;
+    for (const Leaving& l : m_leaving)
+        if (vr::VROverlay())
+            vr::VROverlay()->DestroyOverlay(l.overlay);
+    m_leaving.clear();
 }
 
 // ---------------------------------------------------------------- what's on the PC
@@ -491,10 +495,49 @@ void Desk::Remove(size_t index)
         m_want = 0;
     if (m_barWindow == w.id)
         m_barShown = false, m_barWindow = -1;
-    if (w.overlay != vr::k_ulOverlayHandleInvalid && vr::VROverlay())
-        vr::VROverlay()->DestroyOverlay(w.overlay);
+    if (w.overlay != vr::k_ulOverlayHandleInvalid && vr::VROverlay()) {
+        if (m_started && w.shown && w.alpha > 0) // (fades out first: FadeLeaving)
+            m_leaving.push_back({ w.overlay, w.source.minimized ? w.note.texture : w.picture.texture, w.width, w.alpha, media::SteadyNow() });
+        else
+            vr::VROverlay()->DestroyOverlay(w.overlay);
+    }
     m_windows.erase(m_windows.begin() + index);
     Touched();
+}
+
+// Closing and hiding: it shrinks a little and fades, speeding up as it goes (opening slows down as it comes).
+constexpr double kFadeOut = 0.22;
+static float FadeOutAt(double since) { const float s = static_cast<float>(since / kFadeOut); return s * s; }
+
+bool Desk::Busy() const
+{
+    if (Shown() > 0 || !m_leaving.empty())
+        return true;
+    const double now = media::SteadyNow();
+    for (const auto& w : m_windows)
+        if (w->hidden && now - w->hiddenAt < kFadeOut)
+            return true;
+    return false;
+}
+
+void Desk::FadeLeaving(const Frame& f)
+{
+    constexpr double kLeave = kFadeOut;
+    vr::IVROverlay* const vo = vr::VROverlay();
+    const double now = media::SteadyNow();
+    for (size_t i = m_leaving.size(); i-- > 0;) {
+        const Leaving& l = m_leaving[i];
+        const float s = static_cast<float>((now - l.at) / kLeave);
+        if (!vo || s >= 1) {
+            if (vo)
+                vo->DestroyOverlay(l.overlay);
+            m_leaving.erase(m_leaving.begin() + i);
+            continue;
+        }
+        const float e = s * s; // (speeds up as it goes, the way opening slows down)
+        vo->SetOverlayWidthInMeters(l.overlay, l.width * (1 - 0.18f * e)); // (the width keeps its middle where it is)
+        vo->SetOverlayAlpha(l.overlay, l.alpha * f.alpha * (1 - e));
+    }
 }
 
 // Its picture starts (Windows keeps sending it as it changes) ...
@@ -538,6 +581,7 @@ void Desk::Hide(Window& w)
     if (m_held == w.id)
         m_held = m_holder = m_scaler = -1;
     w.hidden = true;
+    w.hiddenAt = media::SteadyNow(); // (fades out from its last picture: PlaceOverlays)
     w.capture.reset();
 }
 
@@ -747,6 +791,71 @@ Desk::Aim Desk::AimOf(const Frame& f, int h) const
     return best;
 }
 
+// A point in the room from coordinates relative to m.
+static void ToWorld(const vr::HmdMatrix34_t& m, const float p[3], float out[3])
+{
+    for (int r = 0; r < 3; ++r)
+        out[r] = m.m[r][0] * p[0] + m.m[r][1] * p[1] + m.m[r][2] * p[2] + m.m[r][3];
+}
+
+// Where hand h's laser is on window w, kept in that hand's coordinates (so it moves with the hand).
+void Desk::PinSpot(const Frame& f, int h, const Window& w)
+{
+    const float px = w.width / static_cast<float>(std::max(1, w.w));
+    const float local[3] = { (m_aim[h].u - w.w * 0.5f) * px, (w.h * 0.5f - m_aim[h].v) * px, 0.0f };
+    float world[3];
+    ToWorld(w.world, local, world);
+    ToWorld(Inverse(f.pose[h]), world, m_pin[h]);
+}
+
+// Both hands on window w: from the window as it was when both gripped, turn by how the line between the two pinned
+// spots turned, scale by how much it stretched, and anchor at the holder's spot, so both spots stay under their hands
+// (the same as a card held in both hands; see Overlay::Pointers).
+void Desk::TwoHands(const Frame& f, Window& w)
+{
+    const int h = m_holder, g = m_scaler;
+    float a[3], b[3];
+    ToWorld(f.pose[h], m_pin[h], a);
+    ToWorld(f.pose[g], m_pin[g], b);
+    const float* a0 = m_pinStart[h];
+    const float* b0 = m_pinStart[g];
+    float v0[3] = { b0[0] - a0[0], b0[1] - a0[1], b0[2] - a0[2] }, v[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+    const float l0 = Length3(v0), l = Length3(v);
+    if (l0 < 0.01f || l < 0.01f)
+        return;
+    const float stretch = std::clamp(l / l0, 0.25f / m_scaleWidth, 4.0f / m_scaleWidth);
+    for (int i = 0; i < 3; ++i) {
+        v0[i] /= l0;
+        v[i] /= l;
+    }
+    // The rotation taking v0 onto v (Rodrigues).
+    const float axis[3] = { v0[1] * v[2] - v0[2] * v[1], v0[2] * v[0] - v0[0] * v[2], v0[0] * v[1] - v0[1] * v[0] };
+    const float sn = Length3(axis), cs = v0[0] * v[0] + v0[1] * v[1] + v0[2] * v[2];
+    float R[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+    if (sn > 1e-5f) {
+        const float kx = axis[0] / sn, ky = axis[1] / sn, kz = axis[2] / sn;
+        const float K[3][3] = { { 0, -kz, ky }, { kz, 0, -kx }, { -ky, kx, 0 } };
+        float add[3][3];
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                add[r][c] = sn * K[r][c] + (1 - cs) * (K[r][0] * K[0][c] + K[r][1] * K[1][c] + K[r][2] * K[2][c]);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                R[r][c] += add[r][c];
+    }
+    const vr::HmdMatrix34_t P0 = m_scaleStart;
+    vr::HmdMatrix34_t P{};
+    const float d[3] = { P0.m[0][3] - a0[0], P0.m[1][3] - a0[1], P0.m[2][3] - a0[2] };
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c)
+            P.m[r][c] = R[r][0] * P0.m[0][c] + R[r][1] * P0.m[1][c] + R[r][2] * P0.m[2][c];
+        P.m[r][3] = a[r] + stretch * (R[r][0] * d[0] + R[r][1] * d[1] + R[r][2] * d[2]);
+    }
+    w.world = P;
+    w.width = m_scaleWidth * stretch;
+    m_grab = Mul(Inverse(f.pose[h]), P); // (when one hand lets go, the other carries on from here)
+}
+
 void Desk::Hands(const Frame& f, Result& r)
 {
     const double now = media::SteadyNow();
@@ -763,18 +872,26 @@ void Desk::Hands(const Frame& f, Result& r)
             m_holder = h;
             m_scaler = -1;
             m_grab = Mul(Inverse(f.pose[h]), on->world);
+            PinSpot(f, h, *on);
             r.buzz[h] = true;
         } else if (gripped && m_held >= 0 && h != m_holder && m_scaler < 0 && on && on->id == m_held) {
             m_scaler = h;
-            const float d[3] = { f.pose[0].m[0][3] - f.pose[1].m[0][3], f.pose[0].m[1][3] - f.pose[1].m[1][3], f.pose[0].m[2][3] - f.pose[1].m[2][3] };
-            m_scaleFrom = std::max(0.05f, Length3(d));
+            PinSpot(f, h, *on);
+            m_scaleStart = on->world;
             m_scaleWidth = on->width;
+            for (int k = 0; k < 2; ++k)
+                ToWorld(f.pose[k], m_pin[k], m_pinStart[k]);
             r.buzz[h] = true;
         }
     }
     if (Window* w = m_held >= 0 ? Get(m_held) : nullptr) {
         if (m_scaler >= 0 && !m_gripWas[m_scaler])
             m_scaler = -1;
+        if (m_scaler >= 0 && !m_gripWas[m_holder]) { // the first hand let go: the other carries on holding it from here
+            m_holder = m_scaler;
+            m_scaler = -1;
+            m_grab = Mul(Inverse(f.pose[m_holder]), w->world);
+        }
         if (!m_gripWas[m_holder]) { // let go: it stays there
             w->rel = Mul(Inverse(Anchor()), w->world);
             w->placed = false;
@@ -782,8 +899,7 @@ void Desk::Hands(const Frame& f, Result& r)
         } else {
             const int h = m_holder;
             if (m_scaler >= 0) {
-                const float d[3] = { f.pose[0].m[0][3] - f.pose[1].m[0][3], f.pose[0].m[1][3] - f.pose[1].m[1][3], f.pose[0].m[2][3] - f.pose[1].m[2][3] };
-                w->width = std::clamp(m_scaleWidth * Length3(d) / m_scaleFrom, 0.25f, 4.0f);
+                TwoHands(f, *w);
                 r.hold[m_scaler] |= 4;
             } else if (std::fabs(f.stickY[h]) > 0.15f) { // along the laser
                 const vr::HmdMatrix34_t tip = Mul(Inverse(f.pose[h]), f.tip[h]);
@@ -794,7 +910,8 @@ void Desk::Hands(const Frame& f, Result& r)
                     m_grab.m[i][3] -= tip.m[i][2] * move;
             }
             r.hold[h] |= 4 | 1;
-            w->world = Mul(f.pose[h], m_grab);
+            if (m_scaler < 0)
+                w->world = Mul(f.pose[h], m_grab);
             w->movedAt = 0;
         }
     } else {
@@ -971,10 +1088,56 @@ void Desk::Button(DWORD flag, DWORD data)
     SendInput(1, &in, sizeof(in));
 }
 
+// Windows won't let a program click into one running as administrator (UIPI) unless it runs as administrator itself,
+// and says nothing when it drops the click. True if the window at `at` is one of those (its process can't even be
+// asked, or it runs at a higher integrity level than the panel).
+static DWORD IntegrityOf(HANDLE process)
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+        return 0;
+    DWORD level = 0, size = 0;
+    alignas(TOKEN_MANDATORY_LABEL) BYTE buffer[64];
+    if (GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &size)) {
+        PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
+        level = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+    }
+    CloseHandle(token);
+    return level;
+}
+
+static bool AdminWindowAt(POINT at)
+{
+    static const DWORD mine = IntegrityOf(GetCurrentProcess());
+    HWND hwnd = WindowFromPoint(at);
+    DWORD pid = 0;
+    if (!hwnd || !GetWindowThreadProcessId(hwnd, &pid) || pid == GetCurrentProcessId())
+        return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process)
+        return false; // (can't tell: let the click try)
+    const DWORD level = IntegrityOf(process);
+    CloseHandle(process);
+    return level == 0 ? mine < SECURITY_MANDATORY_HIGH_RID : level > mine; // (no token to read: an elevated one, seen from below)
+}
+
 void Desk::ReleaseMouse()
 {
-    if (m_down >= 0)
-        Button(GetSystemMetrics(SM_SWAPBUTTON) ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+    if (m_down >= 0) {
+        const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        Button(swapped ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+        // Pressing on, say, a tray icon can open an administrator program's menu under the cursor; then Windows drops the
+        // release and the PC's mouse stays held down. Let go again where the press went in, and come back.
+        if (!dryRun && (GetAsyncKeyState(swapped ? VK_RBUTTON : VK_LBUTTON) & 0x8000)) {
+            const POINT was = m_mouseAt;
+            m_mouseAt = { -1, -1 };
+            MoveMouse(m_downAt);
+            Button(swapped ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+            m_mouseAt = { -1, -1 };
+            MoveMouse(was);
+            Log("windows: the release was blocked (an administrator window under the cursor); let go where it was pressed");
+        }
+    }
     m_down = -1;
     m_dragging = false;
 }
@@ -1030,6 +1193,10 @@ void Desk::Mouse(const Frame& f, Result& r)
     if (m_want) {
         Window* w = Get(m_wantWindow);
         if (!w || w->hidden) {
+            m_want = 0;
+        } else if (!dryRun && AdminWindowAt(m_wantAt)) { // (Windows would drop the click, or keep the button held down)
+            Log("windows: not clicking an administrator window");
+            Say("It runs as administrator: Windows won't let the panel click it");
             m_want = 0;
         } else if (OnTop(*w, m_wantAt)) {
             m_mouseAt = { -1, -1 }; // (the real mouse may have moved since: put it there again)
@@ -1328,7 +1495,10 @@ void Desk::PlaceOverlays(const Frame& f)
         }
         if (w.overlay == vr::k_ulOverlayHandleInvalid || !vo)
             continue;
-        const float alpha = ready ? f.alpha * std::min(1.0f, age / 0.15f) : 0.0f;
+        const bool fading = w.hidden && w.shown && now - w.hiddenAt < kFadeOut; // just hidden: on its way out
+        const float alpha = ready ? f.alpha * std::min(1.0f, age / 0.15f) : fading ? f.alpha * (1 - FadeOutAt(now - w.hiddenAt)) : 0.0f;
+        if (fading)
+            vo->SetOverlayWidthInMeters(w.overlay, w.width * (1 - 0.18f * FadeOutAt(now - w.hiddenAt)));
         if (ready && (moving || !w.placed)) {
             const float grow = age < 0.25f ? 0.82f + 0.18f * (1 - (1 - age / 0.25f) * (1 - age / 0.25f)) : 1.0f;
             vo->SetOverlayWidthInMeters(w.overlay, w.width * grow);
@@ -1349,19 +1519,29 @@ void Desk::PlaceOverlays(const Frame& f)
         return;
     const Window* w = m_barShown ? Find(m_barWindow) : nullptr;
     const bool want = w && w->shown && !w->hidden && m_barDrawn != 0 && f.alpha > 0.5f;
+    // It fades in over 0.12 s and out over 0.15 s, growing from 94 % (it used to pop); fading out, it stays where it was.
+    const float dt = m_barFadedAt > 0 ? static_cast<float>(std::min(0.1, now - m_barFadedAt)) : 0.0f;
+    m_barFadedAt = now;
+    m_barAlpha = want ? std::min(1.0f, m_barAlpha + dt / 0.12f) : std::max(0.0f, m_barAlpha - dt / 0.15f);
+    const float shown = 1 - (1 - m_barAlpha) * (1 - m_barAlpha), width = m_barWidth * (0.94f + 0.06f * shown);
     if (want) {
-        const vr::HmdMatrix34_t pose = BarPose(*w);
-        vo->SetOverlayWidthInMeters(m_barOverlay, m_barWidth);
+        m_barPose = BarPose(*w);
+        vo->SetOverlayWidthInMeters(m_barOverlay, width);
         if (m_held == w->id && m_scaler < 0 && f.hand[m_holder]) {
-            const vr::HmdMatrix34_t rel = Mul(Inverse(f.pose[m_holder]), pose);
+            const vr::HmdMatrix34_t rel = Mul(Inverse(f.pose[m_holder]), m_barPose);
             vo->SetOverlayTransformTrackedDeviceRelative(m_barOverlay, f.device[m_holder], &rel);
         } else {
-            vo->SetOverlayTransformAbsolute(m_barOverlay, vr::TrackingUniverseStanding, &pose);
+            vo->SetOverlayTransformAbsolute(m_barOverlay, vr::TrackingUniverseStanding, &m_barPose);
         }
+    } else if (m_barAlpha > 0) {
+        vo->SetOverlayWidthInMeters(m_barOverlay, width);
+        vo->SetOverlayTransformAbsolute(m_barOverlay, vr::TrackingUniverseStanding, &m_barPose);
     }
-    if (want != m_barVisible) {
-        m_barVisible = want;
-        want ? vo->ShowOverlay(m_barOverlay) : vo->HideOverlay(m_barOverlay);
+    vo->SetOverlayAlpha(m_barOverlay, shown);
+    const bool visible = m_barAlpha > 0;
+    if (visible != m_barVisible) {
+        m_barVisible = visible;
+        visible ? vo->ShowOverlay(m_barOverlay) : vo->HideOverlay(m_barOverlay);
     }
 }
 
@@ -1378,6 +1558,7 @@ Desk::Result Desk::Update(const Frame& f)
         m_head = f.head;
         m_headValid = true;
     }
+    FadeLeaving(f);
     if (m_windows.empty())
         return r;
     const DPI_AWARENESS_CONTEXT dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

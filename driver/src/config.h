@@ -86,6 +86,10 @@ inline Config LoadConfig()
     readFloat("ipdMeters", c.ipdMeters);
 
     readInt("bitrateMbps", c.bitrateMbps);
+    // Kept sane whatever the file says: the encoders divide by the frame rate (0.3 Hz would be 0 fps), and Mbps * 1e6 must
+    // fit 32 bits.
+    c.refreshRate = c.refreshRate < 30.0f ? 30.0f : c.refreshRate > 240.0f ? 240.0f : c.refreshRate;
+    c.bitrateMbps = c.bitrateMbps < 1u ? 1u : c.bitrateMbps > 1000u ? 1000u : c.bitrateMbps;
     readFloat("renderScale", c.renderScale);
     readFloat("foveationCenterSize", c.foveationCenterSize);
     readFloat("foveationDensity", c.foveationDensity);

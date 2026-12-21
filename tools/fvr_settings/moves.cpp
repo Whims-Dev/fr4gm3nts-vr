@@ -234,15 +234,45 @@ void WatchMoves::Pull(Ui& ui, const Frame& f, Result& r)
         float p[3];
         Point(Inverse(f.overlay), tip, p);
         const float d[3] = { p[0] - m_from[0], p[1] - m_from[1], p[2] - m_from[2] };
-        const float way = Length(d), k = std::min(1.0f, way / kSnap);
+        const float way = Length(d), k = std::min(1.0f, way / kSnap); // (the whole way counts toward pulling it off)
         m_far = std::max(m_far, way);
-        float at[3] = { m_slot[0] + d[0] * kGive, m_slot[1] + d[1] * kGive, std::max(0.002f, m_slot[2] + d[2] * kGive) };
-        Point(f.overlay, at, m_at);
         m_lean = k;
-        const float flat = std::sqrt(d[0] * d[0] + d[1] * d[1]);
-        ui.pull.stretch = k;
-        ui.pull.dir = flat > 0.001f ? ImVec2(d[0] / flat, -d[1] / flat) : ImVec2(1, 0);
-        ui.pull.flat = way > 0.001f ? flat / way : 0.0f;
+        // How it looks while it holds on: it stretches and slides the way it's pulled, but never past the watch's outline
+        // (2026-12-20, user: pulled down and under, the stretch went under the watch; it may go there once it's off). Below
+        // the face counts as neither toward you nor along it.
+        const float flat = std::sqrt(d[0] * d[0] + d[1] * d[1]), toward = std::max(0.0f, d[2]), seen = std::sqrt(flat * flat + toward * toward);
+        const ImVec2 dir = flat > 0.001f ? ImVec2(d[0] / flat, -d[1] / flat) : d[2] < 0 ? ImVec2(0, 1) : ImVec2(1, 0); // (pixels: y down)
+        const float flatShare = seen > 0.001f ? flat / seen : d[2] < 0 ? 1.0f : 0.0f;
+        const float px = f.widthM / kHudWidth;
+        const ImVec4& face = ui.watchFace;
+        auto fits = [&](float t) { // the stretched button, t of the way, inside the outline? (as DrawPullWindow draws it)
+            if (face.z <= face.x || b.z <= b.x)
+                return true;
+            const float kv = k * t, hw = (b.z - b.x) * 0.5f, hh = (b.w - b.y) * 0.5f;
+            const float most = (kPullWidth * 0.5f - 10) / hw;
+            const float along = std::min(1 + 0.55f * kv * flatShare, most), across = 1 - 0.16f * kv * flatShare, whole = 1 + 0.1f * kv * (1 - flatShare);
+            const ImVec2 mid((b.x + b.z) * 0.5f + d[0] * kGive * t / px, (b.y + b.w) * 0.5f - d[1] * kGive * t / px);
+            for (int i = 0; i < 4; ++i) {
+                const float x = i & 1 ? hw : -hw, y = i & 2 ? hh : -hh;
+                const float l = (x * dir.x + y * dir.y) * along * whole, s = (y * dir.x - x * dir.y) * across * whole;
+                const float vx = mid.x + dir.x * l - dir.y * s, vy = mid.y + dir.y * l + dir.x * s;
+                if (vx < face.x + 2 || vx > face.z - 2 || vy < face.y + 2 || vy > face.w - 2)
+                    return false;
+            }
+            return true;
+        };
+        float t = 1;
+        if (!fits(1)) {
+            float lo = 0, hi = 1;
+            for (int i = 0; i < 8; ++i)
+                (fits((lo + hi) * 0.5f) ? lo : hi) = (lo + hi) * 0.5f;
+            t = lo;
+        }
+        float at[3] = { m_slot[0] + d[0] * kGive * t, m_slot[1] + d[1] * kGive * t, std::max(0.002f, m_slot[2] + toward * kGive) };
+        Point(f.overlay, at, m_at);
+        ui.pull.stretch = k * t;
+        ui.pull.dir = dir;
+        ui.pull.flat = flatShare;
         if (const int tick = static_cast<int>(k * 4); tick != m_tick) { // it strains: a tick at each quarter
             if (tick > m_tick && tick < 4)
                 r.buzz[h] = true;
@@ -324,6 +354,8 @@ void WatchMoves::Pull(Ui& ui, const Frame& f, Result& r)
                     r.open = CardOfButton(m_target);
                     r.openAt = Facing(m_at, f, 0);
                     r.buzz[h] = true;
+                    ui.tileBack = m_target; // (it used to just be there again: 2026-12-20, user)
+                    ui.tileBackAt = now;
                     finish();
                     return;
                 }

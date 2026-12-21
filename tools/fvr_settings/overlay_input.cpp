@@ -1113,6 +1113,9 @@ void Overlay::Pointers()
                 } else if (s == kPadMore) {
                     ui.soundPage = (ui.soundPage + 1) % SoundPages(ui);
                 }
+            } else if (t == kSoundAdd) { // the header's "+": the Files card, in front of you
+                Log("watch: soundboard card: add sounds");
+                ui.soundFilesWanted = true;
             } else if (t == kSoundPageBack) {
                 const int pages = SoundPages(ui);
                 ui.soundPage = (ui.soundPage % pages + pages - 1) % pages;
@@ -1320,8 +1323,12 @@ void Overlay::Pointers()
             ++watchVersion;
         } else if (handMedia[h] >= 0 && i == 1 + kCardWindows) { // the picker
             const Ui::DeskTarget t = ui.deskTargets[handMedia[h]];
-            if (t.kind == Ui::DeskTarget::Tile && t.index < static_cast<int>(desk.List().size())) {
-                desk.Toggle(desk.List()[t.index].source, ui.wrist.deskTouch);
+            if (t.kind == Ui::DeskTarget::Tile) { // (by window: the list may have been refreshed since it was drawn)
+                for (const desk::Entry& e : desk.List())
+                    if (e.source.Key() == t.key) {
+                        desk.Toggle(e.source, ui.wrist.deskTouch);
+                        break;
+                    }
             } else if (t.kind == Ui::DeskTarget::BringAll) {
                 desk.BringAll();
             } else if (t.kind == Ui::DeskTarget::HideAll) {
@@ -1356,14 +1363,6 @@ void Overlay::Pointers()
         } else {
             const int k = i - 1;
             WristSettings::Card& c = ui.wrist.cards[k];
-            if (k == kCardSound && button == 0) { // the soundboard's "+": add sounds (the Files card)
-                Log("watch: soundboard card: add sounds");
-                ui.soundFilesWanted = true;
-                ui.cards[k].press = button;
-                cardPressedAt = now;
-                ++cardRt[k].version;
-                continue;
-            }
             Log("watch: %s card: %s", k == kCardStats ? "performance" : k == kCardMedia ? "now playing" : k == kCardSound ? "soundboard" : k == kCardAlerts ? "notifications" : k == kCardVoice ? "voice" : k == kCardButtons ? "buttons" : "add-on",
                 button == 1 ? "closed" : c.floating ? "back on the wrist" : "popped out");
             if (button == 1) {
@@ -1617,14 +1616,25 @@ void Overlay::Pointers()
             buzz(h);
         }
     }
-    // The watch button a held card would go back into: its own, while the card's middle is by the watch.
+    // The watch button a held card would go back into: its own, while any part of the card is by the watch. (It was the
+    // card's middle: with a big card held by the laser that was nearly impossible to hit, 2026-12-20, user.)
     auto backTo = [&](int k) {
         if (!mf.watch || moves.Busy() || cardRt[k].holder == wearHand)
             return -1;
         const vr::HmdMatrix34_t face = Mul(H, WristTransform(ui.wrist));
-        const float (*pose)[4] = ui.wrist.cards[k].pose;
-        const float d[3] = { pose[0][3] - face.m[0][3], pose[1][3] - face.m[1][3], pose[2][3] - face.m[2][3] };
-        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 0.12f * 0.12f)
+        const WristSettings::Card& c = ui.wrist.cards[k];
+        const float (*pose)[4] = c.pose;
+        const float d[3] = { face.m[0][3] - pose[0][3], face.m[1][3] - pose[1][3], face.m[2][3] - pose[2][3] };
+        // the watch's spot in the card's plane, kept on the card's image (its overlay: c.width wide), and how far that is
+        const float halfW = c.width * 0.5f, halfH = halfW * CardH(k) / CardW(k);
+        const float u = std::clamp(d[0] * pose[0][0] + d[1] * pose[1][0] + d[2] * pose[2][0], -halfW, halfW);
+        const float v = std::clamp(d[0] * pose[0][1] + d[1] * pose[1][1] + d[2] * pose[2][1], -halfH, halfH);
+        float gap2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float e = d[a] - u * pose[a][0] - v * pose[a][1];
+            gap2 += e * e;
+        }
+        if (gap2 > 0.12f * 0.12f)
             return -1;
         for (const int b : { int(kWatchStats), int(kWatchSound), int(kWatchAlerts), int(kWatchVoice), int(kWatchWindows) })
             if (CardOfButton(b) == k && ui.watchButtons[b].z > ui.watchButtons[b].x)

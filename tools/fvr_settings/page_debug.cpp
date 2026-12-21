@@ -160,7 +160,19 @@ void DrawDebugPage(Ui& ui, float width)
     const double now = ImGui::GetTime();
     if (now - g_listedAt > 2.0) { // (a new report shows up within 2 s)
         g_listedAt = now;
-        List();
+        // Read again only when the folder changed: a panel report holds its whole log, and List() reads every one.
+        static std::string seen;
+        std::string sig;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(CrashFolder(), ec)) {
+            std::error_code fe;
+            sig += Utf8(e.path().filename().wstring());
+            sig += '|' + std::to_string(e.is_regular_file(fe) ? e.file_size(fe) : 0) + '|' + std::to_string(e.last_write_time(fe).time_since_epoch().count()) + '\n';
+        }
+        if (sig != seen || g_reports.empty()) {
+            seen = sig;
+            List();
+        }
     }
     static bool shotDetails = std::getenv("FVR_SHOT_DETAILS") != nullptr; // (screenshots: the newest one opened)
     if (shotDetails && !g_reports.empty()) {

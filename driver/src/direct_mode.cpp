@@ -129,6 +129,8 @@ bool DirectModeCompositor::Init(FrameSink* sink, uint32_t outputWidth, uint32_t 
     m_context = sink->Context();
     m_width = outputWidth & ~1u;
     m_height = outputHeight;
+    for (SnapMemo& m : m_snapMemo) // (made for the old size)
+        m.valid = false;
     return CreatePipeline();
 }
 
@@ -437,6 +439,17 @@ uint16_t DirectModeCompositor::SnapCenter(uint16_t q, bool xAxis) const
 {
     if (m_fovDensity <= 1.0f)
         return q;
+    for (const SnapMemo& m : m_snapMemo)
+        if (m.valid && m.q == q && m.x == xAxis && m.size == m_fovSize && m.density == m_fovDensity)
+            return m.out;
+    const uint16_t found = SnapSearch(q, xAxis);
+    m_snapMemo[m_snapNext] = { q, found, xAxis, true, m_fovSize, m_fovDensity };
+    m_snapNext = (m_snapNext + 1) % 4;
+    return found;
+}
+
+uint16_t DirectModeCompositor::SnapSearch(uint16_t q, bool xAxis) const
+{
     const float enc = static_cast<float>(xAxis ? m_width / 2 : m_height);
     const float disp = static_cast<float>((static_cast<uint32_t>(enc * m_fovDensity) + 1) & ~1u); // as BuildStreamConfig
     const float gaze = std::floor(proto::DequantizeCenter(q) * disp) + 0.5f; // the headset pixel looked at

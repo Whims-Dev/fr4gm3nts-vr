@@ -788,20 +788,64 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             rtvs[k] = cardTextures[k].rtv.Get();
         RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, rtvs);
     }
+    if (const char* anim = std::getenv("FVR_SHOT_ANIM")) { // 40 frames at 30 a second, real time: something changes at frame 5
+        // (and back at frame 22): out_anim_000_w.png (the watch) and _<card>.png, to make GIFs of the small animations.
+        const std::string what = anim;
+        ID3D11RenderTargetView* rtvs[kCardCount] = {};
+        for (int k = 0; k < kCardCount; ++k)
+            rtvs[k] = cardTextures[k].rtv.Get();
+        const double start = media::SteadyNow();
+        for (int i = 0; i < 40; ++i) {
+            while (media::SteadyNow() - start < i / 30.0)
+                Sleep(1);
+            if (i == 5 || i == 22) {
+                const bool there = i == 5;
+                if (what == "page")
+                    ui.watchPage = there ? Ui::PageVoice : Ui::PageNone;
+                else if (what == "tab")
+                    ui.alertsTab = there ? 2 : 0;
+                else if (what == "soundpage")
+                    ui.soundPage = there ? 1 : 0;
+                else if (what == "edit")
+                    ui.soundEdit = there;
+                else if (what == "follow")
+                    ui.wrist.deskFollow = !ui.wrist.deskFollow;
+                else if (what == "photo" && !ui.photoView.list.empty())
+                    ui.photoView.index = (ui.photoView.index + (there ? 1 : -1) + static_cast<int>(ui.photoView.list.size())) % static_cast<int>(ui.photoView.list.size());
+                else if (what == "talk" && !ui.voice.members.empty())
+                    for (auto& m : ui.voice.members)
+                        m.speaking = !m.speaking;
+            }
+            io.DeltaTime = 1.0f / 30.0f;
+            RenderTo(context.Get(), panel.rtv.Get(), link, ui, hudTexture.rtv.Get(), true, rtvs);
+            char n[32];
+            snprintf(n, sizeof(n), "_anim_%03d", i);
+            const std::string stem = out.stem().string() + n;
+            SavePng(device.Get(), context.Get(), hudTexture.texture.Get(), out.parent_path() / (stem + "_w.png"));
+            for (int k = 0; k < kCardCount; ++k)
+                if (ui.wrist.cards[k].open)
+                    SavePng(device.Get(), context.Get(), cardTextures[k].texture.Get(), out.parent_path() / (stem + "_c" + std::to_string(k) + ".png"));
+        }
+    }
     if (const char* t = std::getenv("FVR_SHOT_DESKTEST"))
         RunDeskTest(device.Get(), context.Get(), out.parent_path() / (out.stem().string() + ".txt"), *t == '2');
     if (std::getenv("FVR_SHOT_MOVES")) { // a made-up hand stretches the watch and pulls Sounds off and back: out_000_w.png / _p.png, and out.txt
         WatchMoves moves;
         moves.Start(device.Get(), ui);
         std::ofstream log(out.parent_path() / (out.stem().string() + ".txt"));
-        float hx = 0.10f, hy = 0, u = 0, v = 0; // the hand (meters, the watch's middle is 0,0), and where its laser is on the watch
+        float hx = 0.10f, hy = 0, hz = 0.06f, u = 0, v = 0; // the hand (meters, the watch's middle is 0,0), and where its laser is on the watch
+        const bool under = std::string(std::getenv("FVR_SHOT_MOVES")) == "down"; // Sounds pulled down and under the watch instead
+        const bool room = std::string(std::getenv("FVR_SHOT_MOVES")) == "room"; // ... or carried off and let go in the room (it grows back)
         bool down = false;
         ui.watchLevel = 1;
         ui.wrist.watchSize = 1;
         constexpr float dt = 1 / 90.0f, width = 0.13f;
         double clock = 0;
+        const double wallStart = media::SteadyNow();
         for (int i = 0; i < 540; ++i, clock += dt) {
             const float t = i * dt;
+            while (room && media::SteadyNow() - wallStart < clock) // (paced to the real clock: the grow-back runs on it, for a GIF at its real speed)
+                Sleep(1);
             WatchMoves::Frame f;
             f.dt = dt;
             f.watch = f.hand[1] = f.aims[1] = true;
@@ -828,13 +872,15 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
                     sx = ((b.x + b.z) * 0.5f - 320) * px, sy = (kHudHeight * 0.5f - (b.y + b.w) * 0.5f) * px;
                     grab = kWatchSound;
                 }
-                const float out_ = ease(2.6f, 3.5f), back = ease(4.2f, 4.9f);
+                const float out_ = ease(2.6f, 3.5f), back = room ? 0.0f : ease(4.2f, 4.9f);
                 hx = sx + 0.16f * (out_ - back), hy = sy + 0.12f * (out_ - back);
+                if (under) // (it stays on the watch while it holds on; it can go under once it's off)
+                    hx = sx, hy = sy - 0.07f * (out_ - back), hz = 0.06f - 0.1f * (out_ - back);
                 down = i >= 225 && t < 5.1f;
             }
             f.tip[1].m[0][3] = hx;
             f.tip[1].m[1][3] = hy;
-            f.tip[1].m[2][3] = 0.06f;
+            f.tip[1].m[2][3] = hz;
             f.trigger[1] = down ? 1.0f : 0.0f;
             f.u[1] = u;
             f.v[1] = v;
@@ -853,7 +899,7 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
             if (ui.pull.phase)
                 SavePng(device.Get(), context.Get(), moves.Texture().texture.Get(), out.parent_path() / (out.stem().string() + n + "_p.png"));
             log << i / 3 << " " << g_watchZoom << " " << ui.watchLevel << " " << ui.pull.phase << " " << moves.At()[0] << " " << moves.At()[1] << " " << moves.Roll() << " " << hx << " " << hy << " "
-                << r.lean.m[0][1] << " " << r.lean.m[2][0] << " " << r.lean.m[2][1] << " " << ui.hudCards[0].z << " " << ui.hudCards[0].w << " " << u << " " << v << " " << down << "\n";
+                << r.lean.m[0][1] << " " << r.lean.m[2][0] << " " << r.lean.m[2][1] << " " << ui.hudCards[0].z << " " << ui.hudCards[0].w << " " << u << " " << v << " " << down << " " << ui.pull.stretch << "\n";
         }
     }
     bool ok = SavePng(device.Get(), context.Get(), panel.texture.Get(), out);

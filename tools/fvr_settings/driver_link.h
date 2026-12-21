@@ -28,6 +28,9 @@ struct SettingRow
 
 // Talks to the driver on its own thread, so the panel's drawing never waits on SteamVR.
 // The UI works on its own copy of the settings and calls Sync() to pick up new data.
+// The driver's numbers by name. std::less<> lets find() take a const char* without making a std::string each time.
+using StatMap = std::map<std::string, std::string, std::less<>>;
+
 class DriverLink
 {
 public:
@@ -90,10 +93,11 @@ public:
         m_pending[r.key] = r.value;
     }
 
-    std::string Stat(const char* key) const
+    const std::string& Stat(const char* key) const // (no string built per lookup: StatMap compares with the key as it is)
     {
+        static const std::string none;
         auto it = stats.find(key);
-        return it == stats.end() ? std::string() : it->second;
+        return it == stats.end() ? none : it->second;
     }
     float StatF(const char* key) const { return std::strtof(Stat(key).c_str(), nullptr); }
     float Level(const char* key) const // dBFS, -100 = silent / unknown
@@ -113,8 +117,8 @@ public:
 
     // UI-side copies (UI thread only).
     std::vector<SettingRow> settings;
-    std::map<std::string, std::string> stats;
-    std::map<std::string, std::string> levels;
+    StatMap stats;
+    StatMap levels;
     bool levelsChanged = false; // the last Sync brought new levels
     SystemSnapshot system; // CPU / RAM / GPU / VRAM, refreshed every 2 s
     std::string lastError;
@@ -129,13 +133,15 @@ private:
         vr::IVRDebug* debug = vr::VRDebug();
         if (!debug)
             return false;
-        std::vector<char> buf(32 * 1024);
+        thread_local std::vector<char> buf(32 * 1024); // (kept: asked for up to 20 times a second)
+        buf[0] = 0; // (an empty reply if the driver writes nothing)
         debug->DriverDebugRequest(vr::k_unTrackedDeviceIndex_Hmd, request.c_str(), buf.data(), static_cast<uint32_t>(buf.size()));
+        buf.back() = 0; // (ends inside the buffer whatever came back)
         *reply = buf.data();
         return true;
     }
 
-    static std::string StatOf(const std::map<std::string, std::string>& m, const char* key)
+    static std::string StatOf(const StatMap& m, const char* key)
     {
         auto it = m.find(key);
         return it == m.end() ? std::string() : it->second;
@@ -170,9 +176,9 @@ private:
         return rows;
     }
 
-    static std::map<std::string, std::string> ParseStats(const std::string& text)
+    static StatMap ParseStats(const std::string& text)
     {
-        std::map<std::string, std::string> m;
+        StatMap m;
         std::istringstream in(text);
         std::string line;
         while (std::getline(in, line)) {
@@ -267,8 +273,8 @@ private:
     std::mutex m_mutex;
     std::map<std::string, float> m_pending;
     std::vector<SettingRow> m_settings;
-    std::map<std::string, std::string> m_stats;
-    std::map<std::string, std::string> m_levels;
+    StatMap m_stats;
+    StatMap m_levels;
     SystemSnapshot m_system;
     std::vector<std::string> m_commands;
     uint64_t m_statsVersion = 0;

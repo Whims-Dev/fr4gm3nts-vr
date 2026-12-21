@@ -59,7 +59,7 @@ struct Window
     vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid;
     bool shown = false, placed = false, redraw = true;
     float alpha = -1;
-    double openedAt = 0, movedAt = 0, frameAt = 0;
+    double openedAt = 0, movedAt = 0, frameAt = 0, hiddenAt = 0; // (hiddenAt: hidden then, it fades out: kFadeOut)
     vr::HmdMatrix34_t from{};   // flying to its place from here (movedAt)
     ImVec2 dot[2]{};            // each hand's pointer on it (pixels); x < 0: none
     ImTextureID Picture() const { return view ? reinterpret_cast<ImTextureID>(view.Get()) : 0; }
@@ -114,7 +114,7 @@ public:
         bool touch = true;
     };
     Result Update(const Frame& f);
-    bool Busy() const { return Shown() > 0; }
+    bool Busy() const;
 
     // Types into a window: a key (a VK code) or a character, with the held modifiers. False: it can't have the keyboard.
     struct Mods { bool shift = false, ctrl = false, alt = false, win = false; };
@@ -148,9 +148,22 @@ private:
     vr::HmdMatrix34_t BarPose(const Window& w) const;
     Aim AimOf(const Frame& f, int h) const;
     void Hands(const Frame& f, Result& r);
+    void PinSpot(const Frame& f, int h, const Window& w);
+    void TwoHands(const Frame& f, Window& w);
     void Mouse(const Frame& f, Result& r);
     void PressBar(int button, int h, Result& r);
     void PlaceOverlays(const Frame& f);
+    // Windows put away or closed on the PC: their overlays shrink a little and fade out before they go (2026-12-20, user:
+    // they just vanished). The Window itself is gone already; its texture is kept alive here until the overlay goes.
+    struct Leaving
+    {
+        vr::VROverlayHandle_t overlay = vr::k_ulOverlayHandleInvalid;
+        ComPtr<ID3D11Texture2D> texture;
+        float width = 1, alpha = 1;
+        double at = 0;
+    };
+    std::vector<Leaving> m_leaving;
+    void FadeLeaving(const Frame& f);
     void CaptureFrames(const Frame& f);
     bool Blit(Window& w);
     void Worker();
@@ -192,7 +205,11 @@ private:
     bool m_trigWas[2] = {}, m_gripWas[2] = {}, m_clickWas[2] = {};
     int m_held = -1, m_holder = -1, m_scaler = -1; // a window being carried
     vr::HmdMatrix34_t m_grab{};
-    float m_scaleFrom = 1, m_scaleWidth = 1;
+    // Both hands on it: each pins the spot its laser was on (in that hand's coordinates), and the window moves, turns
+    // and scales so both spots stay under their hands (like the cards; see Hands).
+    float m_pin[2][3] = {}, m_pinStart[2][3] = {};
+    vr::HmdMatrix34_t m_scaleStart{};
+    float m_scaleWidth = 1;
 
     // The mouse.
     int m_mouseHand = 1;
@@ -213,6 +230,9 @@ private:
     double m_barSeen = 0, m_pressedAt = 0, m_saidAt = -100;
     uint64_t m_barVersion = 1, m_barDrawn = 0;
     float m_barWidth = 0.6f;
+    float m_barAlpha = 0;      // it fades in and out (PlaceOverlays), where it last was if its window is gone
+    double m_barFadedAt = 0;
+    vr::HmdMatrix34_t m_barPose{};
 
     // The list, made on its own thread (a picture of every window takes a moment).
     struct Shot { Source source; int w = 0, h = 0; std::vector<uint32_t> pixels; };

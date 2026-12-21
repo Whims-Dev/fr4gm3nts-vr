@@ -116,6 +116,7 @@ struct Target
     ImVec4 rect;
     Spot kind;
     int index = 0; // which crumb / place / row
+    std::filesystem::path path; // a row's file: the list is rebuilt every few seconds, so a press looks it up again (Press)
 };
 
 class Browser
