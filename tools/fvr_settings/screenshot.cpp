@@ -812,6 +812,19 @@ int RunScreenshot(const std::filesystem::path& out, int page, float baseSize, bo
                     ui.wrist.deskFollow = !ui.wrist.deskFollow;
                 else if (what == "photo" && !ui.photoView.list.empty())
                     ui.photoView.index = (ui.photoView.index + (there ? 1 : -1) + static_cast<int>(ui.photoView.list.size())) % static_cast<int>(ui.photoView.list.size());
+                else if (what == "buttonsedit")
+                    ui.buttonsEdit = there;
+                else if (what == "star") { // the second button on the watch comes off (and goes back on)
+                    static std::string key;
+                    const std::vector<dock::Item> items = dock::Items(ui);
+                    int n = 0;
+                    if (there)
+                        for (const dock::Item& it : items)
+                            if (it.docked && n++ == 1)
+                                key = it.key;
+                    if (!key.empty())
+                        dock::Toggle(ui.wrist, items, key);
+                }
                 else if (what == "talk" && !ui.voice.members.empty())
                     for (auto& m : ui.voice.members)
                         m.speaking = !m.speaking;

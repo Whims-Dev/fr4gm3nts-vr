@@ -232,6 +232,7 @@ private:
     long long mediaTick = -1; // the playing song's second + lyric line last drawn
     uint64_t mediaSeen = 0, watchVersion = 1, hudShownWatch = 0;
     uint64_t watchOnlyBumps = 0; // the watch's own redraws (mic glow, ink): not the Now playing card's
+    uint64_t watchMotionBumps = 0; // of those, the ones that only move it (ink, a button lifting, an animation): not the Buttons card's either
     uint64_t sessionStart = 0;   // the watch's "in VR" timer counts from here
     uint64_t clockSecond = 0;    // the second the watch's time was last formatted in
     CardRuntime cardRt[kCardCount];

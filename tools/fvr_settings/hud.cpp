@@ -614,6 +614,21 @@ static float Flip(const std::string& key, bool on, double dur, bool& moving)
     return value;
 }
 
+// A message shown on `card` for `life` seconds from `at`: how solid it is now. It fades in (0.15 s) and out (its last
+// 0.25 s), with frames booked for both. 1 throughout while `at` is in the future (one held until something's done).
+static float MessageFade(int card, double at, double life)
+{
+    const double now = media::SteadyNow(), age = now - at, outAt = at + life - 0.25;
+    if (age < 0)
+        return 1;
+    const float in = std::clamp(static_cast<float>(age / 0.15), 0.0f, 1.0f), out = std::clamp(static_cast<float>((at + life - now) / 0.25), 0.0f, 1.0f);
+    if (in < 1 || (out < 1 && out > 0))
+        g_cardAppearing[card] = true;
+    else if (now < outAt && (g_cardRedrawAt[card] <= 0 || outAt < g_cardRedrawAt[card]))
+        g_cardRedrawAt[card] = outAt; // (wakes it to start fading)
+    return std::min(in, out);
+}
+
 // Moves what was drawn since vertex `first` down by `dy` and fades it to `alpha` (for a list sliding or fading in).
 static void ShiftFade(ImDrawList* dl, int first, float dy, float alpha)
 {
@@ -749,13 +764,22 @@ static void DrawLyrics(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float heig
         const float maxH = 2 * g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, 0.0f, "A").y + 1;
         if (g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, lw, s.c_str()).y <= maxH)
             return s;
-        size_t keep = s.size();
-        while (keep > 0 && g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, lw, (s.substr(0, keep) + "...").c_str()).y > maxH) {
-            --keep;
-            while (keep > 0 && (static_cast<unsigned char>(s[keep]) & 0xC0) == 0x80)
-                --keep; // not inside a UTF-8 character
+        // The longest start (whole UTF-8 characters) that fits with "..." after it: a binary search, as Ellipsize does (this
+        // runs every frame while a line slides, at a new size each frame; it used to try one character at a time).
+        std::vector<size_t> cuts;
+        for (size_t i = 0; i < s.size(); ++i)
+            if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80)
+                cuts.push_back(i);
+        auto fits = [&](size_t keep) { return g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, lw, (s.substr(0, keep) + "...").c_str()).y <= maxH; };
+        size_t lo = 0, hi = cuts.size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi) / 2;
+            if (fits(cuts[mid]))
+                lo = mid + 1;
+            else
+                hi = mid;
         }
-        return s.substr(0, keep) + "...";
+        return s.substr(0, lo > 0 ? cuts[lo - 1] : 0) + "...";
     };
     auto heightOf = [&](const std::string& s, float px) {
         return std::min(2 * lyricLineH, g_fonts.semibold->CalcTextSizeA(px, FLT_MAX, lw, s.c_str()).y);
@@ -773,7 +797,6 @@ static void DrawLyrics(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float heig
             dl->AddText(g_fonts.semibold, px, at2, U32(col::Text, alpha * show), s.c_str(), s.c_str() + sung, lw);
     };
     dl->PushClipRect(ImVec2(lx, below - 2), ImVec2(lx + lw, below + height + 2), true);
-    const std::string cur = fit(textOf(at), lyricPx);
     const std::string nxt = at + 1 < count ? Ellipsize(g_fonts.regular, nextPx, lyr.lines[at + 1].text, lw) : "";
     const std::string nxt2 = at + 2 < count ? Ellipsize(g_fonts.regular, nextPx, lyr.lines[at + 2].text, lw) : "";
     constexpr float kLater = 0.5f; // the line after next: fainter
@@ -794,6 +817,7 @@ static void DrawLyrics(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float heig
         if (!nxt2.empty())
             dl->AddText(g_fonts.regular, nextPx, ImVec2(lx, ny + nextLineH + 2 + (1 - e) * 14), U32(col::Dim, kLater * e * show), nxt2.c_str());
     } else {
+        const std::string cur = fit(textOf(at), lyricPx); // (only here: sliding, it's fitted at its growing size)
         drawSung(at, cur, ImVec2(lx, below), lyricPx, 1.0f);
         const float ny = below + heightOf(cur, lyricPx) + 4;
         if (!nxt.empty())
@@ -1365,7 +1389,7 @@ struct Face
 {
     std::vector<dock::Item> items;
     int places = 0, top = 0; // buttons, free places and More; how many of them are in the upper row
-    float tilesH = 0;
+    float tilesH = 0, tilesShown = 0; // the buttons' height, and as drawn now (easing when a row comes or goes)
     bool song = false;
     std::vector<float> chips; // the battery chips' widths, and what fits them in one row
     float chipScale = 1, chipsH = 0;
@@ -1375,7 +1399,7 @@ struct Face
     float Height(float level) const // (a little past either end while it wobbles)
     {
         const float open = std::clamp(level, 0.0f, 1.0f);
-        float h = kFaceHead + kFaceFoot + open * (tilesH + 16) + std::min(level, 0.0f) * 40;
+        float h = kFaceHead + kFaceFoot + open * (tilesShown + 16) + std::min(level, 0.0f) * 40;
         if (pageH > 0)
             return h + open * pageH;
         if (song)
@@ -1403,6 +1427,19 @@ static Face MeasureFace(const Ui& ui, float width)
     f.places = ui.buttonsEdit ? dock::kSlots + 1 : static_cast<int>(f.items.size()) + 1;
     f.top = f.places <= 4 ? f.places : f.places / 2; // (More is always the last, at the bottom right)
     f.tilesH = f.places <= 4 ? kTileH : 2 * kTileH + kTileRowGap;
+    { // a second row coming or going: the buttons' height eases over (0.22 s) instead of the watch jumping 73 px
+        static float last = -1, from = 0, displayed = 0;
+        static double at = 0;
+        if (last < 0) {
+            from = displayed = f.tilesH;
+        } else if (f.tilesH != last) {
+            from = displayed; // (from wherever it is now)
+            at = media::SteadyNow();
+        }
+        last = f.tilesH;
+        displayed = from + (f.tilesH - from) * EaseOut(at, 0.22);
+        f.tilesShown = displayed;
+    }
     f.pageH = WatchPageHeight(ui);
     f.song = ui.wrist.media && ui.watch.media.available;
     if (ui.wrist.batteries && !ui.watch.batteries.empty()) {
@@ -1590,8 +1627,44 @@ static void DrawTiles(Ui& ui, ImDrawList* dl, const Face& f, ImVec2 p, float wid
         ui.dockHover = hover;
         ui.dockHoverAt = ImGui::GetTime();
     }
+    // A button starred or taken off, or edit mode opening its free places: the others glide to where they go now and
+    // change width (0.22 s), and one that's new grows in (2026-12-20; they used to jump). Drawn there; pointed at where
+    // they're going.
+    struct Glide { ImVec2 fromA, fromB, toA, toB; double at = 0, bornAt = 0; };
+    static std::unordered_map<std::string, Glide> glides;
+    const bool firstDraw = glides.empty();
+    const double gnow = media::SteadyNow();
+    bool gliding = false;
+    std::vector<std::string> keys;
+    std::vector<float> grows;
+    for (Shown& s : shown) {
+        const std::string key = s.item ? s.item->key : std::string("more");
+        keys.push_back(key);
+        auto [it, fresh] = glides.try_emplace(key);
+        Glide& g = it->second;
+        if (fresh) {
+            g = { s.a, s.b, s.a, s.b, 0, firstDraw ? 0.0 : gnow };
+        } else if (g.toA.x != s.a.x || g.toA.y != s.a.y || g.toB.x != s.b.x) {
+            const float e = EaseOut(g.at, 0.22);
+            g.fromA = ImVec2(g.fromA.x + (g.toA.x - g.fromA.x) * e, g.fromA.y + (g.toA.y - g.fromA.y) * e);
+            g.fromB = ImVec2(g.fromB.x + (g.toB.x - g.fromB.x) * e, g.fromB.y + (g.toB.y - g.fromB.y) * e);
+            g.toA = s.a, g.toB = s.b, g.at = gnow;
+        }
+        const float e = EaseOut(g.at, 0.22);
+        s.a = ImVec2(g.fromA.x + (g.toA.x - g.fromA.x) * e, g.fromA.y + (g.toA.y - g.fromA.y) * e);
+        s.b = ImVec2(g.fromB.x + (g.toB.x - g.fromB.x) * e, g.fromB.y + (g.toB.y - g.fromB.y) * e);
+        float grow = 1;
+        if (g.bornAt > 0 && gnow - g.bornAt < kTileBackTime) {
+            const float u = static_cast<float>((gnow - g.bornAt) / kTileBackTime), x = u - 1;
+            grow = 1 + 2.7f * x * x * x + 1.7f * x * x; // (the grow-back's ease, a little past 1 and back)
+        }
+        grows.push_back(grow);
+        gliding |= e < 1 || grow != 1;
+    }
+    for (auto it = glides.begin(); it != glides.end();) // (forgotten once gone, so coming back counts as new)
+        it = std::find(keys.begin(), keys.end(), it->first) == keys.end() ? glides.erase(it) : std::next(it);
     const float t = std::clamp(static_cast<float>(ImGui::GetTime() - ui.dockHoverAt) / kDockLiftTime, 0.0f, 1.0f);
-    ui.dockMoving = !hover.empty() && t < 1;
+    ui.dockMoving = (!hover.empty() && t < 1) || gliding;
     const float lift = std::max(0.15f, 1 - (1 - t) * (1 - t));
     const int opened = ui.watchPage == Ui::PageWindows ? kWatchWindows : ui.watchPage == Ui::PageVoice ? kWatchVoice : -1; // its page is open below
     for (const bool over : { false, true }) // the one pointed at last, over its neighbors
@@ -1619,6 +1692,11 @@ static void DrawTiles(Ui& ui, ImDrawList* dl, const Face& f, ImVec2 p, float wid
                 } else {
                     const int first = dl->VtxBuffer.Size;
                     DrawWatchTile(dl, ui, s.item, s.a, s.b, over ? lift : 0, s.pressed);
+                    if (const float grow = grows[&s - shown.data()]; grow != 1) { // just starred: it grows in
+                        const ImVec2 c((s.a.x + s.b.x) * 0.5f, (s.a.y + s.b.y) * 0.5f);
+                        for (int v = first; v < dl->VtxBuffer.Size; ++v)
+                            dl->VtxBuffer[v].pos = ImVec2(c.x + (dl->VtxBuffer[v].pos.x - c.x) * grow, c.y + (dl->VtxBuffer[v].pos.y - c.y) * grow);
+                    }
                     if (opened >= 0 && s.item && s.item->target == opened) {
                         dl->AddRect(ImVec2(s.a.x - 5, s.a.y - 5), ImVec2(s.b.x + 5, s.b.y + 5), U32(col::Text), kTileRadius + 5, 0, 3.5f);
                     } else if (opened >= 0 && !over) { // the others step back (as the page opens)
@@ -1866,14 +1944,15 @@ static void DrawWatchFace(Ui& ui, ImDrawList* dl, const Face& f, ImVec2 a, ImVec
     DrawHudEdge(dl, a, b, ui, 20);
     float y = a.y + kFaceHead;
     if (open > 0.01f) { // the buttons come out from under the clock
-        if (open < 1)
-            dl->PushClipRect(ImVec2(a.x, a.y + kFaceHead - 4), ImVec2(b.x, y + open * (f.tilesH + 16)), true);
+        const bool rowMoving = f.tilesShown != f.tilesH, clip = open < 1 || rowMoving; // (a row coming or going: cut at its edge)
+        if (clip)
+            dl->PushClipRect(ImVec2(a.x, a.y + kFaceHead - 4), ImVec2(b.x, y + open * (f.tilesShown + 16)), true);
         g_tileFlipping = false;
         DrawTiles(ui, dl, f, ImVec2(left, y - (1 - open) * 24), width, open > 0.98f);
-        ui.dockMoving |= g_tileFlipping;
-        if (open < 1)
+        ui.dockMoving |= g_tileFlipping || rowMoving;
+        if (clip)
             dl->PopClipRect();
-        y += open * (f.tilesH + 16);
+        y += open * (f.tilesShown + 16);
     } else {
         ui.dockHover.clear();
     }
@@ -2947,13 +3026,15 @@ static float DrawSoundBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, Ui::Ca
         view.media[kSoundVolume] = view.media[kSoundHear] = ImVec4(0, 0, 0, 0);
         if (dl) {
             dl->PushClipRect(ImVec2(p.x, y), ImVec2(ea.x - 14, y + rowH), true);
-            dl->AddText(g_fonts.bold, labelPx, ImVec2(p.x + 2, CapsY(g_fonts.bold, labelPx, cy)), U32(col::Good), ui.soundNote.c_str());
+            const float a = MessageFade(kCardSound, ui.soundNoteAt, 4.0); // (fades in rising 6 px, and out)
+            dl->AddText(g_fonts.bold, labelPx, ImVec2(p.x + 2, CapsY(g_fonts.bold, labelPx, cy) + 6 * (1 - std::min(1.0f, static_cast<float>((media::SteadyNow() - ui.soundNoteAt) / 0.15)))), U32(col::Good, a), ui.soundNote.c_str());
             dl->PopClipRect();
         }
     } else {
         put(kSoundVolume, ImVec2(barX0 - 8, y), ImVec2(barX1 + 8, y + rowH));
         put(kSoundHear, ImVec2(hearX - 6, y), ImVec2(hearX + swW + 10 + hearW + 6, y + rowH));
     }
+    const int volumeFirst = dl ? dl->VtxBuffer.Size : 0;
     if (dl && ui.board && !note) {
         const float vol = ui.soundVolumeDrag >= 0 ? ui.soundVolumeDrag : ui.board->Volume(); // (dragging: where the knob is)
         dl->AddText(g_fonts.semibold, labelPx, ImVec2(p.x, CapsY(g_fonts.semibold, labelPx, cy)), U32(kSqLabel), "Volume");
@@ -2981,6 +3062,11 @@ static float DrawSoundBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, Ui::Ca
         dl->AddCircleFilled(ImVec2(sa.x + swH * 0.5f + (swW - swH) * on, cy), swH * 0.5f - 3, U32(Mix(kSqLabel, col::Ink, on)), 20);
         dl->AddText(g_fonts.semibold, labelPx, ImVec2(sz.x + 10, CapsY(g_fonts.semibold, labelPx, cy)), U32(col::Text), "Hear it too");
     }
+    if (dl && !note && ui.soundNoteAt > 0) // the note just went: the volume row fades back in (0.2 s)
+        if (const double age = media::SteadyNow() - ui.soundNoteAt; age >= 4.0 && age < 4.2) {
+            ShiftFade(dl, volumeFirst, 0, static_cast<float>((age - 4.0) / 0.2));
+            g_cardAppearing[kCardSound] = true;
+        }
     y += rowH;
     return y - p.y;
 }
@@ -4083,7 +4169,8 @@ static float DrawPhotoBody(Ui& ui, ImDrawList* dl, ImVec2 p, float width, float 
         const bool showMessage = !pv.message.empty() && media::SteadyNow() - pv.messageAt < 3.0;
         dl->PushClipRect(ImVec2(x0, fy), ImVec2(right, fy + footH), true);
         dl->AddText(g_fonts.bold, 23, ImVec2(x0 + 6, cy - 29), U32(col::Text), when.empty() ? "Photo" : when.c_str());
-        dl->AddText(g_fonts.regular, 18, ImVec2(x0 + 6, cy + 3), U32(showMessage ? col::Good : kSqLabel), showMessage ? pv.message.c_str() : line.c_str());
+        const float fade = showMessage ? MessageFade(kCardPhoto, pv.messageAt, 3.0) : 1.0f; // (the message fades in and out)
+        dl->AddText(g_fonts.regular, 18, ImVec2(x0 + 6, cy + 3), U32(showMessage ? col::Good : kSqLabel, fade), showMessage ? pv.message.c_str() : line.c_str());
         dl->PopClipRect();
     }
     return height;

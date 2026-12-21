@@ -1564,6 +1564,7 @@ void Overlay::ShowAndDraw()
         ui.dockMoving = false;
         ++watchVersion;
         ++watchOnlyBumps;
+        ++watchMotionBumps;
     }
     bool inkTick = false;
     if (inkFrame != g_inkFrame) {
@@ -1572,6 +1573,7 @@ void Overlay::ShowAndDraw()
         if (hudShown && hudAlpha > 0.05f) {
             ++watchVersion;
             ++watchOnlyBumps;
+            ++watchMotionBumps;
         }
     }
     const double steadyNow = media::SteadyNow();
@@ -1642,8 +1644,10 @@ void Overlay::ShowAndDraw()
                 ui.buttonsEdit = false;
                 ui.buttonsScroll = 0;
             }
-            if (rt.watchSeen != watchVersion || panelsChanged) { // its tiles show what the watch's buttons do
-                rt.watchSeen = watchVersion;
+            // Its tiles show what the watch's buttons do (the mic bars too), but not the watch merely moving: that redrew it
+            // every frame while a watch button lifted, and on every ink tick even when the card was out of sight.
+            if (rt.watchSeen != watchVersion - watchMotionBumps || panelsChanged) {
+                rt.watchSeen = watchVersion - watchMotionBumps;
                 ++rt.version;
             }
         }
