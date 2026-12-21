@@ -1706,8 +1706,12 @@ static void DrawTiles(Ui& ui, ImDrawList* dl, const Face& f, ImVec2 p, float wid
                             dl->VtxBuffer[v].col = ImGui::ColorConvertFloat4ToU32(ImVec4(was.x * (1 - d) + kNight.x * d, was.y * (1 - d) + kNight.y * d, was.z * (1 - d) + kNight.z * d, was.w));
                         }
                     }
-                    if (s.item && s.item->target >= 0 && s.item->target == ui.pullGlow) // its card is held near: let go and it goes back in
-                        dl->AddRect(ImVec2(s.a.x - 5, s.a.y - 5), ImVec2(s.b.x + 5, s.b.y + 5), U32(col::Good), kTileRadius + 5, 0, 5.0f);
+                    if (s.item && s.item->target >= 0 && s.item->target == ui.pullGlow) { // its card is held near: let go and it goes back in
+                        ImVec4 tint = col::Good;
+                        tint.w = 0.35f;
+                        dl->AddRectFilled(s.a, s.b, U32(tint), kTileRadius);
+                        dl->AddRect(ImVec2(s.a.x - 6, s.a.y - 6), ImVec2(s.b.x + 6, s.b.y + 6), U32(col::Good), kTileRadius + 6, 0, 6.0f);
+                    }
                 }
 }
 

@@ -136,6 +136,10 @@ struct CardRuntime
     vr::TrackedDeviceIndex_t holderDevice = vr::k_unTrackedDeviceIndexInvalid; // it rides this controller while held
     bool onHand = false;          // placed relative to that controller right now
     bool wasAway = false;         // this grip has had it away from the watch (bringing it there puts it back)
+    // Held where letting go puts it away (2026-12-20, user: "give a little indicator"): a tick on the hand on the way in,
+    // and the card eases to 88 % and a little fainter (0.12 s), the start of the shrink it does when let go.
+    bool inZone = false;
+    double zoneAt = 0;           // when it went in or out (for the ease)
     // Two hands holding: the spot each hand gripped, fixed in that hand's coordinates
     // (where its pointer was on the card), and the card as it was when the second hand
     // gripped. The card moves, turns and scales so both spots stay under their pointers.

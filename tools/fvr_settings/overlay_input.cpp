@@ -1644,7 +1644,7 @@ void Overlay::Pointers()
     int glow = -1;
     for (int k = 0; k < kCardCount; ++k) {
         if (cardRt[k].holder < 0) {
-            cardRt[k].wasAway = false;
+            cardRt[k].wasAway = cardRt[k].inZone = false;
             continue;
         }
         const int b = backTo(k);
@@ -1652,6 +1652,13 @@ void Overlay::Pointers()
             cardRt[k].wasAway = true; // (one you only adjust next to the watch isn't taken)
         else if (cardRt[k].wasAway)
             glow = b;
+        // In the spot where letting go puts it away: say so (a tick, and the card eases smaller: overlay.cpp).
+        if (const bool zone = b >= 0 && cardRt[k].wasAway && cardRt[k].scaler < 0; zone != cardRt[k].inZone) {
+            cardRt[k].inZone = zone;
+            cardRt[k].zoneAt = media::SteadyNow();
+            if (zone)
+                buzz(cardRt[k].holder);
+        }
     }
     if (glow != ui.pullGlow) {
         ui.pullGlow = glow;

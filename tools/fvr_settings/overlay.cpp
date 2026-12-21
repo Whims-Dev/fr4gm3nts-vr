@@ -1665,9 +1665,12 @@ void Overlay::ShowAndDraw()
                 // Held in one hand: it rides the controller, so SteamVR moves it in lockstep
                 // with your hand (no lag); the stick's push / pull updates it here. (Held in
                 // two, it's placed in the room each frame from both hands, below.)
-                vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width);
+                // Over the watch where letting go puts it away: a little smaller and fainter (eased over 0.12 s).
+                const float zs = std::clamp(static_cast<float>((media::SteadyNow() - rt.zoneAt) / 0.12), 0.0f, 1.0f);
+                const float zIn = rt.inZone ? 1 - (1 - zs) * (1 - zs) : (rt.zoneAt > 0 ? (1 - zs) * (1 - zs) : 0.0f);
+                vr::VROverlay()->SetOverlayWidthInMeters(rt.overlay, c.width * (1 - 0.12f * zIn));
                 vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(rt.overlay, rt.holderDevice, &rt.grabOffset);
-                cardAlpha(rt, 1.0f);
+                cardAlpha(rt, 1.0f - 0.25f * zIn);
                 rt.headAs = 0;
                 rt.onHand = true;
                 rt.placedFloating = false;
