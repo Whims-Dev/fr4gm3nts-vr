@@ -44,11 +44,8 @@ static void Row(const char* id, float width, const char* title, const char* help
     const float rowTop = ImGui::GetCursorPosY();
     const float textW = inner - ctrlW - 36 * S();
     Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, title);
-    if (help && *help) {
-        ImGui::PushTextWrapPos(left + textW);
-        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, help);
-        ImGui::PopTextWrapPos();
-    }
+    if (help && *help)
+        BriefHelp(title, help, left + textW);
     const float rowH = std::max(ImGui::GetCursorPosY() - rowTop - ImGui::GetStyle().ItemSpacing.y, 52 * S());
     control(rowTop, rowH, left, right);
     ImGui::SetCursorPos(ImVec2(left, rowTop + rowH));
@@ -139,28 +136,13 @@ void DrawPlaySpacePage(Ui& ui, float width)
     Engine* e = ui.play;
     const float k = S();
     {
-        const float y = ImGui::GetCursorPosY();
-        const float titleSize = g_fonts.base * 1.6f;
-        Text(g_fonts.bold, titleSize, col::Text, "Play space");
-        if (!ui.playNotice.empty() && ImGui::GetTime() - ui.playNoticeAt < 5.0) {
-            ImGui::SameLine(0, 16 * k);
-            ImGui::SetCursorPosY(y + (LineHeightOf(g_fonts.bold, titleSize) - LineHeightOf(g_fonts.semibold, g_fonts.base * 0.9f)) * 0.5f);
-            Text(g_fonts.semibold, g_fonts.base * 0.9f, col::Good, ui.playNotice.c_str());
-        }
-        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
-        const float bw = ImGui::CalcTextSize("Reset play space").x + 36 * k;
-        ImGui::PopFont();
-        ImGui::SameLine(width - bw);
-        ImGui::SetCursorPosY(y);
-        ImGui::BeginDisabled(!e || e->Current().Zero());
-        if (GhostButton("Reset play space", ImVec2(18, 8)) && e) {
+        const bool notice = !ui.playNotice.empty() && ImGui::GetTime() - ui.playNoticeAt < 5.0;
+        if (PageTitleRow("Play space", notice ? ui.playNotice.c_str() : "", width, { { "Reset play space", e && !e->Current().Zero() } }) == 0 && e) {
             e->ResetOffset();
             e->Save();
             ui.playNotice = "Play space reset";
             ui.playNoticeAt = ImGui::GetTime();
         }
-        ImGui::EndDisabled();
-        ImGui::Dummy(ImVec2(0, 4 * k));
     }
     if (!e) {
         Text(g_fonts.regular, g_fonts.base, col::Dim, "The play space tools need SteamVR.");

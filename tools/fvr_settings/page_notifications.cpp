@@ -89,7 +89,7 @@ bool OptionRow(const char* id, const char* title, const char* detail, bool* valu
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S()));
     Text(g_fonts.semibold, g_fonts.base, col::Text, title);
     if (detail && *detail)
-        Text(g_fonts.regular, g_fonts.base * 0.82f, col::Dim, detail);
+        BriefHelp(title, detail, left + inner - 80 * S(), g_fonts.base * 0.82f);
     ImGui::PopStyleVar();
     ImGui::PopTextWrapPos();
     const float after = ImGui::GetCursorPosY();

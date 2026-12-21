@@ -2,6 +2,8 @@
 
 #include "panel.h"
 
+#include <map>
+
 #include <cstring>
 
 namespace panel {
@@ -215,8 +217,56 @@ bool GhostButton(const char* label, ImVec2 padding)
 
 // A page's title row: the name, big; a dim note beside it ("2 changed", "on your wrist"); and
 // pill buttons at the right edge, in order. Returns the index of the button clicked, or -1.
+PillRow g_pillRow;
+
 int PageTitleRow(const char* title, const char* sub, float width, std::initializer_list<std::pair<const char*, bool>> buttons)
 {
+    if (g_pillRow.y >= 0) { // the tab's pills say the page's name: its note and buttons go on their row instead
+        const PillRow row = g_pillRow;
+        g_pillRow.y = -1;
+        const ImVec2 after = ImGui::GetCursorPos();
+        const float subSize = g_fonts.base * 0.9f;
+        const float gap = 14 * S();
+        ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+        float total = 0;
+        for (const auto& b : buttons)
+            total += ImGui::CalcTextSize(b.first).x + 2 * 18 * S() + (total > 0 ? gap : 0);
+        const float bh = ImGui::GetTextLineHeight() + 16 * S();
+        ImGui::PopFont();
+        if (sub && *sub) { // (cut short with "..." where it would reach the buttons)
+            const float room = width - total - gap - (row.endX + 10 * S());
+            std::string s = sub;
+            auto wide = [&](const std::string& t) { return g_fonts.regular->CalcTextSizeA(subSize, FLT_MAX, 0, t.c_str()).x; };
+            if (wide(s) > room) {
+                while (!s.empty() && wide(s + "...") > room)
+                    s.pop_back();
+                while (!s.empty() && (s.back() == ' ' || (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80 || static_cast<unsigned char>(s.back()) >= 0xC0))
+                    s.pop_back(); // (not half a character, nor a trailing space)
+                s += "...";
+            }
+            if (room > 40 * S()) {
+                ImGui::SetCursorPos(ImVec2(row.endX + 10 * S(), row.y + (row.h - LineHeightOf(g_fonts.regular, subSize)) * 0.5f));
+                Text(g_fonts.regular, subSize, col::Dim, s.c_str());
+            }
+        }
+        int clicked = -1, i = 0;
+        float x = width - total;
+        for (const auto& b : buttons) {
+            ImGui::PushFont(g_fonts.semibold, g_fonts.base);
+            const float bw = ImGui::CalcTextSize(b.first).x + 2 * 18 * S();
+            ImGui::PopFont();
+            ImGui::SetCursorPos(ImVec2(x, row.y + (row.h - bh) * 0.5f));
+            ImGui::BeginDisabled(!b.second);
+            if (GhostButton(b.first, ImVec2(18, 8)))
+                clicked = i;
+            ImGui::EndDisabled();
+            x += bw + gap;
+            ++i;
+        }
+        ImGui::SetCursorPos(after);
+        ImGui::Dummy(ImVec2(0, 0));
+        return clicked;
+    }
     const float y = ImGui::GetCursorPosY();
     const float titleSize = g_fonts.base * 1.6f, subSize = g_fonts.base * 0.9f;
     Text(g_fonts.bold, titleSize, col::Text, title);
@@ -618,6 +668,145 @@ bool ResourceChip(const char* label, const char* value, float fill, ImVec2 size)
     if (hovered)
         Hint("Show what's using it");
     return clicked;
+}
+
+// The section pills under the title: an icon (0 camera, 1 microphone), the name, and a lime dot when
+// that gadget is on. Returns true when pressed.
+bool SectionPill(const char* label, int icon, bool selected, bool lit, const char* pageIcon)
+{
+    const float h = 52 * S(), iconS = 26 * S(), padL = 18 * S(), padR = 24 * S();
+    const float fs = g_fonts.base * 1.0f;
+    const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(fs, FLT_MAX, 0, label);
+    const float w = padL + iconS + 12 * S() + ts.x + (lit ? 20 * S() : 0) + padR;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(label);
+    const bool pressed = ImGui::InvisibleButton("pill", ImVec2(w, h));
+    const bool hovered = ImGui::IsItemHovered();
+    ImGui::PopID();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (selected)
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(col::Pale), h * 0.5f);
+    else
+        dl->AddRect(p, ImVec2(p.x + w, p.y + h), U32(hovered ? col::Dim : col::Line), h * 0.5f, 0, 2 * S());
+    const ImU32 ink = selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim);
+    const ImVec2 c(p.x + padL + iconS * 0.5f, p.y + h * 0.5f);
+    const float u = iconS / 24.0f, th = 2.2f * u;
+    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
+    if (pageIcon) { // a page's own icon (the settings tabs' sub-pages)
+        DrawPageIcon(dl, pageIcon, c, iconS, ink);
+    } else if (icon == 0) { // camera
+        const ImU32 paper = selected ? U32(col::Pale) : U32(col::Bg);
+        dl->AddRectFilled(P(8, 4), P(16, 8), ink, 1.5f * u);
+        dl->AddRectFilled(P(2.5f, 6.5f), P(21.5f, 20), ink, 3 * u);
+        dl->AddCircleFilled(P(12, 13.2f), 4.6f * u, paper, 24);
+        dl->AddCircleFilled(P(12, 13.2f), 2.4f * u, ink, 24);
+    } else { // microphone
+        dl->AddRectFilled(P(8.5f, 2.5f), P(15.5f, 14.5f), ink, 3.5f * u);
+        dl->PathArcTo(P(12, 11), 7 * u, 0, 3.14159f, 16);
+        dl->PathStroke(ink, ImDrawFlags_None, th);
+        dl->AddLine(P(12, 18), P(12, 21.5f), ink, th);
+    }
+    dl->AddText(g_fonts.semibold, fs, ImVec2(p.x + padL + iconS + 12 * S(), CapsY(g_fonts.semibold, fs, p.y + h * 0.5f)), ink, label);
+    if (lit)
+        dl->AddCircleFilled(ImVec2(p.x + w - padR - 5 * S(), p.y + h * 0.5f), 5 * S(), U32(selected ? ImVec4(0.42f, 0.62f, 0.0f, 1) : col::Good), 12);
+    return pressed;
+}
+
+// Sub-tabs under a page title: pills, the open one pale with dark text. Left-aligned at the cursor.
+void SubTabs(std::initializer_list<const char*> labels, int* selected)
+{
+    ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.95f);
+    const float padX = 20 * S(), h = ImGui::GetTextLineHeight() + 14 * S();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    float total = 4 * S();
+    for (const char* l : labels)
+        total += ImGui::CalcTextSize(l).x + padX * 2;
+    dl->AddRectFilled(start, ImVec2(start.x + total, start.y + h + 4 * S()), U32(ImVec4(0.086f, 0.071f, 0.122f, 1)), (h + 4 * S()) * 0.5f);
+    dl->AddRect(start, ImVec2(start.x + total, start.y + h + 4 * S()), U32(col::Track), (h + 4 * S()) * 0.5f, 0, std::max(1.5f, 1.5f * S()));
+    float x = start.x + 2 * S();
+    int i = 0;
+    for (const char* l : labels) {
+        const float w = ImGui::CalcTextSize(l).x + padX * 2;
+        ImGui::SetCursorScreenPos(ImVec2(x, start.y + 2 * S()));
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("subtab", ImVec2(w, h)))
+            *selected = i;
+        const bool hovered = ImGui::IsItemHovered();
+        ImGui::PopID();
+        const bool on = *selected == i;
+        if (on)
+            dl->AddRectFilled(ImVec2(x, start.y + 2 * S()), ImVec2(x + w, start.y + 2 * S() + h), U32(col::Pale), h * 0.5f);
+        else if (hovered)
+            dl->AddRectFilled(ImVec2(x, start.y + 2 * S()), ImVec2(x + w, start.y + 2 * S() + h), U32(ImVec4(1, 1, 1, 0.06f)), h * 0.5f);
+        dl->AddText(ImVec2(x + padX, CapsY(g_fonts.semibold, g_fonts.base * 0.95f, start.y + 2 * S() + h * 0.5f)), on ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim), l);
+        x += w;
+        ++i;
+    }
+    ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + h + 4 * S()));
+    ImGui::Dummy(ImVec2(total, 0));
+    ImGui::PopFont();
+}
+
+// A setting's help, brief: its first sentence, the rest behind "More" (asked 2026-12-20: explain each setting under it
+// without a wall of text). Wraps at local x `wrapX`; `id` keeps each row's More open on its own.
+void BriefHelp(const char* id, const char* text, float wrapX, float size)
+{
+    static std::map<std::string, bool> open;
+    if (!text || !*text)
+        return;
+    if (size <= 0)
+        size = g_fonts.base * 0.88f;
+    const std::string all = text;
+    const size_t stop = all.find(". ");
+    const bool longer = stop != std::string::npos;
+    bool& isOpen = open[id];
+    const std::string shown = longer && !isOpen ? all.substr(0, stop + 1) : all;
+    const float textW = wrapX - ImGui::GetCursorPosX();
+    ImGui::PushTextWrapPos(wrapX);
+    Text(g_fonts.regular, size, col::Dim, shown.c_str());
+    ImGui::PopTextWrapPos();
+    if (!longer)
+        return;
+    const ImVec2 ts = g_fonts.regular->CalcTextSizeA(size, FLT_MAX, textW, shown.c_str());
+    const bool wrapped = ts.y > LineHeightOf(g_fonts.regular, size) * 1.5f;
+    if (!wrapped && ts.x + 60 * S() < textW)
+        ImGui::SameLine(0, 10 * S()); // on the same line, after the text
+    const char* label = isOpen ? "Less" : "More";
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const ImVec2 ls = g_fonts.semibold->CalcTextSizeA(size, FLT_MAX, 0, label);
+    ImGui::PushID(id);
+    if (ImGui::InvisibleButton("##more", ImVec2(ls.x + 8 * S(), ls.y)))
+        isOpen = !isOpen;
+    ImGui::PopID();
+    ImGui::GetWindowDrawList()->AddText(g_fonts.semibold, size, at, U32(ImGui::IsItemHovered() ? col::Text : col::Accent2), label);
+}
+
+// A slider value in words, shown beside the number ("1.30" means little; "brighter shadows" does). Empty: none.
+const char* ValueWords(const std::string& key, float v)
+{
+    auto pick = [&](std::initializer_list<std::pair<float, const char*>> steps, const char* last) {
+        for (const auto& [below, words] : steps)
+            if (v < below)
+                return words;
+        return last;
+    };
+    if (key == "bitrateMbps") return pick({ { 60.0f, "light on Wi-Fi" }, { 110.0f, "balanced" }, { 170.0f, "sharp" } }, "sharpest");
+    if (key == "sharpening") return pick({ { 0.01f, "off" }, { 0.15f, "subtle" }, { 0.36f, "crisp" }, { 0.6f, "strong" } }, "very strong, grainy");
+    if (key == "foveationDensity") return pick({ { 1.15f, "even" }, { 1.36f, "normal" }, { 1.6f, "sharp center" } }, "very sharp center");
+    if (key == "foveationCenterSize") return pick({ { 0.42f, "small" }, { 0.58f, "medium" } }, "large");
+    if (key == "gamma") return pick({ { 0.9f, "darker shadows" }, { 1.05f, "as made" }, { 1.4f, "brighter shadows" } }, "much brighter shadows");
+    if (key == "brightness") return pick({ { -0.03f, "darker" }, { 0.031f, "normal" } }, "brighter");
+    if (key == "contrast") return pick({ { 0.95f, "flatter" }, { 1.051f, "normal" } }, "punchier");
+    if (key == "saturation") return pick({ { 0.05f, "black and white" }, { 0.9f, "muted" }, { 1.11f, "natural" }, { 1.4f, "vivid" } }, "very vivid");
+    if (key == "micGainDb") return pick({ { -3.0f, "quieter" }, { 3.01f, "as recorded" }, { 12.0f, "louder" } }, "much louder");
+    if (key == "gameVolume") return pick({ { 60.0f, "quiet" }, { 111.0f, "normal" } }, "boosted");
+    if (key == "hapticStrength") return pick({ { 0.05f, "off" }, { 1.2f, "light" }, { 2.0f, "normal" } }, "strong");
+    if (key == "hapticMinMs") return pick({ { 1.0f, "as games send" }, { 20.0f, "short" } }, "long");
+    if (key == "followDistanceDeg") return pick({ { 5.0f, "follows quickly" }, { 11.0f, "normal" } }, "follows lazily");
+    if (key == "encoderPreset") return pick({ { 1.5f, "fastest" }, { 4.5f, "balanced" } }, "best looking, slower");
+    if (key.rfind("controller", 0) == 0) return std::fabs(v) < 0.05f ? "as is" : "";
+    return "";
 }
 
 } // namespace panel

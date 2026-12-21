@@ -116,14 +116,26 @@ static void DrawBottomBars(DriverLink& link, Ui& ui, float contentX, float conte
     // Restart-only settings changed since SteamVR started.
     if (pending > 0) {
         bar("##restart", col::Accent2, std::min(contentW, 760 * S()));
-        char t[96];
+        char t[192];
         bool displayOnly = pending == 1;
         for (const SettingRow& r : link.settings)
             displayOnly = displayOnly && (!r.pending || r.key == "headsetDisplay");
         if (displayOnly)
             snprintf(t, sizeof(t), "Restart SteamVR to fill this headset's whole view");
-        else
-            snprintf(t, sizeof(t), pending == 1 ? "1 change needs a SteamVR restart" : "%d changes need a SteamVR restart", pending);
+        else { // what's waiting, by name: "Encoder quality and Finger tracking wait for a SteamVR restart"
+            std::vector<std::string> names;
+            for (const SettingRow& r : link.settings)
+                if (r.pending)
+                    names.push_back(r.label.substr(0, r.label.find(" (")));
+            std::string list;
+            if (names.size() > 2)
+                list = names[0] + ", " + names[1] + " and " + std::to_string(names.size() - 2) + " more";
+            else if (names.size() == 2)
+                list = names[0] + " and " + names[1];
+            else if (!names.empty())
+                list = names[0];
+            snprintf(t, sizeof(t), "%s %s for a SteamVR restart", list.c_str(), names.size() == 1 ? "waits" : "wait");
+        }
         const bool confirming = ImGui::GetTime() < ui.confirmUntil;
         if (ui.restarting) {
             row("Restarting SteamVR... your headset reconnects by itself", col::Accent, "...");
@@ -170,7 +182,11 @@ void DrawPageIcon(ImDrawList* dl, const char* page, ImVec2 c, float size, ImU32 
     };
     auto dot = [&](float x, float y, float r) { dl->AddCircleFilled(P(x, y), r * u, color, 16); };
     const std::string n = page;
-    if (n == "Overview") { // gauge
+    if (n == "Home") { // a house: roof and walls, a door
+        line({ P(3, 11.5f), P(12, 3.5f), P(21, 11.5f) });
+        line({ P(5.5f, 9.5f), P(5.5f, 20), P(18.5f, 20), P(18.5f, 9.5f) });
+        dl->AddRectFilled(P(10, 13.5f), P(14, 20), color, 1.2f * u);
+    } else if (n == "Overview") { // gauge
         arc(12, 16, 8, kPi, 2 * kPi);
         line({ P(12, 16), P(16.5f, 11) });
         dot(12, 16, 1.9f);
@@ -324,24 +340,33 @@ void DrawPanel(DriverLink& link, Ui& ui)
         }
     }
     const bool faceEyes = HasFaceEyes(link);
+    if (!faceEyes && std::strcmp(kPages[ui.page], "Face & eyes") == 0)
+        ui.page = 0; // was open when the headset changed
+    // The tab (kTabs) the open page belongs to, and its pages that can show.
+    auto shown = [&](const char* page) { return page && (faceEyes || std::strcmp(page, "Face & eyes") != 0); };
+    int tab = 0;
+    for (int t = 0; t < IM_ARRAYSIZE(kTabs); ++t)
+        for (const char* pg : kTabs[t].pages)
+            if (pg && std::strcmp(pg, kPages[ui.page]) == 0)
+                tab = t;
+    ui.tabLast[tab] = ui.page;
+    const bool unread = ui.alerts && ui.alerts->Unread() > 0;
     {
-        float x = logoP.x + logoS + 26 * k;
-        const float tabH = 64 * k, tabY = (barH - tabH) * 0.5f, padX = 12 * k, gap = 4 * k;
-        const float fs = g_fonts.base * 0.66f, iconS = 30 * k;
-        for (int i = 0; i < IM_ARRAYSIZE(kPages); ++i) {
-            if (!faceEyes && std::strcmp(kPages[i], "Face & eyes") == 0) {
-                if (ui.page == i)
-                    ui.page = 0; // was open when the headset changed
-                continue;
-            }
-            const bool selected = ui.page == i;
-            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(fs, FLT_MAX, 0, kPages[i]);
+        float x = logoP.x + logoS + 30 * k;
+        const float tabH = 64 * k, tabY = (barH - tabH) * 0.5f, padX = 22 * k, gap = 8 * k;
+        const float fs = g_fonts.base * 0.74f, iconS = 30 * k;
+        for (int i = 0; i < IM_ARRAYSIZE(kTabs); ++i) {
+            const bool selected = tab == i;
+            const char* name = kTabs[i].name;
+            const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(fs, FLT_MAX, 0, name);
             const ImVec2 size(std::max(ts.x, iconS) + padX * 2, tabH);
             ImGui::SetCursorPos(ImVec2(x, tabY));
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::PushID(i);
-            if (ImGui::InvisibleButton("nav", size))
-                ui.page = i;
+            if (ImGui::InvisibleButton("nav", size) && !selected) { // (back to the sub-page last open there)
+                const int last = ui.tabLast[i];
+                ui.page = last >= 0 ? last : PageOf(kTabs[i].pages[0]);
+            }
             const bool hovered = ImGui::IsItemHovered();
             ImGui::PopID();
             const float round = 18 * k;
@@ -352,13 +377,13 @@ void DrawPanel(DriverLink& link, Ui& ui)
                 bg->AddRect(p, ImVec2(p.x + size.x, p.y + size.y), U32(col::Line), round, 0, 1.5f * k);
             }
             const ImU32 ink = selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim);
-            DrawPageIcon(bg, kPages[i], ImVec2(p.x + size.x * 0.5f, p.y + 6 * k + iconS * 0.5f), iconS, ink);
-            if (ui.alerts && ui.alerts->Unread() > 0 && std::strcmp(kPages[i], "Notifications") == 0) { // something new: a lime dot on the bell
+            DrawPageIcon(bg, kTabs[i].icon, ImVec2(p.x + size.x * 0.5f, p.y + 6 * k + iconS * 0.5f), iconS, ink);
+            if (unread && i == 0) { // something new in Notifications: a lime dot on Home
                 const ImVec2 dc(p.x + size.x * 0.5f + iconS * 0.3f, p.y + 6 * k + iconS * 0.12f);
                 bg->AddCircleFilled(dc, 6 * k, U32(selected ? col::Accent : col::Bg), 16);
                 bg->AddCircleFilled(dc, 4.2f * k, U32(col::Good), 16);
             }
-            bg->AddText(g_fonts.semibold, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + 6 * k + iconS + 2 * k), ink, kPages[i]);
+            bg->AddText(g_fonts.semibold, fs, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + 6 * k + iconS + 2 * k), ink, name);
             x += size.x + gap;
         }
     }
@@ -372,6 +397,28 @@ void DrawPanel(DriverLink& link, Ui& ui)
     if (g_shotScroll > 0)
         ImGui::SetScrollY(static_cast<float>(g_shotScroll));
     // Leaving the Notifications page marks what was on it read.
+    g_pillRow.y = -1;
+    { // The tab's pages as pills (when it has more than one), like the Gadgets page's sections.
+        int count = 0;
+        for (const char* pg : kTabs[tab].pages)
+            count += shown(pg);
+        if (count > 1) {
+            const float y = ImGui::GetCursorPosY() + 4 * k;
+            float px = ImGui::GetCursorPosX() + 8 * k;
+            for (const char* pg : kTabs[tab].pages) {
+                if (!shown(pg))
+                    continue;
+                ImGui::SetCursorPos(ImVec2(px, y));
+                const bool lit = std::strcmp(pg, "Notifications") == 0 && unread;
+                if (SectionPill(pg, -1, std::strcmp(pg, kPages[ui.page]) == 0, lit, pg))
+                    ui.page = PageOf(pg);
+                px = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + ImGui::GetScrollX() + 12 * k;
+            }
+            g_pillRow = { y, px, 52 * k };
+            ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX(), y + 52 * k + 14 * k));
+            ImGui::Dummy(ImVec2(0, 0));
+        }
+    }
     static int lastPage = -1;
     if (lastPage >= 0 && lastPage != ui.page && std::strcmp(kPages[lastPage], "Notifications") == 0 && ui.alerts)
         ui.alerts->MarkAllRead();
@@ -396,6 +443,7 @@ void DrawPanel(DriverLink& link, Ui& ui)
     } else {
         DrawSettingsPage(link, ui, kPages[ui.page], contentW);
     }
+    g_pillRow.y = -1;
     if (!link.lastError.empty()) {
         ImGui::Dummy(ImVec2(0, 6 * k));
         Text(g_fonts.regular, g_fonts.base * 0.9f, col::Bad, link.lastError.c_str());

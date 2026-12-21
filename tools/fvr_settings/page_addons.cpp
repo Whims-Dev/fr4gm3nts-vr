@@ -78,42 +78,6 @@ static void StatusLine(const char* text, const ImVec4& color)
     Text(g_fonts.semibold, size, color, text);
 }
 
-// Sub-tabs under a page title: pills, the open one pale with dark text. Left-aligned at the cursor.
-static void SubTabs(std::initializer_list<const char*> labels, int* selected)
-{
-    ImGui::PushFont(g_fonts.semibold, g_fonts.base * 0.95f);
-    const float padX = 20 * S(), h = ImGui::GetTextLineHeight() + 14 * S();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 start = ImGui::GetCursorScreenPos();
-    float total = 4 * S();
-    for (const char* l : labels)
-        total += ImGui::CalcTextSize(l).x + padX * 2;
-    dl->AddRectFilled(start, ImVec2(start.x + total, start.y + h + 4 * S()), U32(ImVec4(0.086f, 0.071f, 0.122f, 1)), (h + 4 * S()) * 0.5f);
-    dl->AddRect(start, ImVec2(start.x + total, start.y + h + 4 * S()), U32(col::Track), (h + 4 * S()) * 0.5f, 0, std::max(1.5f, 1.5f * S()));
-    float x = start.x + 2 * S();
-    int i = 0;
-    for (const char* l : labels) {
-        const float w = ImGui::CalcTextSize(l).x + padX * 2;
-        ImGui::SetCursorScreenPos(ImVec2(x, start.y + 2 * S()));
-        ImGui::PushID(i);
-        if (ImGui::InvisibleButton("subtab", ImVec2(w, h)))
-            *selected = i;
-        const bool hovered = ImGui::IsItemHovered();
-        ImGui::PopID();
-        const bool on = *selected == i;
-        if (on)
-            dl->AddRectFilled(ImVec2(x, start.y + 2 * S()), ImVec2(x + w, start.y + 2 * S() + h), U32(col::Pale), h * 0.5f);
-        else if (hovered)
-            dl->AddRectFilled(ImVec2(x, start.y + 2 * S()), ImVec2(x + w, start.y + 2 * S() + h), U32(ImVec4(1, 1, 1, 0.06f)), h * 0.5f);
-        dl->AddText(ImVec2(x + padX, CapsY(g_fonts.semibold, g_fonts.base * 0.95f, start.y + 2 * S() + h * 0.5f)), on ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim), l);
-        x += w;
-        ++i;
-    }
-    ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + h + 4 * S()));
-    ImGui::Dummy(ImVec2(total, 0));
-    ImGui::PopFont();
-}
-
 // Add-ons whose settings are open (their row's Settings button).
 static std::set<std::string> g_openSettings = [] {
     std::set<std::string> s;

@@ -80,7 +80,7 @@ void ToggleRow(const char* id, const char* title, const char* detail, bool* valu
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S())); // title and help close together
     Text(g_fonts.semibold, g_fonts.base * 1.05f, enabled ? col::Text : col::Dim, title);
     if (detail && *detail)
-        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, detail);
+        BriefHelp(title, detail, left + inner - 90 * S());
     ImGui::PopStyleVar();
     ImGui::PopTextWrapPos();
     const float after = ImGui::GetCursorPosY();
@@ -108,7 +108,7 @@ bool SliderToggleRow(const char* id, const char* title, const char* detail, floa
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S()));
     Text(g_fonts.semibold, g_fonts.base * 1.05f, enabled ? col::Text : col::Dim, title);
     if (detail && *detail)
-        Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, detail);
+        BriefHelp(title, detail, left + inner - ctrlW - 40 * S());
     ImGui::PopStyleVar();
     ImGui::PopTextWrapPos();
     const float after = ImGui::GetCursorPosY();

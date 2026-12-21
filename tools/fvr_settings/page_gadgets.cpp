@@ -29,7 +29,7 @@ void SegmentRow(const char* title, const char* detail, const std::vector<std::st
     ImGui::PushTextWrapPos(left + inner - 380 * S());
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * S()));
     Text(g_fonts.semibold, g_fonts.base * 1.05f, enabled ? col::Text : col::Dim, title);
-    Text(g_fonts.regular, g_fonts.base * 0.88f, col::Dim, detail);
+    BriefHelp(title, detail, left + inner - 380 * S());
     ImGui::PopStyleVar();
     ImGui::PopTextWrapPos();
     const float after = ImGui::GetCursorPosY();
@@ -44,46 +44,6 @@ void SegmentRow(const char* title, const char* detail, const std::vector<std::st
     ImGui::SetCursorPos(ImVec2(left, std::max(after, ImGui::GetCursorPosY()) + 10 * S()));
     ImGui::Dummy(ImVec2(0, 0));
     ImGui::EndDisabled();
-}
-
-// The section pills under the title: an icon (0 camera, 1 microphone), the name, and a lime dot when
-// that gadget is on. Returns true when pressed.
-bool SectionPill(const char* label, int icon, bool selected, bool lit)
-{
-    const float h = 52 * S(), iconS = 26 * S(), padL = 18 * S(), padR = 24 * S();
-    const float fs = g_fonts.base * 1.0f;
-    const ImVec2 ts = g_fonts.semibold->CalcTextSizeA(fs, FLT_MAX, 0, label);
-    const float w = padL + iconS + 12 * S() + ts.x + (lit ? 20 * S() : 0) + padR;
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::PushID(label);
-    const bool pressed = ImGui::InvisibleButton("pill", ImVec2(w, h));
-    const bool hovered = ImGui::IsItemHovered();
-    ImGui::PopID();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (selected)
-        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(col::Pale), h * 0.5f);
-    else
-        dl->AddRect(p, ImVec2(p.x + w, p.y + h), U32(hovered ? col::Dim : col::Line), h * 0.5f, 0, 2 * S());
-    const ImU32 ink = selected ? U32(col::Ink) : U32(hovered ? col::Text : col::Dim);
-    const ImVec2 c(p.x + padL + iconS * 0.5f, p.y + h * 0.5f);
-    const float u = iconS / 24.0f, th = 2.2f * u;
-    auto P = [&](float x, float y) { return ImVec2(c.x + (x - 12) * u, c.y + (y - 12) * u); };
-    if (icon == 0) { // camera
-        const ImU32 paper = selected ? U32(col::Pale) : U32(col::Bg);
-        dl->AddRectFilled(P(8, 4), P(16, 8), ink, 1.5f * u);
-        dl->AddRectFilled(P(2.5f, 6.5f), P(21.5f, 20), ink, 3 * u);
-        dl->AddCircleFilled(P(12, 13.2f), 4.6f * u, paper, 24);
-        dl->AddCircleFilled(P(12, 13.2f), 2.4f * u, ink, 24);
-    } else { // microphone
-        dl->AddRectFilled(P(8.5f, 2.5f), P(15.5f, 14.5f), ink, 3.5f * u);
-        dl->PathArcTo(P(12, 11), 7 * u, 0, 3.14159f, 16);
-        dl->PathStroke(ink, ImDrawFlags_None, th);
-        dl->AddLine(P(12, 18), P(12, 21.5f), ink, th);
-    }
-    dl->AddText(g_fonts.semibold, fs, ImVec2(p.x + padL + iconS + 12 * S(), CapsY(g_fonts.semibold, fs, p.y + h * 0.5f)), ink, label);
-    if (lit)
-        dl->AddCircleFilled(ImVec2(p.x + w - padR - 5 * S(), p.y + h * 0.5f), 5 * S(), U32(selected ? ImVec4(0.42f, 0.62f, 0.0f, 1) : col::Good), 12);
-    return pressed;
 }
 
 // ---------------------------------------------------------------- the voice changer's controls
@@ -860,18 +820,10 @@ void DrawGadgetsPage(DriverLink& link, Ui& ui, float width)
         else
             ResetVoiceSection(ui);
     }
-    // The section pills
-    {
-        const float y = ImGui::GetCursorPosY() + 2 * S();
-        ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + 8 * S(), y));
-        if (SectionPill("Viewfinder", 0, ui.gadget == 0, ui.wrist.photo))
-            ui.gadget = 0;
-        ImGui::SameLine(0, 12 * S());
-        ImGui::SetCursorPosY(y);
-        if (SectionPill("Voice changer", 1, ui.gadget == 1, ui.voiceFx.loaded && ui.voiceFx.on))
-            ui.gadget = 1;
-        ImGui::Dummy(ImVec2(0, 10 * S()));
-    }
+    // Its two sections (segmented, a level below the tab's pills)
+    ImGui::Dummy(ImVec2(0, 2 * S()));
+    SubTabs({ ui.wrist.photo ? "Viewfinder  \xc2\xb7  on" : "Viewfinder", ui.voiceFx.loaded && ui.voiceFx.on ? "Voice changer  \xc2\xb7  on" : "Voice changer" }, &ui.gadget);
+    ImGui::Dummy(ImVec2(0, 10 * S()));
     if (ui.gadget == 0)
         ViewfinderCard(ui, width);
     else if (ui.voiceFx.loaded)

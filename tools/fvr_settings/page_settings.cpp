@@ -2,6 +2,8 @@
 
 #include "panel.h"
 
+#include <functional>
+
 namespace panel {
 
 // A round outlined -/+ button for the slider rows. Returns true when pressed.
@@ -41,10 +43,10 @@ static void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width
 
     // ---- left: title (+ tag + reset) and help
     Text(g_fonts.semibold, g_fonts.base * 1.05f, col::Text, r.label.c_str());
-    if (!r.live) {
+    if (!r.live) { // (quiet: the restart banner at the bottom is where it's acted on)
         ImGui::SameLine(0, 12 * S());
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 1 * S());
-        Tag("RESTART STEAMVR", col::Accent2);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3 * S());
+        Text(g_fonts.regular, g_fonts.base * 0.85f, r.pending ? col::Accent2 : col::Dim, r.pending ? "waiting for a SteamVR restart" : "needs a SteamVR restart");
     }
     // Differences too small to see (a laser drag landing at 1.003) don't count as changed.
     const bool modified = std::fabs(r.value - r.defaultValue) > std::max(1e-4f, (r.max - r.min) * 0.004f);
@@ -57,32 +59,20 @@ static void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width
             ui.Changed("Reset " + r.label, { { r.key, before } });
         }
     }
-    if (!r.description.empty()) { // the first sentence; the rest behind "More" (less to read at a glance)
-        const size_t stop = r.description.find(". ");
-        bool& open = ui.helpOpen[r.key];
-        const bool longer = stop != std::string::npos;
-        const std::string shown = longer && !open ? r.description.substr(0, stop + 1) : r.description;
-        const float helpSize = g_fonts.base * 0.88f;
-        ImGui::PushTextWrapPos(left + textW);
-        Text(g_fonts.regular, helpSize, col::Dim, shown.c_str());
-        ImGui::PopTextWrapPos();
-        if (longer) {
-            ImGui::PushFont(g_fonts.regular, helpSize);
-            const float oneLine = ImGui::GetTextLineHeight(), w = ImGui::CalcTextSize(shown.c_str(), nullptr, false, textW).x;
-            const bool wrapped = ImGui::CalcTextSize(shown.c_str(), nullptr, false, textW).y > oneLine * 1.5f;
-            ImGui::PopFont();
-            const char* label = open ? "Less" : "More";
-            if (!wrapped && w + 60 * S() < textW) { // on the same line, after the text
-                ImGui::SameLine(0, 10 * S());
-            }
-            const ImVec2 at = ImGui::GetCursorScreenPos();
-            ImGui::PushFont(g_fonts.semibold, helpSize);
-            const ImVec2 ts = ImGui::CalcTextSize(label);
-            ImGui::PopFont();
-            if (ImGui::InvisibleButton("##more", ImVec2(ts.x + 8 * S(), ts.y)))
-                open = !open;
-            ImGui::GetWindowDrawList()->AddText(g_fonts.semibold, helpSize, at, U32(ImGui::IsItemHovered() ? col::Text : col::Accent2), label);
-        }
+    if (!r.description.empty()) // the first sentence; the rest behind "More" (less to read at a glance)
+        BriefHelp(r.key.c_str(), r.description.c_str(), left + textW);
+    if (r.key == "micGainDb") { // how you sound right now, under its help: change the gain and watch it move
+        const float level = link.Level("micRms");
+        const float t = std::clamp((level + 60.0f) / 60.0f, 0.0f, 1.0f);
+        ImGui::Dummy(ImVec2(0, 2 * S()));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = std::min(textW, 360 * S()), h = 8 * S();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), U32(col::Track), h * 0.5f);
+        if (t > 0)
+            dl->AddRectFilled(p, ImVec2(p.x + w * t, p.y + h), U32(level > -6 ? col::Bad : level > -28 ? col::Good : col::Dim), h * 0.5f);
+        ImGui::Dummy(ImVec2(w, h));
+        Text(g_fonts.regular, g_fonts.base * 0.8f, col::Dim, level > -6 ? "Too loud: it may crackle" : level > -28 ? "Good while talking" : "Talk to see your level");
     }
     const float leftBottom = ImGui::GetCursorPosY();
     const float rowH = std::max(leftBottom - rowTop - ImGui::GetStyle().ItemSpacing.y, minRow);
@@ -119,6 +109,11 @@ static void DrawSettingCard(DriverLink& link, Ui& ui, SettingRow& r, float width
         const float cx = right - ctrlW - 4 * S(), cy = rowTop + (rowH - ctrlH) * 0.5f;
         ImGui::SetCursorPos(ImVec2(cx, cy));
         Text(g_fonts.bold, g_fonts.base * 1.0f, col::Good, shown.c_str());
+        if (const char* words = ValueWords(r.key, r.value); *words) { // ("1.30" says little; "brighter shadows" does)
+            ImGui::SameLine(0, 10 * S());
+            ImGui::SetCursorPosY(cy + (valueH - LineHeightOf(g_fonts.regular, g_fonts.base * 0.9f)) * 0.5f);
+            Text(g_fonts.regular, g_fonts.base * 0.9f, col::Dim, words);
+        }
         // -  slider  +
         const float btn = 38 * S(), gap = 8 * S();
         ImGui::SetCursorPos(ImVec2(cx, cy + valueH + 4 * S()));
@@ -498,12 +493,16 @@ static void DrawBuzzIcon(ImDrawList* dl, int which, ImVec2 at, float size)
 
 // A card of preset tiles for the Display and Controllers pages.
 static void PresetCard(DriverLink& link, Ui& ui, float width, const char* id, const char* label, const std::vector<Preset>& presets,
-    void (*icons)(ImDrawList*, int, ImVec2, float))
+    void (*icons)(ImDrawList*, int, ImVec2, float), const std::function<void(float)>& below = nullptr)
 {
     BeginCard(id, width);
     const float inner = ImGui::GetContentRegionAvail().x;
     CardLabel(label);
     PresetTiles(link, ui, presets, inner, icons);
+    if (below) {
+        ImGui::Dummy(ImVec2(0, 14 * S()));
+        below(inner);
+    }
     EndCard();
     ImGui::Dummy(ImVec2(0, 4 * S()));
 }
@@ -1070,7 +1069,29 @@ void DrawSettingsPage(DriverLink& link, Ui& ui, const char* group, float width)
     if (std::strcmp(group, "Display") == 0)
         PresetCard(link, ui, width, "looks", "QUICK LOOKS", DisplayPresets(), DrawLookIcon);
     if (std::strcmp(group, "Controllers") == 0)
-        PresetCard(link, ui, width, "buzz", "VIBRATION", HapticPresets(), DrawBuzzIcon);
+        PresetCard(link, ui, width, "buzz", "VIBRATION", HapticPresets(), DrawBuzzIcon, [&](float) {
+            // Feel it: a pulse like a game's (40% strength, 10 ms) on both hands, through the same strength and
+            // shortest-pulse settings the driver gives games' vibrations.
+            const SettingRow* strength = FindSetting(link, "hapticStrength");
+            const SettingRow* shortest = FindSetting(link, "hapticMinMs");
+            const bool streaming = link.StatB("streaming");
+            ImGui::BeginDisabled(!streaming);
+            if (GhostButton("Feel it")) {
+                const float amp = std::clamp(0.4f * (strength ? strength->value : 1.5f), 0.0f, 1.0f);
+                const float secs = std::max(0.01f, (shortest ? shortest->value : 15.0f) / 1000.0f);
+                char c[64];
+                for (int hand = 0; hand < 2; ++hand) {
+                    snprintf(c, sizeof(c), "buzz %d %.3f 0 %.2f", hand, secs, amp);
+                    link.Command(c);
+                }
+            }
+            ImGui::EndDisabled();
+            const ImVec2 bMax = ImGui::GetItemRectMax(), bMin = ImGui::GetItemRectMin();
+            const float hint = g_fonts.base * 0.9f;
+            ImGui::GetWindowDrawList()->AddText(g_fonts.regular, hint,
+                ImVec2(bMax.x + 18 * S(), CenteredY(bMin.y, bMax.y - bMin.y, LineHeightOf(g_fonts.regular, hint))), U32(col::Dim),
+                streaming ? "Buzzes both controllers like a game would." : "Connect your headset first.");
+        });
     // Settings most people never touch wait under "More settings" at the bottom, so a page opens with only what
     // matters (asked 2026-12-20: "not throwing so much information at the user").
     static const char* const kMore[] = { "foveationDensity", "foveationCenterSize", "steamvrCompositor", "encoderPreset", "showPreviewWindow",

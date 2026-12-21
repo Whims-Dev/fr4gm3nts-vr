@@ -329,9 +329,8 @@ struct Ui
     bool viewAuto = false;
     int selTracker = -1;
     std::map<std::string, float> dragStart; // a slider's value when the drag began
-    // Settings pages: rows whose whole description is shown (else its first sentence and "More"), and pages whose
-    // "More settings" fold is open.
-    std::map<std::string, bool> helpOpen, moreOpen;
+    // Settings pages whose "More settings" fold is open.
+    std::map<std::string, bool> moreOpen;
     // Audio page's mic check: listening since (0 = not), the levels heard, and what it found.
     double micCheckAt = 0;
     std::vector<float> micCheckHeard;
@@ -409,6 +408,7 @@ struct Ui
     keys::Keyboard keyboard; // the keyboard card (whoever needs text opens it; RunOverlay shows it)
     bool photoFilesWanted = false; // the Viewfinder card's "Open folder": RunOverlay opens the Files card on the photos
     int gadget = 0; // the Gadgets page's section: 0 Viewfinder, 1 Voice changer
+    int tabLast[5] = { -1, -1, -1, -1, -1 }; // each top tab's sub-page last open (kTabs; -1: its first)
 
     // The voice changer's voices (voices.ini next to wrist.ini; the built-in ones aren't saved), the one
     // picked and whether it's on. VoiceSync sends it to the driver whenever it changes.
@@ -642,7 +642,29 @@ inline int SoundPadIndex(const Ui& ui, int pad)
     return s < n ? s : kPadNone;
 }
 
+// The top bar's tabs, each a group of pages shown as pills under it (asked 2026-12-20: fewer tabs, sub-tabs like
+// Gadgets'). ui.page stays an index into kPages, so anything that opens a page directly still works.
+struct TabGroup
+{
+    const char* name;
+    const char* icon; // DrawPageIcon's
+    const char* pages[3];
+};
+inline constexpr TabGroup kTabs[5] = {
+    { "Home", "Home", { "Overview", "Notifications", "Debug" } },
+    { "Picture", "Picture", { "Picture", "Display", nullptr } },
+    { "Sound", "Audio", { "Audio", nullptr, nullptr } },
+    { "Body", "Controllers", { "Controllers", "Play space", "Face & eyes" } },
+    { "Watch", "Watch", { "Watch", "Gadgets", "Add-ons" } },
+};
 inline constexpr const char* kPages[] = { "Overview", "Picture", "Display", "Audio", "Controllers", "Play space", "Face & eyes", "Watch", "Gadgets", "Notifications", "Add-ons", "Debug" };
+inline int PageOf(const char* name) // kPages index (0 if none)
+{
+    for (int i = 0; i < static_cast<int>(sizeof(kPages) / sizeof(kPages[0])); ++i)
+        if (std::strcmp(kPages[i], name) == 0)
+            return i;
+    return 0;
+}
 
 // ---------------------------------------------------------------- shared types
 
@@ -714,6 +736,9 @@ bool PillButton(const char* label); // ImGui::Button with the label centered by 
 bool LabeledSwitch(const char* id, bool* on, const char* label, float rowH);
 bool Segmented(const std::vector<std::string>& options, float* value, float right);
 void DrawPageIcon(ImDrawList* dl, const char* page, ImVec2 c, float size, ImU32 color); // top-bar tab icons
+// A pill under a title (Gadgets' sections, a tab's sub-pages): an icon (0 camera, 1 microphone, or `pageIcon`: a
+// page's icon), the name, and a lime dot when `lit`. Returns true when pressed.
+bool SectionPill(const char* label, int icon, bool selected, bool lit, const char* pageIcon = nullptr);
 void DrawTrashIcon(ImDrawList* dl, ImVec2 c, float size, ImU32 color); // a bin with its lid, `size` tall (hud.cpp)
 void DrawScissorsIcon(ImDrawList* dl, ImVec2 c, float size, ImU32 color); // open scissors, `size` tall (hud.cpp)
 void Tag(const char* text, const ImVec4& color);
@@ -728,6 +753,19 @@ void DualCard(const char* id, const char* label, const char* a, bool aOn, const 
     const char* offWord, float width);
 // A page's title row (name, dim note, pill buttons at the right); returns the button clicked or -1.
 int PageTitleRow(const char* title, const char* sub, float width, std::initializer_list<std::pair<const char*, bool>> buttons);
+// Set by the panel when a tab's pills are drawn above a page (y, where the pills end, their height): the page's
+// PageTitleRow then puts its note and buttons on that row and leaves out the title, which the pill already says.
+struct PillRow
+{
+    float y = -1, endX = 0, h = 0;
+};
+extern PillRow g_pillRow;
+// Segmented sub-tabs (smaller than SectionPill): left-aligned at the cursor.
+void SubTabs(std::initializer_list<const char*> labels, int* selected);
+// A setting's help: its first sentence, the rest behind "More" (wraps at local x wrapX; size 0: the usual).
+void BriefHelp(const char* id, const char* text, float wrapX, float size = 0);
+const char* ValueWords(const std::string& key, float v); // a slider value in words ("brighter shadows"), or ""
+
 // A filled rounded tile (Overview stats, preset tiles): content inside, then EndTile().
 void BeginTile(const char* id, float width, float height, ImVec2 padding = ImVec2(26, 20));
 void EndTile();
