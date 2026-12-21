@@ -165,6 +165,7 @@ private:
     };
     std::vector<Leaving> m_leaving;
     void FadeLeaving(const Frame& f);
+    void PlaceBar(const Frame& f);
     void CaptureFrames(const Frame& f);
     bool Blit(Window& w);
     void Worker();

@@ -511,7 +511,7 @@ static float FadeOutAt(double since) { const float s = static_cast<float>(since 
 
 bool Desk::Busy() const
 {
-    if (Shown() > 0 || !m_leaving.empty())
+    if (Shown() > 0 || !m_leaving.empty() || m_barVisible)
         return true;
     const double now = media::SteadyNow();
     for (const auto& w : m_windows)
@@ -1559,6 +1559,15 @@ void Desk::PlaceOverlays(const Frame& f)
             w.alpha = alpha;
         }
     }
+    PlaceBar(f);
+}
+
+// The bar under the window pointed at: placed, faded in and out, and leaving with its window. Also runs once no window
+// is left (Update), or a bar whose window was just closed would freeze where it was (seen 2026-12-20).
+void Desk::PlaceBar(const Frame& f)
+{
+    vr::IVROverlay* const vo = m_overlays ? vr::VROverlay() : nullptr;
+    const double now = media::SteadyNow();
     if (m_barOverlay == vr::k_ulOverlayHandleInvalid || !vo)
         return;
     const Window* w = m_barShown ? Find(m_barWindow) : nullptr;
@@ -1637,8 +1646,11 @@ Desk::Result Desk::Update(const Frame& f)
         m_headValid = true;
     }
     FadeLeaving(f);
-    if (m_windows.empty())
+    if (m_windows.empty()) {
+        if (m_barVisible) // (its window was the last: it still leaves)
+            PlaceBar(f);
         return r;
+    }
     const DPI_AWARENESS_CONTEXT dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (now - m_checkedAt > 0.5) { // closed, minimized or brought back on the PC?
         m_checkedAt = now;
