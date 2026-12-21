@@ -494,7 +494,7 @@ void Desk::Remove(size_t index)
     if (m_wantWindow == w.id)
         m_want = 0;
     if (m_barWindow == w.id)
-        m_barShown = false, m_barWindow = -1;
+        m_barShown = false, m_barWindow = -1, m_barGone = m_barVisible; // (the bar leaves with it: PlaceOverlays)
     if (w.overlay != vr::k_ulOverlayHandleInvalid && vr::VROverlay()) {
         if (m_started && w.shown && w.alpha > 0) // (fades out first: FadeLeaving)
             m_leaving.push_back({ w.overlay, w.source.minimized ? w.note.texture : w.picture.texture, w.width, w.alpha, media::SteadyNow() });
@@ -582,6 +582,10 @@ void Desk::Hide(Window& w)
         m_held = m_holder = m_scaler = -1;
     w.hidden = true;
     w.hiddenAt = media::SteadyNow(); // (fades out from its last picture: PlaceOverlays)
+    if (m_barWindow == w.id && m_barVisible) { // the bar goes with it (PlaceOverlays)
+        m_barGone = true;
+        m_barLeaveAt = w.hiddenAt;
+    }
     w.capture.reset();
 }
 
@@ -1559,6 +1563,33 @@ void Desk::PlaceOverlays(const Frame& f)
         return;
     const Window* w = m_barShown ? Find(m_barWindow) : nullptr;
     const bool want = w && w->shown && !w->hidden && m_barDrawn != 0 && f.alpha > 0.5f;
+    // Its window closing or being put away: the bar shrinks toward the window's middle and fades with it.
+    const bool leaving = !want && m_barAlpha > 0 && (m_barGone || (w && w->hidden));
+    if (leaving) {
+        if (m_barLeaveAt == 0)
+            m_barLeaveAt = w && w->hidden ? w->hiddenAt : now;
+        const float e = FadeOutAt(now - m_barLeaveAt), scale = 1 - 0.18f * e; // (the window's own: FadeLeaving, PlaceOverlays)
+        vr::HmdMatrix34_t pose = m_barPose;
+        for (int i = 0; i < 3; ++i)
+            pose.m[i][3] = m_barCenter[i] + (m_barPose.m[i][3] - m_barCenter[i]) * scale;
+        m_barAlpha = std::max(0.0f, 1 - e);
+        m_barFadedAt = now;
+        vo->SetOverlayWidthInMeters(m_barOverlay, m_barWidth * scale);
+        vo->SetOverlayTransformAbsolute(m_barOverlay, vr::TrackingUniverseStanding, &pose);
+        vo->SetOverlayAlpha(m_barOverlay, m_barAlpha * f.alpha);
+        if (m_barAlpha <= 0) {
+            m_barGone = false;
+            m_barLeaveAt = 0;
+            m_barVisible = false;
+            vo->HideOverlay(m_barOverlay);
+        }
+        return;
+    }
+    m_barGone = false;
+    m_barLeaveAt = 0;
+    if (w && want)
+        for (int i = 0; i < 3; ++i)
+            m_barCenter[i] = w->world.m[i][3];
     // It fades in over 0.12 s and out over 0.15 s, growing from 94 % (it used to pop); fading out, it stays where it was.
     const float dt = m_barFadedAt > 0 ? static_cast<float>(std::min(0.1, now - m_barFadedAt)) : 0.0f;
     m_barFadedAt = now;

@@ -248,6 +248,11 @@ private:
     int m_barPosedFor = -1;          // the window it was last placed under: pointing at another, it glides there (0.16 s)
     vr::HmdMatrix34_t m_barGlideFrom{};
     double m_barGlideAt = 0;
+    // Its window closing or put away: the bar goes with it (shrinks toward the window's middle and fades, the same
+    // 0.22 s curve), instead of fading where it stood. m_barGone: the window was closed; m_barCenter: its middle.
+    bool m_barGone = false;
+    double m_barLeaveAt = 0;
+    float m_barCenter[3] = {};
 
     // The list, made on its own thread (a picture of every window takes a moment).
     struct Shot { Source source; int w = 0, h = 0; std::vector<uint32_t> pixels; };
